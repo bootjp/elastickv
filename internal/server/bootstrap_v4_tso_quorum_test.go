@@ -272,14 +272,10 @@ func retryableV4ReservationError(err error, phaseD bool) bool {
 	}
 	// A remote prepare inspection has its own shorter deadline in Phase D.
 	// Only the caller can decide whether the shared budget is still live.
-	code := status.Code(err)
-	if code == codes.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) {
 		return phaseD
 	}
-	if code == codes.Unknown || code == codes.FailedPrecondition || code == codes.Unavailable {
-		return retryableV4RemoteRefusal(err, phaseD)
-	}
-	return code == codes.Aborted || code == codes.Canceled || code == codes.ResourceExhausted
+	return retryableV4RemoteRefusal(err, phaseD)
 }
 
 // The startup transport does not carry Go error identities. Inspect the
@@ -291,17 +287,28 @@ func retryableV4RemoteRefusal(err error, phaseD bool) bool {
 	if !errors.As(err, &remote) || remote.GRPCStatus() == nil {
 		return false
 	}
-	s := remote.GRPCStatus()
+	return retryableV4Status(remote.GRPCStatus(), phaseD)
+}
+
+func retryableV4Status(s *status.Status, phaseD bool) bool {
 	message := strings.TrimPrefix(s.Message(), "rpc error: code = "+s.Code().String()+" desc = ")
-	switch {
-	case lostV4NativeReservation(message):
-		return false
-	case s.Code() == codes.Unavailable:
+	if cause, proposal := v4ReservationProposalError(message); proposal {
+		return retryableV4ProposalRefusal(s.Code(), cause)
+	}
+	switch s.Code() {
+	case codes.DeadlineExceeded:
+		return phaseD
+	case codes.Canceled, codes.Aborted, codes.ResourceExhausted:
+		return true
+	case codes.Unavailable:
 		return retryableV4Unavailable(message, phaseD)
-	case s.Code() == codes.Unknown:
+	case codes.Unknown:
 		return message == raftadmission.ErrClosed.Error() || message == raftadmission.ErrStale.Error()
-	case s.Code() == codes.FailedPrecondition:
+	case codes.FailedPrecondition:
 		return retryableV4LeaderRefusal(message)
+	case codes.OK, codes.InvalidArgument, codes.NotFound, codes.AlreadyExists, codes.PermissionDenied,
+		codes.OutOfRange, codes.Unimplemented, codes.Internal, codes.DataLoss, codes.Unauthenticated:
+		return false
 	}
 	return false
 }
@@ -319,16 +326,32 @@ func retryableV4LeaderRefusal(message string) bool {
 }
 
 // The allocator can join a leader refusal to a lost proposal receipt.
-// Retrying a read barrier is safe. A mutation may already have applied.
-func lostV4NativeReservation(message string) bool {
-	stage, _, lost := strings.Cut(message, "native result admission expired: ")
-	if !lost {
+// The pending marker wraps the join. The other markers are inside it.
+func v4ReservationProposalError(message string) (string, bool) {
+	detail, allocator := strings.CutPrefix(message, "reserve dedicated TSO window: ")
+	if !allocator {
+		return "", false
+	}
+	for _, stage := range []string{"tso commit allocation floor", "tso commit cutover marker", "commit pending phase D", "tso commit phase-D marker"} {
+		if _, cause, ok := strings.Cut(detail, stage+": "); ok {
+			return strings.TrimPrefix(cause, kv.ErrTSONotLeader.Error()+"\n"), true
+		}
+	}
+	return "", false
+}
+
+// Once submitted, cancellation or leadership loss can leave an applied
+// window behind. Only retry a refusal known to precede the append.
+func retryableV4ProposalRefusal(code codes.Code, cause string) bool {
+	if code != codes.FailedPrecondition && code != codes.Unavailable {
 		return false
 	}
-	for _, proposal := range []string{"tso commit allocation floor", "tso commit cutover marker", "commit pending phase D", "tso commit phase-D marker"} {
-		if strings.Contains(stage, proposal+": ") {
-			return true
-		}
+	cause = strings.TrimPrefix(cause, raftengine.ErrNativeAdmissionDenied.Error()+": ")
+	switch cause {
+	case "etcd raft engine is not leader", "etcd raft leadership transfer is in progress",
+		raftengine.ErrNotLeader.Error(), raftengine.ErrLeadershipTransferInProgress.Error(), raftengine.ErrStaleAdmissionTerm.Error(),
+		raftadmission.ErrStale.Error(), raftadmission.ErrClosed.Error():
+		return true
 	}
 	return false
 }
@@ -473,23 +496,91 @@ func TestV4ReservationCapabilityProbe(t *testing.T) {
 
 func TestV4ReservationLostNativeResult(t *testing.T) {
 	const reserve = "reserve dedicated TSO window: "
-	lost := "native result admission expired: " + raftadmission.ErrStale.Error() + ": " + raftengine.ErrLeadershipLost.Error()
 	leader := kv.ErrTSONotLeader.Error() + "\n"
-	for _, tc := range []struct {
-		name      string
-		operation string
-		retry     bool
+	lost := "native result admission expired: " + raftadmission.ErrStale.Error() + ": " + raftengine.ErrLeadershipLost.Error()
+	for _, step := range []struct {
+		name   string
+		stage  string
+		joined string
 	}{
-		{"allocation", leader + "tso commit allocation floor: ", false},
-		{"cutover", leader + "tso commit cutover marker: ", false},
-		{"pending", "commit pending phase D: " + leader, false},
-		{"Phase D", leader + "tso commit phase-D marker: ", false},
-		{"read fence", "tso fence leader term: " + leader, true},
+		{"allocation", "tso commit allocation floor: ", leader + "tso commit allocation floor: "},
+		{"cutover", "tso commit cutover marker: ", leader + "tso commit cutover marker: "},
+		{"pending", "commit pending phase D: ", "commit pending phase D: " + leader},
+		{"Phase D", "tso commit phase-D marker: ", leader + "tso commit phase-D marker: "},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			refusal := status.Error(codes.FailedPrecondition, reserve+tc.operation+lost)
-			checkV4ReservationRefusal(t, refusal, false, tc.retry)
-			checkV4ReservationRefusal(t, refusal, true, tc.retry)
+		t.Run(step.name, func(t *testing.T) {
+			for _, cause := range []struct {
+				name   string
+				code   codes.Code
+				detail string
+			}{
+				{"revalidation", codes.FailedPrecondition, step.joined + lost},
+				{"leader lost", codes.FailedPrecondition, step.joined + raftengine.ErrLeadershipLost.Error()},
+				{"canceled", codes.Canceled, step.stage + context.Canceled.Error()},
+				{"deadline", codes.DeadlineExceeded, step.stage + context.DeadlineExceeded.Error()},
+				{"joined cancellation", codes.Canceled, step.joined + context.Canceled.Error()},
+				{"unknown", codes.FailedPrecondition, step.joined + kv.ErrTransactionOutcomeUnknown.Error()},
+			} {
+				t.Run(cause.name, func(t *testing.T) {
+					refusal := status.Error(cause.code, reserve+cause.detail)
+					checkV4LostProposal(t, refusal)
+					checkV4LostProposal(t, errors.WithStack(status.Error(cause.code, refusal.Error())))
+				})
+			}
+			// The native follower check runs before append.
+			rejected := status.Error(codes.FailedPrecondition, reserve+step.joined+"etcd raft engine is not leader")
+			checkV4ReservationRefusal(t, rejected, false, true)
+			checkV4ReservationRefusal(t, rejected, true, true)
+		})
+	}
+	read := status.Error(codes.FailedPrecondition, reserve+"tso fence leader term: "+leader+lost)
+	checkV4ReservationRefusal(t, read, false, true)
+	checkV4ReservationRefusal(t, read, true, true)
+}
+
+func TestV4ReservationBeforeAppend(t *testing.T) {
+	const prefix = "reserve dedicated TSO window: tso commit allocation floor: "
+	native := raftengine.ErrNativeAdmissionDenied.Error() + ": "
+	for _, tc := range []struct {
+		cause string
+		retry bool
+	}{
+		{native + raftadmission.ErrClosed.Error(), true},
+		{native + raftadmission.ErrStale.Error(), true},
+		{raftengine.ErrStaleAdmissionTerm.Error(), true},
+		{"etcd raft leadership transfer is in progress", true},
+		{raftengine.ErrNativeAdmissionDenied.Error(), false},
+		{raftengine.ErrLeadershipLost.Error(), false},
+		{"invalid payload", false},
+	} {
+		t.Run(tc.cause, func(t *testing.T) {
+			err := status.Error(codes.Unavailable, prefix+tc.cause)
+			checkV4ReservationRefusal(t, err, false, tc.retry)
+			checkV4ReservationRefusal(t, err, true, tc.retry)
+		})
+	}
+}
+
+func checkV4LostProposal(t *testing.T, refusal error) {
+	t.Helper()
+	for _, phaseD := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			state := newV4ReservationState(t, phaseD)
+			calls := 0
+			_, err := runV4ReservationWithState(t, t.Context(), phaseD, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
+				calls++
+				if calls == 1 {
+					applyV4ReservationEnd(t, state, 10)
+					return true, refusal
+				}
+				// A new, valid window would hide the first lost result.
+				r.PreviousAllocationFloor, r.Timestamp = 10, 11
+				applyV4ReservationEnd(t, state, 11)
+				return true, nil
+			})
+			require.ErrorIs(t, err, refusal)
+			require.Equal(t, 1, calls)
+			require.Equal(t, uint64(10), state.AllocationFloor())
 		})
 	}
 }
@@ -498,15 +589,17 @@ func TestV4ReservationSessionChange(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		refusal error
-		next    uint64
+		next    []uint64
 		retry   bool
 	}{
-		{"rotated during handshake", peersession.ErrDenied, 2, true},
-		{"stable denial", peersession.ErrDenied, 1, false},
-		{"owner closed", peersession.ErrDenied, 0, false},
-		{"remote denial", status.Error(codes.PermissionDenied, peersession.ErrDenied.Error()), 2, false},
-		{"outcome unknown", errors.Join(peersession.ErrDenied, kv.ErrTransactionOutcomeUnknown), 2, false},
-		{"invalid reply", peersession.ErrFormat, 2, false},
+		{"rotated during handshake", peersession.ErrDenied, []uint64{2}, true},
+		{"stable denial", peersession.ErrDenied, []uint64{1}, false},
+		{"stable after rotation", peersession.ErrDenied, []uint64{2, 2}, false},
+		{"two rotations", peersession.ErrDenied, []uint64{2, 3}, true},
+		{"owner closed", peersession.ErrDenied, []uint64{0}, false},
+		{"remote denial", status.Error(codes.PermissionDenied, peersession.ErrDenied.Error()), []uint64{2}, false},
+		{"outcome unknown", errors.Join(peersession.ErrDenied, kv.ErrTransactionOutcomeUnknown), []uint64{2}, false},
+		{"invalid reply", peersession.ErrFormat, []uint64{2}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, phaseD := range []bool{false, true} {
@@ -521,10 +614,12 @@ func TestV4ReservationSessionChange(t *testing.T) {
 						require.True(t, ok)
 						if calls == 1 {
 							deadline = until
-							generation = tc.next
-							return true, errors.WithStack(tc.refusal)
 						}
 						require.Equal(t, deadline, until)
+						if calls <= len(tc.next) {
+							generation = tc.next[calls-1]
+							return true, errors.WithStack(tc.refusal)
+						}
 						applyV4ReservationEnd(t, state, 10)
 						return true, nil
 					})
@@ -532,10 +627,10 @@ func TestV4ReservationSessionChange(t *testing.T) {
 					_, err := requestV4DedicatedTimestamp(t.Context(), caller, leader, phaseD)
 					if tc.retry {
 						require.NoError(t, err)
-						require.Equal(t, 2, calls)
+						require.Equal(t, len(tc.next)+1, calls)
 					} else {
 						require.ErrorIs(t, err, tc.refusal)
-						require.Equal(t, 1, calls)
+						require.Equal(t, len(tc.next), calls)
 					}
 				})
 			}

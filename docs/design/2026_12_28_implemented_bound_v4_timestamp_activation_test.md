@@ -96,8 +96,8 @@ with a missing activation gate. Match the known admission and leader
 messages on their respective statuses, leaving unrelated refusals
 terminal. These checks are local to the split test. They depend on
 the current transport descriptions and require no wire format changes.
-For a leader failure, the cause at the end of the first line matters.
-It remains the same across active-term recovery and group-specific
+For a leader failure outside a proposal, the cause at the end of the
+first line remains the same across active-term recovery and group
 annotations. A shorter parent deadline must also interrupt backoff.
 Check the deadline before and after each call even if the timer has yet
 to publish cancellation. A result lost at admission revalidation has an
@@ -107,13 +107,17 @@ and the applicable Phase D floor. Sample the applied allocation floor
 before issuing each RPC. After a leader change this prevents a stale
 reply from validating itself against its own earlier window. A lost
 result remains terminal when the receiver sends only its gRPC status.
-A proposal may apply just before its native result admission expires.
-If the allocator joins a leader refusal to this lost proposal result,
-preserve the failure. A lost read barrier still permits another attempt.
+A mutating proposal can enter the log before cancellation, a leadership
+change or failure of native result validation. Even a leader refusal
+on the first line can hide this loss. For all four proposal stages,
+retry only a known rejection before append. The tests apply the first
+window and offer a second valid window to detect any replay. A lost
+read barrier still permits another attempt.
 
 For an obsolete session hello, retry the local handshake only if the
-caller has published a newer generation. A stable local denial, a wire
-permission error and an unknown outcome all remain terminal.
+caller has published a newer generation. Sample the generation again
+on each attempt. A stable local denial, a wire permission error and an
+unknown outcome all remain terminal, even after a successful rotation.
 
 Check each successful reply against the leader's applied allocation end
 after that RPC and its durable activation markers. A subsequent allocation
