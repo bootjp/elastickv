@@ -2,7 +2,7 @@ import json
 from contextlib import chdir
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Barrier
+from threading import Barrier, BrokenBarrierError, Event
 import unittest
 from unittest.mock import Mock, patch
 
@@ -202,6 +202,55 @@ class TestLatency(unittest.TestCase):
             dynamo.assert_not_called()
             server.return_value.terminate.assert_called_once()
             server.return_value.wait.assert_called_once_with(timeout=10)
+
+    def test_trial_aborts_waiting_peer_on_either_failure(self):
+        for failing, waiting in (("redis_client", "dynamo_client"), ("dynamo_client", "redis_client")):
+            entered, released = Event(), Event()
+
+            def wait(barrier):
+                entered.set()
+                try:
+                    barrier.wait()
+                except BrokenBarrierError:
+                    released.set()
+                    raise
+
+            def fail(barrier):
+                self.assertTrue(entered.wait(timeout=5))
+                raise ValueError("client failed")
+
+            with self.subTest(failing=failing), TemporaryDirectory() as tmp, \
+                    patch.object(api.subprocess, "Popen") as server, \
+                    patch.object(api.http.client, "HTTPConnection") as conn, \
+                    patch.object(api, failing, fail), patch.object(api, waiting, wait):
+                server.return_value.poll.return_value = None
+                server.return_value.wait.return_value = 0
+                conn.return_value.getresponse.return_value.status = 200
+                # A bounded fallback prevents a broken driver from blocking the suite.
+                barrier = Barrier(2, timeout=5)
+                original_abort = barrier.abort
+
+                def abort_before_timeout():
+                    self.assertFalse(barrier.broken)
+                    original_abort()
+
+                with patch.object(api.threading, "Barrier", return_value=barrier), \
+                        patch.object(barrier, "abort", side_effect=abort_before_timeout) as abort, \
+                        self.assertRaisesRegex(ValueError, "client failed"):
+                    api.trial(Path("server"), Path(tmp) / "server.log")
+                abort.assert_called_once()
+                self.assertTrue(released.is_set())
+                server.return_value.terminate.assert_called_once()
+
+    def test_stop_server_escalates_and_propagates_timeout(self):
+        server = Mock()
+        server.poll.return_value = None
+        server.wait.side_effect = [api.subprocess.TimeoutExpired("server", 10), -9]
+        with self.assertRaises(api.subprocess.TimeoutExpired):
+            api.stop_server(server, "log")
+        server.terminate.assert_called_once()
+        server.kill.assert_called_once()
+        self.assertEqual(server.wait.call_count, 2)
 
     def test_trial_assembles_both_clients(self):
         def pair(write, read, ms):
