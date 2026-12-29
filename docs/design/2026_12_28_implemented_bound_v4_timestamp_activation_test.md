@@ -109,4 +109,7 @@ Check each successful reply against the leader's applied allocation end
 after that RPC and its durable activation markers. A subsequent allocation
 may have advanced the end. A timestamp beyond it has no durable backing.
 Refresh the lower bound after each refusal, since another reservation
-can commit during the retry interval.
+can commit during the retry interval. Limit that wait to the remaining
+time even while the parent timer is still delivering cancellation.
+Both activation steps use the ordinary version-zero window. Reject any
+physical-band metadata in their replies.

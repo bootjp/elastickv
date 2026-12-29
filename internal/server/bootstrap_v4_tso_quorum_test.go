@@ -176,9 +176,11 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 	}
 	ctx, cancel := context.WithTimeout(parent, budget)
 	defer cancel()
+	deadline, _ := ctx.Deadline()
+	var last error
 	for {
 		if err := v4ReservationContextError(ctx); err != nil {
-			return 0, err
+			return 0, errors.Join(err, last)
 		}
 		// The RPC itself can advance the leader's applied floor. Sample
 		// it first so a replay cannot validate against its own fields.
@@ -187,7 +189,7 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 		handled, err := caller.network.Startup(ctx, noderuntime.DedicatedTSORaftGroupID, leader.identity.address,
 			pb.Distribution_GetTimestamp_FullMethodName, &pb.GetTimestampRequest{Count: 1, ActivateCutover: true, ActivatePhaseD: phaseD}, response)
 		if ended := v4ReservationContextError(ctx); ended != nil {
-			return 0, errors.Wrapf(ended, "reservation ended during RPC (last error %v)", err)
+			return 0, errors.Wrap(errors.Join(ended, err), "reservation ended during RPC")
 		}
 		if !handled {
 			return 0, errors.Errorf("dedicated timestamp RPC was not handled (error %v)", err)
@@ -198,10 +200,10 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 		if !retryableV4ReservationError(err, phaseD) {
 			return 0, errors.WithStack(err)
 		}
+		last = err
 		select {
 		case <-ctx.Done():
-			return 0, errors.Wrapf(ctx.Err(), "waiting to retry reservation after %v", err)
-		case <-time.After(100 * time.Millisecond):
+		case <-time.After(min(100*time.Millisecond, time.Until(deadline))):
 		}
 	}
 }
@@ -222,10 +224,16 @@ func validateV4TimestampReservation(r *pb.GetTimestampResponse, phaseD bool, bef
 	previous := r.GetPreviousAllocationFloor()
 	end := state.AllocationFloor()
 	if previous < max(before, floor) || r.GetTimestamp() <= previous || r.GetTimestamp() > end ||
-		r.GetCount() != 1 || !r.GetCommittedByDedicatedTso() || !matchesV4ReservationMode(r, phaseD, state) {
+		!validV4ReservationHeader(r) || !matchesV4ReservationMode(r, phaseD, state) {
 		return 0, errors.Errorf("invalid timestamp reservation (phase D=%t, before=%d, end=%d): %v", phaseD, before, end, r)
 	}
 	return floor, nil
+}
+
+// Activation uses the ordinary window protocol. A band cannot activate either marker.
+func validV4ReservationHeader(r *pb.GetTimestampResponse) bool {
+	return r.GetCount() == 1 && r.GetCommittedByDedicatedTso() &&
+		r.GetReservationProtocolVersion() == 0 && r.GetCommittedBandEnd() == 0 && r.GetPreviousIssuedCursor() == 0
 }
 
 func matchesV4ReservationMode(r *pb.GetTimestampResponse, phaseD bool, state *kv.TSOStateMachine) bool {
@@ -302,8 +310,10 @@ func TestV4ReservationRetryPolicy(t *testing.T) {
 			require.Equal(t, tc.retry, retryableV4ReservationError(err, true))
 		})
 	}
-	for _, err := range []error{raftadmission.ErrClosed, raftadmission.ErrStale, context.Canceled, kv.ErrTSOPhaseDActivationPending} {
-		require.True(t, retryableV4ReservationError(errors.WithStack(err), true), "%v", err)
+	for _, err := range []error{raftadmission.ErrClosed, raftadmission.ErrStale, context.Canceled, kv.ErrTSONotLeader, kv.ErrLeaderNotFound, kv.ErrTSOPhaseDActivationPending} {
+		for _, phaseD := range []bool{false, true} {
+			require.True(t, retryableV4ReservationError(errors.WithStack(err), phaseD), "%v", err)
+		}
 	}
 	for _, err := range []error{context.DeadlineExceeded, status.Error(codes.DeadlineExceeded, "inspect prepare evidence")} {
 		require.False(t, retryableV4ReservationError(errors.WithStack(err), false))
@@ -335,29 +345,35 @@ func TestV4ReservationRemoteRefusals(t *testing.T) {
 		{"secondary cause", codes.FailedPrecondition, "activation gate required\nleader not found", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				calls := 0
-				refusal := status.Error(tc.code, tc.message)
-				require.Equal(t, tc.retry, retryableV4ReservationError(refusal, true))
-				// A wrapped handler can emit the inner status as the wire message.
-				wire := errors.WithStack(status.Error(tc.code, refusal.Error()))
-				floor, err := runV4ReservationProbe(t, t.Context(), true, func(context.Context, *pb.GetTimestampResponse) (bool, error) {
-					calls++
-					if calls == 1 {
-						return true, wire
+			for _, phaseD := range []bool{false, true} {
+				synctest.Test(t, func(t *testing.T) {
+					calls := 0
+					refusal := status.Error(tc.code, tc.message)
+					require.Equal(t, tc.retry, retryableV4ReservationError(refusal, phaseD))
+					// A wrapped handler can emit the inner status as the wire message.
+					wire := errors.WithStack(status.Error(tc.code, refusal.Error()))
+					floor, err := runV4ReservationProbe(t, t.Context(), phaseD, func(context.Context, *pb.GetTimestampResponse) (bool, error) {
+						calls++
+						if calls == 1 {
+							return true, wire
+						}
+						return true, nil
+					})
+					if tc.retry {
+						require.NoError(t, err)
+						require.Equal(t, 2, calls)
+						if phaseD {
+							require.Equal(t, uint64(9), floor)
+						} else {
+							require.Zero(t, floor)
+						}
+						return
 					}
-					return true, nil
+					require.ErrorIs(t, err, wire)
+					require.Zero(t, floor)
+					require.Equal(t, 1, calls)
 				})
-				if tc.retry {
-					require.NoError(t, err)
-					require.Equal(t, 2, calls)
-					require.Equal(t, uint64(9), floor)
-					return
-				}
-				require.ErrorIs(t, err, wire)
-				require.Zero(t, floor)
-				require.Equal(t, 1, calls)
-			})
+			}
 		})
 	}
 }
@@ -405,6 +421,8 @@ func runV4ReservationWithState(t *testing.T, parent context.Context, phaseD bool
 		require.Equal(t, pb.Distribution_GetTimestamp_FullMethodName, method)
 		req := testutil.RequireType[*pb.GetTimestampRequest](t, in)
 		require.Equal(t, uint32(1), req.GetCount())
+		require.Zero(t, req.GetReservationProtocolVersion())
+		require.Zero(t, req.GetMinTimestamp())
 		require.True(t, req.GetActivateCutover())
 		require.Equal(t, phaseD, req.GetActivatePhaseD())
 		response := testutil.RequireType[*pb.GetTimestampResponse](t, out)
@@ -554,6 +572,7 @@ func TestV4ReservationDeadlineBeforeNotification(t *testing.T) {
 		{"before start", 0, false, 0},
 		{"during RPC", time.Second, false, 1},
 		{"before retry", 100 * time.Millisecond, true, 1},
+		{"within retry", 20 * time.Millisecond, true, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -570,6 +589,7 @@ func TestV4ReservationDeadlineBeforeNotification(t *testing.T) {
 				})
 				require.ErrorIs(t, err, context.DeadlineExceeded)
 				require.Equal(t, tc.wantCalls, calls)
+				require.Equal(t, parent.at, time.Now())
 				require.Zero(t, floor)
 			})
 		})
@@ -666,14 +686,24 @@ func TestV4ReservationRefreshesAppliedWindow(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			state := newV4ReservationState(t, phaseD)
 			applyV4ReservationEnd(t, state, 10)
+			applied := make(chan any, 1)
 			calls := 0
 			floor, err := runV4ReservationWithState(t, t.Context(), phaseD, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
 				calls++
 				if calls == 1 {
-					// Another reservation commits before our retry.
-					applyV4ReservationEnd(t, state, 11)
+					// Commit after the refusal, halfway through the retry delay.
+					time.AfterFunc(50*time.Millisecond, func() {
+						applied <- state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOF\x01"), 11))
+					})
 					return true, raftadmission.ErrStale
 				}
+				select {
+				case result := <-applied:
+					require.Nil(t, result)
+				default:
+					t.Fatal("retry did not wait for the intervening allocation")
+				}
+				require.Equal(t, uint64(11), state.AllocationFloor())
 				r.PreviousAllocationFloor, r.Timestamp = 10, 11
 				return true, nil
 			})
@@ -714,6 +744,11 @@ func TestV4ReservationStopsOnInvalidReply(t *testing.T) {
 		phaseD     bool
 		invalidate func(*pb.GetTimestampResponse)
 	}{
+		{"wire version", true, func(r *pb.GetTimestampResponse) { r.ReservationProtocolVersion = kv.TSOPhysicalBandProtocolVersion }},
+		{"wire version cutover", false, func(r *pb.GetTimestampResponse) { r.ReservationProtocolVersion = kv.TSOPhysicalBandProtocolVersion }},
+		{"unknown version", true, func(r *pb.GetTimestampResponse) { r.ReservationProtocolVersion = 2 }},
+		{"band end", true, func(r *pb.GetTimestampResponse) { r.CommittedBandEnd = 11 }},
+		{"issued cursor", true, func(r *pb.GetTimestampResponse) { r.PreviousIssuedCursor = 8 }},
 		{"previous below phase D", true, func(r *pb.GetTimestampResponse) { r.PreviousAllocationFloor = r.PhaseDFloor - 1 }},
 		{"equal to floor", true, func(r *pb.GetTimestampResponse) { r.Timestamp = r.PhaseDFloor }},
 		{"below floor", true, func(r *pb.GetTimestampResponse) { r.Timestamp = r.PhaseDFloor - 1 }},
