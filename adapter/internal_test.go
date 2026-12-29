@@ -853,10 +853,7 @@ func TestFillForwardedTxnCommitTS_FallsBackWhenRuntimeAllocatorLegacy(t *testing
 
 	clock := kv.NewHLC()
 	clock.SetPhysicalCeiling(time.Now().Add(time.Minute).UnixMilli())
-	i := &Internal{
-		clock:       clock,
-		tsAllocator: internalLegacyRuntimeAllocator{},
-	}
+	i := NewInternalWithEngine(nil, nil, clock, nil, WithInternalTimestampAllocator(internalLegacyRuntimeAllocator{}))
 	startTS := uint64(10)
 	reqs := []*pb.Request{
 		{
@@ -882,10 +879,7 @@ func TestStampRawTimestamps_FallsBackWhenRuntimeAllocatorLegacy(t *testing.T) {
 
 	clock := kv.NewHLC()
 	clock.SetPhysicalCeiling(time.Now().Add(time.Minute).UnixMilli())
-	i := &Internal{
-		clock:       clock,
-		tsAllocator: internalLegacyRuntimeAllocator{},
-	}
+	i := NewInternalWithEngine(nil, nil, clock, nil, WithInternalTimestampAllocator(internalLegacyRuntimeAllocator{}))
 	reqs := []*pb.Request{{Mutations: []*pb.Mutation{{Op: pb.Op_PUT, Key: []byte("k"), Value: []byte("v")}}}}
 
 	require.NoError(t, i.stampRawTimestamps(context.Background(), reqs))
@@ -1386,4 +1380,49 @@ func TestInternalRelayPublishWithoutRelay(t *testing.T) {
 			require.Zero(t, resp.GetSubscribers())
 		})
 	}
+}
+
+type internalTimestampSource struct {
+	next  uint64
+	err   error
+	calls int
+}
+
+func (s *internalTimestampSource) Next(context.Context) (uint64, error) {
+	s.calls++
+	return s.next, s.err
+}
+
+func TestInternalTimestampAfterSelection(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	src := &internalTimestampSource{next: 8}
+	server := NewInternalWithEngine(nil, nil, nil, nil,
+		WithInternalTimestampAllocator(&phaseDForwardAllocator{floor: 100}),
+		WithInternalTimestampAllocator(src))
+	_, err := server.nextTimestampAfter(ctx, ^uint64(0), "overflow")
+	require.ErrorIs(t, err, kv.ErrTxnCommitTSRequired)
+	require.Zero(t, src.calls)
+	_, err = server.nextTimestampAfter(ctx, 8, "floor")
+	require.ErrorIs(t, err, kv.ErrTxnCommitTSRequired)
+	require.ErrorContains(t, err, "floor")
+	require.Equal(t, 1, src.calls)
+	src.next = 10
+	ts, err := server.nextTimestampAfter(ctx, 8, "ordinary")
+	require.NoError(t, err)
+	require.Equal(t, uint64(10), ts)
+	src.err = context.Canceled
+	ts, err = server.nextTimestampAfter(ctx, 8, "canceled")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, ts)
+	src.err = kv.ErrTSOAllocatorRequired
+	ts, err = server.nextTimestampAfter(ctx, 8, "legacy")
+	require.NoError(t, err)
+	require.Equal(t, uint64(9), ts)
+	require.Equal(t, 4, src.calls)
+	WithInternalTimestampAllocator(nil)(server)
+	ts, err = server.nextTimestampAfter(ctx, 8, "cleared")
+	require.NoError(t, err)
+	require.Equal(t, uint64(9), ts)
+	require.Equal(t, 4, src.calls)
 }
