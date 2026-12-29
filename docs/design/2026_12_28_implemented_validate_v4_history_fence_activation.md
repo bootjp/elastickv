@@ -55,7 +55,7 @@ race detection.
 
 ## Additional regression coverage
 
-An interrupted proposer must also release its admission. A deferred
+An interruption at either proposal must release its admission. A deferred
 fallback cancels it on panic or FailNow, while normal returns propagate
 the result of finishing the operation. The regression cases exercise
 revocation after the final acknowledgement and cancellation with a live
@@ -70,6 +70,8 @@ domain with an unloaded catalog must wait before its first proposal.
 The test publishes the catalog before the first retry, after a second
 refusal, and near the end of a one-second caller budget.
 A shorter caller deadline also interrupts the wait after a refusal.
+With time left, the virtual clock verifies the retry delay after both
+a leadership change and a version CAS refusal.
 If the final response succeeds but admission expires before completion,
 repeat both steps after recovery. A permanent payload error at either
 step must reach the caller immediately. Preserve the failed stage and
