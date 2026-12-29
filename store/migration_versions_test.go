@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
@@ -700,10 +701,23 @@ func TestProbeWriterRegistryRow(t *testing.T) {
 		"long key":              append(bytes.Clone(key), 0),
 	} {
 		t.Run(name, func(t *testing.T) {
-			got, found, err := ProbeWriterRegistryRow(dir, invalid)
-			require.ErrorContains(t, err, "invalid writer registry key")
-			require.False(t, found)
-			require.Nil(t, got)
+			// The existing DB could hide an open before validation. A
+			// missing DB must not acquire even the sibling restore lock.
+			parent := t.TempDir()
+			empty := t.TempDir()
+			for _, target := range []string{dir, empty, filepath.Join(parent, "missing")} {
+				got, found, err := ProbeWriterRegistryRow(target, invalid)
+				require.ErrorContains(t, err, "invalid writer registry key")
+				require.False(t, found)
+				require.Nil(t, got)
+			}
+			for _, root := range []string{parent, empty} {
+				entries, err := os.ReadDir(root)
+				require.NoError(t, err)
+				require.Empty(t, entries)
+			}
+			_, err := os.Lstat(empty + ".restore.lock")
+			require.ErrorIs(t, err, os.ErrNotExist)
 		})
 	}
 }

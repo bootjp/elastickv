@@ -65,3 +65,5 @@ a native snapshot into a fresh store. The original key, timestamp and
 value must still appear together in the exported versions.
 The startup probe takes a logical registry key. Reject an empty input
 and an already storage-tagged key before opening the database.
+Repeat with empty and missing databases and verify no files were created in
+either location, including the sibling restore lock.
