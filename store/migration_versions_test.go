@@ -526,6 +526,37 @@ func TestPebbleRejectsMVCCKeyThatEncodesAsWriterRegistryRow(t *testing.T) {
 	require.ErrorIs(t, err, errMVCCMetadataKeyCollision)
 }
 
+func TestPebbleWriterRegistryCollisionPreservesLeadingZero(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	raw := encryption.RegistryKey(1, 2)
+	// The leading zero belongs to the user. Removing it as a metadata
+	// tag would turn this version into the exact reserved key.
+	key := append([]byte{0}, raw[:len(raw)-timestampSize]...)
+	ts := ^binary.BigEndian.Uint64(raw[len(raw)-timestampSize:])
+	require.Equal(t, append([]byte{0}, raw...), encodeKey(key, ts))
+	for _, method := range []string{"put", "import"} {
+		t.Run(method, func(t *testing.T) {
+			st, err := NewPebbleStore(t.TempDir())
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, st.Close()) })
+			value := []byte("user value")
+			if method == "put" {
+				err = st.PutAt(ctx, key, value, ts, 0)
+			} else {
+				_, err = st.ImportVersions(ctx, ImportVersionsOptions{
+					JobID: 1, BracketID: 1, BatchSeq: 1,
+					Versions: []MVCCVersion{{Key: key, CommitTS: ts, Value: value}},
+				})
+			}
+			require.NoError(t, err)
+			got, err := st.GetAt(ctx, key, ts)
+			require.NoError(t, err)
+			require.Equal(t, value, got)
+		})
+	}
+}
+
 func TestPebbleWriterRegistryRowIsNotVisibleAsMVCCCollision(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

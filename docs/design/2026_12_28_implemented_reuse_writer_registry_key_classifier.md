@@ -58,4 +58,6 @@ its encoded bytes survive the rejection. The offline decoder must
 also reject a truncated value under a nonlocal registry key after
 removing the storage tag. The restored user point has the same
 logical name as the registry key. Its timestamp suffix must keep it
-on the MVCC decoding path.
+on the MVCC decoding path. For the version whose encoding is exactly
+a registry key, a leading user-supplied zero must make it representable.
+Direct writes and imports each read back that version in a fresh store.
