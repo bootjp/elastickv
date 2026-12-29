@@ -40,6 +40,17 @@ class RegressionTest(unittest.TestCase):
                         candidate = [sample(**{field: x}) for x in values]
                         self.assertEqual(wal.compare(base, candidate)[0], delta > 0)
 
+    def test_fourth_pair_budget_with_slow_median(self):
+        # Median rises from 100 to 500. Exactly three other pairs qualify.
+        for field, floor, relative in (("ns", 10, 1350), ("size", 64, 1250), ("allocations", 2, 1250)):
+            for baseline, limit in ((3, 3 + floor), (1000, relative)):
+                for delta in (-1, 0, 1):
+                    with self.subTest(metric=field, baseline=baseline, delta=delta):
+                        base = [sample(**{field: x}) for x in (baseline, 100, 100, 100, 100)]
+                        values = (limit + delta, 500, 500, 500, 100)
+                        candidate = [sample(**{field: x}) for x in values]
+                        self.assertEqual(wal.compare(base, candidate)[0], delta > 0)
+
     def test_preserve_pairing(self):
         base = [sample(ns) for ns in (100, 100, 100, 1000, 1000)]
         candidate = [400, 400, 400, 1500, 100]
