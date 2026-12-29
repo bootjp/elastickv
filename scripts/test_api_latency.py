@@ -87,3 +87,29 @@ class TestLatency(unittest.TestCase):
             for row in runs:
                 row["GET"][:6] = [2_000_000 + delta]*6
             self.assertEqual(api.compare(samples(), runs)[0], delta > 3_000_000)
+
+    def test_percentile_matrix(self):
+        failed, report = api.compare(samples(), samples())
+        self.assertFalse(failed)
+        for op in api.OPS:
+            for p in (50, 95, 99):
+                self.assertIn(f"| {op} | p{p} |", report)
+
+    def test_intermediate_read(self):
+        from threading import Barrier
+        data = {}
+        with self.assertRaisesRegex(ValueError, "Incorrect readback"):
+            api.exercise(data.__setitem__, lambda k: "bad" if k == "7" else data[k], Barrier(1))
+
+    def test_first_seed(self):
+        data = {}
+        with self.assertRaises(ValueError):
+            api.seed_history(data.__setitem__, lambda k: "bad" if k == "history:0" else data[k])
+
+    def test_dynamo_wrong_id(self):
+        from unittest.mock import patch
+        def respond(conn, op, **kwargs):
+            if op == "GetItem":
+                return {"Item": {"id": {"S": "wrong"}, "value": {"S": "-64" + "x"*256}}}
+        with patch.object(api, "dynamo", respond), self.assertRaisesRegex(ValueError, "primary key"):
+            api.dynamo_client(None)

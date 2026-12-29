@@ -53,5 +53,19 @@ class RegressionTest(unittest.TestCase):
                                      [sample(200)]*2 + [sample(1500)]*2 + [sample()])[0])
 
 
+    def test_wal_threshold_edges(self):
+        for field in ("size", "allocations"):
+            base = [sample(**{field: 1000})]*5
+            for value in (1250, 1251):
+                self.assertEqual(wal.compare(base, [sample(**{field: value})]*5)[0], value > 1250)
+        for value in (20, 21):
+            self.assertEqual(wal.compare([sample(10)]*5, [sample(value)]*5)[0], value > 20)
+
+    def test_duplicate_workload(self):
+        rows = [f"{name}-2 100 100 ns/op 0 B/op 0 allocs/op" for name in wal.EXPECTED]
+        with self.assertRaises(ValueError):
+            wal.parse("\n".join(rows + rows[:1]))
+
+
 if __name__ == "__main__":
     unittest.main()

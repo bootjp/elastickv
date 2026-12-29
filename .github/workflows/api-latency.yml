@@ -19,6 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
+      GOTOOLCHAIN: local
       GOMAXPROCS: '2'
       BASE: ${{ inputs.baseline || github.event.pull_request.base.sha || github.event.before }}
     steps:

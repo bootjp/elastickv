@@ -112,6 +112,8 @@ def dynamo_client(start):
 
         def read(key):
             item = dynamo(conn, "GetItem", Key={"id": {"S": key}}, ConsistentRead=True)
+            if item["Item"]["id"] != {"S": key}:
+                raise ValueError("Incorrect DynamoDB primary key")
             return item["Item"]["value"]["S"]
 
         fresh = exercise(write, read, start)
