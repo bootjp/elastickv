@@ -236,7 +236,8 @@ func Test_value_can_be_deleted(t *testing.T) {
 	nodes, adders, _ := createNode(t, 3)
 	defer shutdown(nodes)
 	c := rawKVClient(t, adders)
-	ctx := t.Context()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
 	key := []byte("test-key")
 
 	// These mutations finish in order on one Raft group. Other entries

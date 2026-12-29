@@ -69,3 +69,7 @@ high-bit-set indexes, up to the full unsigned range. Return each
 receipt immediately and after one or two proven nonadmissions.
 Only those prior refusals authorize another dispatch. A later success
 cannot replace a missing receipt, even during an active migration.
+
+Bound all six RPCs in the live deletion test with one 30-second context
+derived from the test context. A client waiting for a usable connection
+must not consume the entire package timeout.
