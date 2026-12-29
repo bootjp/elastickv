@@ -413,6 +413,14 @@ func runV4ReservationWithState(t *testing.T, parent context.Context, phaseD bool
 	call func(context.Context, *pb.GetTimestampResponse) (bool, error),
 ) (uint64, error) {
 	t.Helper()
+	caller, leader := newV4ReservationPeers(t, phaseD, state, call)
+	return requestV4DedicatedTimestamp(parent, caller, leader, phaseD)
+}
+
+func newV4ReservationPeers(t *testing.T, phaseD bool, state *kv.TSOStateMachine,
+	call func(context.Context, *pb.GetTimestampResponse) (bool, error),
+) (v4DedicatedTSOPeer, v4DedicatedTSOPeer) {
+	t.Helper()
 	leader := v4DedicatedTSOPeer{identity: &multiEnablementIdentity{address: "owner"}, state: state}
 	caller := v4DedicatedTSOPeer{network: &clusterbootstrap.BootstrapNetwork{}}
 	caller.network.Startup = func(ctx context.Context, group uint64, address, method string, in, out any) (bool, error) {
@@ -434,7 +442,7 @@ func runV4ReservationWithState(t *testing.T, parent context.Context, phaseD bool
 		}
 		return call(ctx, response)
 	}
-	return requestV4DedicatedTimestamp(parent, caller, leader, phaseD)
+	return caller, leader
 }
 
 func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
@@ -450,6 +458,7 @@ func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
 		{"cutover", false, time.Minute, 15 * time.Second, raftadmission.ErrClosed, time.Second, 4 * time.Second},
 		{"phase D", true, time.Minute, 30 * time.Second, status.Error(codes.DeadlineExceeded, "inspect prepare evidence"), 5 * time.Second, 16 * time.Second},
 		{"earlier parent", true, 3 * time.Second, 3 * time.Second, raftadmission.ErrStale, 500 * time.Millisecond, 2 * time.Second},
+		{"earlier cutover parent", false, 3 * time.Second, 3 * time.Second, raftadmission.ErrClosed, 500 * time.Millisecond, 2 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -458,7 +467,8 @@ func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
 				start := time.Now()
 				want := start.Add(tc.budget)
 				var attempts []context.Context
-				floor, err := runV4ReservationProbe(t, parent, tc.phaseD, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
+				state := newV4ReservationState(t, tc.phaseD)
+				caller, leader := newV4ReservationPeers(t, tc.phaseD, state, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
 					require.NoError(t, ctx.Err())
 					end, ok := ctx.Deadline()
 					require.True(t, ok)
@@ -469,9 +479,10 @@ func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
 						return true, errors.WithStack(tc.transient)
 					}
 					time.Sleep(time.Until(start.Add(tc.successAt)))
+					applyV4ReservationEnd(t, state, 10)
 					return true, nil
 				})
-				require.NoError(t, err)
+				floor := reserveV4DedicatedTimestamp(t, parent, caller, leader, tc.phaseD)
 				require.Equal(t, tc.successAt, time.Since(start))
 				require.Len(t, attempts, 3)
 				require.Equal(t, attempts[0].Done(), attempts[1].Done())

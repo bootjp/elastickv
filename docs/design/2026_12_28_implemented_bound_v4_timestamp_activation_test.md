@@ -79,7 +79,8 @@ still has time. A completed caller, unhandled call, terminal error
 or malformed success stops immediately. Validate a zero floor before
 Phase D and a positive floor after activation.
 
-The controlled bootstrap route checks the actual request and records
+The controlled bootstrap route uses the split fixture's reservation
+entry point to check the actual request and record
 the same absolute deadline across two refusals and a successful third
 call. Phase D succeeds at virtual second 16 after two five-second
 inspection timeouts. The other cases cover cutover and a shorter parent
