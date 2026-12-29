@@ -13,6 +13,45 @@ def samples():
 
 
 class TestLatency(unittest.TestCase):
+    def test_each_percentile_in_isolation(self):
+        for p, rank, floor in [(50, 250, 1), (95, 475, 1), (99, 495, 3)]:
+            for delta in [0, 1]:
+                base, candidate = samples(), samples()
+                for a, b in zip(base, candidate):
+                    a["GET"][rank:] = [9_000_000] * (500 - rank)
+                    b["GET"] = a["GET"].copy()
+                    b["GET"][rank - 1] += floor * 1_000_000 + delta
+                failed, report = api.compare(base, candidate)
+                self.assertEqual(failed, bool(delta))
+                self.assertEqual(report.count("REGRESSION"), delta)
+                if delta:
+                    self.assertIn(f"GET | p{p} |", next(row for row in report.splitlines()
+                                                      if "REGRESSION" in row))
+
+    def test_preserve_pairing(self):
+        def rounds(latencies):
+            rows = samples()
+            for row, ms in zip(rows, latencies):
+                row["GET"] = [ms * 1_000_000] * 500
+            return rows
+
+        base = rounds([1, 1, 1, 10, 10])
+        candidate = [4, 4, 4, 15, 1]
+        failed, report = api.compare(base, rounds(candidate))
+        self.assertTrue(failed)
+        self.assertIn("GET | p50 | 1.000 | 4.000 | 4/5 | REGRESSION", report)
+        self.assertFalse(api.compare(base, rounds(sorted(candidate)))[0])
+
+    def test_rejected_history_write(self):
+        with patch.object(api.socket, "create_connection") as connect, patch.object(api, "exercise") as exercise:
+            sock = connect.return_value.__enter__.return_value
+            stream = sock.makefile.return_value.__enter__.return_value
+            stream.readline.side_effect = [b"+OK\r\n"] * 256 + [b"-ERR rejected\r\n"]
+            with self.assertRaisesRegex(ValueError, "SET failed"):
+                api.redis_client(Barrier(1))
+            self.assertIn(b"history:256", sock.sendall.call_args.args[0])
+            exercise.assert_called_once()
+
     def test_each_api_tail_latency(self):
         for op in ("GET", "SET", "GetItem", "PutItem"):
             runs = samples()

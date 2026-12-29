@@ -27,6 +27,12 @@ def sample(ns=100, size=0, allocations=0):
 
 
 class RegressionTest(unittest.TestCase):
+    def test_preserve_pairing(self):
+        base = [sample(ns) for ns in (100, 100, 100, 1000, 1000)]
+        candidate = [400, 400, 400, 1500, 100]
+        self.assertTrue(wal.compare(base, [sample(ns) for ns in candidate])[0])
+        self.assertFalse(wal.compare(base, [sample(ns) for ns in sorted(candidate)])[0])
+
     def test_noise_and_outliers(self):
         base = [sample()] * 5
         for measurements in ([sample(120)] * 5, [sample(200)] * 3 + base[:2]):
