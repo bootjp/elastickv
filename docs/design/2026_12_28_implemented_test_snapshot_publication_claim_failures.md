@@ -59,3 +59,5 @@ byte at the original length must fail before manifest acquisition,
 preserve the stored bytes and leave the claim available. Verify the
 checksum supplied by HEAD when available. Only a matching size with
 no digest needs a body read. A known conflict must never start a PUT.
+Even a matching metadata digest cannot override a shorter or longer
+content length.

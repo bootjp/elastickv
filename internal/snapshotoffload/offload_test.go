@@ -316,12 +316,16 @@ func TestPublishRejectsExistingPayloadMismatchBeforeManifest(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		bad        []byte
-		headDigest bool
+		headDigest string
 		wantGet    bool
 	}{
 		{name: "different size", bad: []byte("different-payload")},
+		// Metadata can still name the expected digest when the length
+		// reported independently by the object store is wrong.
+		{name: "truncated with matching digest", bad: payload[:len(payload)-1], headDigest: hexSHA256Bytes(payload)},
+		{name: "extended with matching digest", bad: append(bytes.Clone(payload), 0), headDigest: hexSHA256Bytes(payload)},
 		{name: "wrong checksum", bad: corrupt, wantGet: true},
-		{name: "wrong HEAD digest", bad: corrupt, headDigest: true},
+		{name: "wrong HEAD digest", bad: corrupt, headDigest: hexSHA256Bytes(corrupt)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -333,9 +337,7 @@ func TestPublishRejectsExistingPayloadMismatchBeforeManifest(t *testing.T) {
 			store := &rejectingClaimStore{
 				PublishStore: local, rejectKey: manifestObject,
 				rejectErr: errors.New("unexpected manifest claim"), payloadKey: payloadObject,
-			}
-			if tc.headDigest {
-				store.payloadDigest = hexSHA256Bytes(tc.bad)
+				payloadDigest: tc.headDigest,
 			}
 			result, err := PublishPersistedSnapshot(ctx, PublishOptions{
 				Store: store, DataDir: seedPhysicalSnapshot(t, root, payload, 11, 4, singlePeer()),
