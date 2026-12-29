@@ -1,6 +1,6 @@
 """Compare matched Go benchmarks. Run from the parent of baseline/ and candidate/."""
 import json
-import math
+from decimal import Decimal, InvalidOperation
 import os
 from pathlib import Path
 import re
@@ -16,7 +16,7 @@ EXPECTED = {
     "BenchmarkMVCCWALUncommitted42MiB",
 }
 # Require both relative and absolute movement to suppress timing and rounding noise.
-LIMITS = {"ns/op": (1.35, 10), "B/op": (1.25, 64), "allocs/op": (1.25, 2)}
+LIMITS = {"ns/op": (Decimal("1.35"), 10), "B/op": (Decimal("1.25"), 64), "allocs/op": (Decimal("1.25"), 2)}
 
 
 def parse(raw):
@@ -30,10 +30,16 @@ def parse(raw):
         for value, unit in zip(fields[::2], fields[1::2], strict=True):
             if unit in values:
                 raise ValueError(f"Duplicate unit: {unit}")
-            values[unit] = float(value)
+            try:
+                number = Decimal(value)
+            except InvalidOperation as exc:
+                raise ValueError(line) from exc
+            if not number.is_finite() or number < 0:
+                raise ValueError(line)
+            values[unit] = number
         if key in rows or int(iterations) < 1 or values["ns/op"] <= 0:
             raise ValueError(line)
-        if any(not math.isfinite(values[u]) or values[u] < 0 for u in LIMITS):
+        if not LIMITS.keys() <= values.keys():
             raise ValueError(line)
         rows[key] = values
     if rows.keys() != EXPECTED:

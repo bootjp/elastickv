@@ -168,6 +168,7 @@ def trial(binary, log):
             except subprocess.TimeoutExpired:
                 server.kill()
                 server.wait()
+                raise
 
 
 def compare(base, candidate):

@@ -67,5 +67,12 @@ class RegressionTest(unittest.TestCase):
             wal.parse("\n".join(rows + rows[:1]))
 
 
+    def test_exact_noise_boundaries(self):
+        for size in (64, 65):
+            self.assertEqual(wal.compare([sample()]*5, [sample(size=size)]*5)[0], size > 64)
+        for ns in ("20.01", "20.02"):
+            self.assertEqual(wal.compare([sample("10.01")]*5, [sample(ns)]*5)[0], ns == "20.02")
+
+
 if __name__ == "__main__":
     unittest.main()

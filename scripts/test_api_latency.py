@@ -110,6 +110,31 @@ class TestLatency(unittest.TestCase):
         from unittest.mock import patch
         def respond(conn, op, **kwargs):
             if op == "GetItem":
+                self.assertIs(kwargs["ConsistentRead"], True)
                 return {"Item": {"id": {"S": "wrong"}, "value": {"S": "-64" + "x"*256}}}
         with patch.object(api, "dynamo", respond), self.assertRaisesRegex(ValueError, "primary key"):
             api.dynamo_client(None)
+
+    def test_percentile_ranks(self):
+        runs = samples()
+        for row in runs:
+            row["GET"][:26] = [7_000_000] * 26
+            row["GET"][:6] = [12_000_000] * 6
+        _, report = api.compare(samples(), runs)
+        for p, ms in [(50, 2), (95, 7), (99, 12)]:
+            self.assertIn(f"GET | p{p} | 2.000 | {ms}.000 |", report)
+
+    def test_redis_phase_order(self):
+        from threading import Barrier
+        from unittest.mock import patch
+        with patch.object(api.socket, "create_connection"), patch.object(api, "exercise") as exercise, \
+                patch.object(api, "seed_history") as seed:
+            steps = []
+            def measure(*args):
+                steps.append("measure")
+                return {"write": [1], "read": [1]}
+            exercise.side_effect = measure
+            seed.side_effect = lambda *args: steps.append("seed")
+            api.redis_client(Barrier(1))
+            self.assertEqual(steps, ["measure", "seed", "measure"])
+            self.assertEqual(seed.call_args.args, exercise.call_args.args[:2])
