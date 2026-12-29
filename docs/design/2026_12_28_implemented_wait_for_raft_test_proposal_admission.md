@@ -114,3 +114,6 @@ the retry and then accepts one proposal. A successful result, wrapped
 leadership loss and cancellation must each reach the caller without a
 second handoff. The route check requires distinct node IDs and a
 positive index before waiting for application on the follower.
+With virtual time the gate stays closed through several retries. A
+deadline during that wait must return without allocating a proposal.
+Cancellation after handoff must wake the caller even without a reply.

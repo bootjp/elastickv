@@ -339,6 +339,63 @@ func proposeAfterStorageAdmission(ctx context.Context, engine *Engine, payload [
 	}
 }
 
+func startAdmissionProposal(ctx context.Context, engine *Engine, payload []byte) <-chan proposalResult {
+	done := make(chan proposalResult, 1)
+	go func() {
+		result, err := proposeAfterStorageAdmission(ctx, engine, payload)
+		done <- proposalResult{result: result, err: err}
+	}()
+	return done
+}
+
+func TestProposeAfterStorageAdmissionDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		engine := newPipelineAdmissionFixture(t)
+		engine.proposeCh = make(chan proposalRequest, 1)
+		engine.storagePipeline.bulkPaused.Store(true)
+		// Expire between retry ticks so the context must interrupt a wait.
+		budget := 2500 * time.Microsecond
+		ctx, cancel := context.WithTimeout(t.Context(), budget)
+		defer cancel()
+		start := time.Now()
+		done := startAdmissionProposal(ctx, engine, []byte("still paused"))
+		time.Sleep(1500 * time.Microsecond)
+		synctest.Wait()
+		require.Empty(t, done)
+		require.Empty(t, engine.proposeCh)
+		got := <-done
+		require.ErrorIs(t, got.err, context.DeadlineExceeded)
+		require.Nil(t, got.result)
+		require.Equal(t, budget, time.Since(start))
+		require.Empty(t, engine.proposeCh)
+		require.Zero(t, engine.nextRequestID.Load())
+	})
+}
+
+func TestProposeAfterStorageAdmissionCallerCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		engine := newPipelineAdmissionFixture(t)
+		engine.proposeCh = make(chan proposalRequest, 1)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := startAdmissionProposal(ctx, engine, []byte("no reply"))
+		req := <-engine.proposeCh
+		// Release even a detached proposer if an assertion below fails.
+		defer func() { req.done <- proposalResult{err: context.Canceled} }()
+		cancel()
+		synctest.Wait()
+		select {
+		case got := <-done:
+			require.ErrorIs(t, got.err, context.Canceled)
+			require.Nil(t, got.result)
+		default:
+			t.Fatal("caller cancellation did not interrupt the pending proposal")
+		}
+		require.Empty(t, engine.proposeCh)
+		require.Equal(t, uint64(1), engine.nextRequestID.Load())
+	})
+}
+
 func TestProposeAfterStorageAdmissionStopsAfterHandoff(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -356,13 +413,10 @@ func TestProposeAfterStorageAdmissionStopsAfterHandoff(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 				defer cancel()
 				payload := []byte("single handoff")
-				done := make(chan proposalResult, 1)
-				go func() {
-					result, err := proposeAfterStorageAdmission(ctx, engine, payload)
-					done <- proposalResult{result: result, err: err}
-				}()
+				done := startAdmissionProposal(ctx, engine, payload)
 
-				// Hold the real ingress gate until the caller is waiting to retry.
+				// Keep the gate closed across several retry intervals.
+				time.Sleep(3500 * time.Microsecond)
 				synctest.Wait()
 				require.Empty(t, done)
 				require.Empty(t, engine.proposeCh)
@@ -370,6 +424,7 @@ func TestProposeAfterStorageAdmissionStopsAfterHandoff(t *testing.T) {
 				select {
 				case req := <-engine.proposeCh:
 					require.Equal(t, payload, req.payload)
+					require.Equal(t, uint64(1), req.id)
 					req.done <- tc.reply
 				case <-ctx.Done():
 					t.Fatal("proposal did not resume after admission")
