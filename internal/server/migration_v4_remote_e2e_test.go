@@ -1048,8 +1048,11 @@ func waitV4HistoryFences(parent context.Context, rt *clusterbootstrap.GroupRunti
 	defer cancel()
 	for ctx.Err() == nil {
 		err := enableV4HistoryFences(ctx, rt)
-		if err == nil || ctx.Err() != nil {
+		if err == nil {
 			return ctx.Err()
+		}
+		if ended := ctx.Err(); ended != nil {
+			return errors.Join(ended, err)
 		}
 		if !errors.IsAny(err, raftadmission.ErrClosed, raftadmission.ErrStale, raftengine.ErrStaleAdmissionTerm,
 			raftengine.ErrLeadershipLost, raftengine.ErrNotLeader, raftengine.ErrVersionCASUnavailable) {
@@ -1057,7 +1060,7 @@ func waitV4HistoryFences(parent context.Context, rt *clusterbootstrap.GroupRunti
 		}
 		select {
 		case <-ctx.Done():
-			return errors.Wrapf(ctx.Err(), "waiting for history activation after %v", err)
+			return errors.Wrap(errors.Join(ctx.Err(), err), "waiting for history activation")
 		case <-time.After(35 * time.Millisecond):
 		}
 	}

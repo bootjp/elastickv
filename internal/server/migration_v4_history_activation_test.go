@@ -166,11 +166,12 @@ func checkV4HistoryAdmissionRetry(t *testing.T, refusal error) {
 }
 
 func TestV4HistoryFencesRetryVersionCASWithinOneBudget(t *testing.T) {
-	t.Run("CAS refusal", func(t *testing.T) { checkV4HistoryFinalRetry(t, false) })
-	t.Run("revoked after success", func(t *testing.T) { checkV4HistoryFinalRetry(t, true) })
+	t.Run("CAS refusal", func(t *testing.T) { checkV4HistoryFinalRetry(t, false, raftengine.ErrVersionCASUnavailable) })
+	t.Run("revoked after success", func(t *testing.T) { checkV4HistoryFinalRetry(t, true, nil) })
+	t.Run("revoked during second proposal", func(t *testing.T) { checkV4HistoryFinalRetry(t, true, context.Canceled) })
 }
 
-func checkV4HistoryFinalRetry(t *testing.T, revoke bool) {
+func checkV4HistoryFinalRetry(t *testing.T, revoke bool, resultErr error) {
 	t.Helper()
 	engine := &raftenginetest.StubEngine{StatusValue: raftengine.Status{Term: 4, ConfigurationIndex: 7}}
 	rt := newV4HistoryTarget(t, engine)
@@ -178,7 +179,7 @@ func checkV4HistoryFinalRetry(t *testing.T, revoke bool) {
 	_, bounded := parent.Deadline()
 	require.False(t, bounded)
 	var deadline time.Time
-	var admission <-chan struct{}
+	var admission context.Context
 	calls := 0
 	earliest := time.Now().Add(15 * time.Second)
 	engine.ProposeFunc = func(ctx context.Context, data []byte) (*raftengine.ProposalResult, error) {
@@ -198,30 +199,27 @@ func checkV4HistoryFinalRetry(t *testing.T, revoke bool) {
 			require.Equal(t, kv.EncodeCommitTSFenceActivation(), data)
 			require.False(t, attached)
 			if calls == 3 {
-				require.NotEqual(t, admission, ctx.Done())
-				select {
-				case <-admission:
-				default:
-					t.Fatal("previous admission still live")
-				}
+				require.NotEqual(t, admission.Done(), ctx.Done())
+				require.ErrorIs(t, admission.Err(), context.Canceled)
 			}
-			admission = ctx.Done()
+			admission = ctx
 		case 2, 4:
 			require.Equal(t, kv.EncodeMigrationVersionIdentityActivation(), data)
-			require.Equal(t, admission, ctx.Done())
+			require.Equal(t, admission.Done(), ctx.Done())
 			require.True(t, attached)
 			require.Equal(t, engine.StatusValue.Term, proof.Term)
 			require.Equal(t, engine.StatusValue.ConfigurationIndex, proof.ConfigurationIndex)
 			if calls == 2 {
 				engine.StatusValue = raftengine.Status{Term: 5, ConfigurationIndex: 9}
-				if !revoke {
-					return nil, raftengine.ErrVersionCASUnavailable
+				if revoke {
+					// Either the proposal or finish may observe the revocation.
+					bootstrapIngressObserve(t, rt.BootstrapDomain.Admission, 2)
+					require.ErrorIs(t, ctx.Err(), context.Canceled)
+					bootstrapTransportRepublish(t, &clusterbootstrap.StartupPublicKVGate{Domain: rt.BootstrapDomain})
 				}
-				// Finish must notice the term change even when the owner
-				// returns a valid acknowledgement instead of cancellation.
-				bootstrapIngressObserve(t, rt.BootstrapDomain.Admission, 2)
-				require.ErrorIs(t, ctx.Err(), context.Canceled)
-				bootstrapTransportRepublish(t, &clusterbootstrap.StartupPublicKVGate{Domain: rt.BootstrapDomain})
+				if resultErr != nil {
+					return nil, resultErr
+				}
 			}
 		default:
 			t.Fatal("unexpected extra activation attempt")
@@ -340,6 +338,29 @@ func TestV4HistoryFencesIdentifyRevokedAdmission(t *testing.T) {
 	err = enableV4HistoryFences(t.Context(), rt)
 	require.ErrorIs(t, err, raftadmission.ErrStale)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestV4HistoryFencesKeepFailureOnCancellation(t *testing.T) {
+	for i, stage := range []string{"commit timestamp fence", "migration version identity"} {
+		t.Run(stage, func(t *testing.T) {
+			parent, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			calls := 0
+			engine := &raftenginetest.StubEngine{ProposeFunc: func(context.Context, []byte) (*raftengine.ProposalResult, error) {
+				calls++
+				if calls == i+1 {
+					cancel()
+					return nil, clusterbootstrap.ErrBootstrapAdmissionPayload
+				}
+				return &raftengine.ProposalResult{CommitIndex: uint64(calls)}, nil
+			}}
+			err := waitV4HistoryFences(parent, newV4HistoryTarget(t, engine))
+			require.Equal(t, i+1, calls)
+			require.ErrorIs(t, err, context.Canceled)
+			require.ErrorIs(t, err, clusterbootstrap.ErrBootstrapAdmissionPayload)
+			require.ErrorContains(t, err, stage)
+		})
+	}
 }
 
 func TestV4HistoryFencesStopWhenParentCanceled(t *testing.T) {
