@@ -73,3 +73,8 @@ cannot replace a missing receipt, even during an active migration.
 Bound all six RPCs in the live deletion test with one 30-second context
 derived from the test context. A client waiting for a usable connection
 must not consume the entire package timeout.
+
+Check the mutation type, key and payload at every dispatch, including
+those following a proven refusal. Pass two distinct transaction receipts
+through the real single-group coordinator and both handlers so a swap
+between timestamp and index cannot pass on ordering alone.

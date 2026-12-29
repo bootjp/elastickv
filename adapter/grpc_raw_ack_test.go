@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/raftengine/raftenginetest"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
@@ -13,15 +15,28 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+const rawReceiptKey = "jepsen-grpc/raw/79"
+
 // A missing receipt or a zero index cannot prove application.
 type rawReceiptCoordinator struct {
 	kv.Coordinator
+	t          *testing.T
+	op         kv.OP
 	receipt    *kv.CoordinateResponse
 	refusals   []error
 	dispatches int
 }
 
-func (c *rawReceiptCoordinator) Dispatch(context.Context, *kv.OperationGroup[kv.OP]) (*kv.CoordinateResponse, error) {
+func (c *rawReceiptCoordinator) Dispatch(_ context.Context, req *kv.OperationGroup[kv.OP]) (*kv.CoordinateResponse, error) {
+	c.t.Helper()
+	// Inspect each attempt before the next one can change the request.
+	require.NotNil(c.t, req)
+	require.False(c.t, req.IsTxn)
+	want := &kv.Elem[kv.OP]{Op: c.op, Key: []byte(rawReceiptKey)}
+	if c.op == kv.Put {
+		want.Value = []byte("11")
+	}
+	require.Equal(c.t, []*kv.Elem[kv.OP]{want}, req.Elems)
 	c.dispatches++
 	if c.dispatches <= len(c.refusals) {
 		return nil, c.refusals[c.dispatches-1]
@@ -88,10 +103,10 @@ func TestRawPutDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T) {
 func checkRawPutDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T, st store.MVCCStore, refusals []error) {
 	t.Helper()
 	ctx := t.Context()
-	key := []byte("jepsen-grpc/raw/79")
+	key := []byte(rawReceiptKey)
 	require.NoError(t, st.PutAt(ctx, key, []byte("10"), 10, 0))
 	for _, receipt := range []*kv.CoordinateResponse{nil, {}, {CommitTS: 1002}} {
-		coordinator := &rawReceiptCoordinator{receipt: receipt, refusals: refusals}
+		coordinator := &rawReceiptCoordinator{t: t, op: kv.Put, receipt: receipt, refusals: refusals}
 		server := NewGRPCServer(st, coordinator)
 
 		put, err := server.RawPut(ctx, &pb.RawPutRequest{Key: key, Value: []byte("11")})
@@ -114,10 +129,10 @@ func TestRawDeleteDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T) {
 func checkRawDeleteDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T, st store.MVCCStore, refusals []error) {
 	t.Helper()
 	ctx := t.Context()
-	key := []byte("jepsen-grpc/raw/79")
+	key := []byte(rawReceiptKey)
 	require.NoError(t, st.PutAt(ctx, key, []byte("10"), 10, 0))
 	for _, receipt := range []*kv.CoordinateResponse{nil, {}, {CommitTS: 1002}} {
-		coordinator := &rawReceiptCoordinator{receipt: receipt, refusals: refusals}
+		coordinator := &rawReceiptCoordinator{t: t, op: kv.Del, receipt: receipt, refusals: refusals}
 		server := NewGRPCServer(st, coordinator)
 
 		deleted, err := server.RawDelete(ctx, &pb.RawDeleteRequest{Key: key})
@@ -132,6 +147,46 @@ func checkRawDeleteDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T, st store.
 	}
 }
 
+// Pin the receipt below the real coordinator as well. A monotonically
+// increasing HLC could otherwise pass the live test's ordering checks.
+type rawReceiptTransaction struct {
+	kv.Transactional
+	t       *testing.T
+	indexes []uint64
+}
+
+func (x *rawReceiptTransaction) Commit(_ context.Context, requests []*pb.Request) (*kv.TransactionResponse, error) {
+	x.t.Helper()
+	require.Len(x.t, requests, 1)
+	require.NotEmpty(x.t, x.indexes)
+	index := x.indexes[0]
+	x.indexes = x.indexes[1:]
+	require.NotEqual(x.t, index, requests[0].GetTs())
+	return &kv.TransactionResponse{CommitIndex: index}, nil
+}
+
+func TestRawMutationsReturnTransactionIndex(t *testing.T) {
+	t.Parallel()
+	engine := &raftenginetest.StubEngine{}
+	engine.StateValue = raftengine.StateLeader
+	txn := &rawReceiptTransaction{t: t, indexes: []uint64{17, 42}}
+	coord := kv.NewCoordinatorWithEngine(txn, engine)
+	t.Cleanup(func() { require.NoError(t, coord.Close()) })
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	server := NewGRPCServer(st, coord)
+	key := []byte(rawReceiptKey)
+	put, err := server.RawPut(t.Context(), &pb.RawPutRequest{Key: key, Value: []byte("11")})
+	require.NoError(t, err)
+	require.True(t, put.GetSuccess())
+	require.Equal(t, uint64(17), put.GetCommitIndex())
+	deleted, err := server.RawDelete(t.Context(), &pb.RawDeleteRequest{Key: key})
+	require.NoError(t, err)
+	require.True(t, deleted.GetSuccess())
+	require.Equal(t, uint64(42), deleted.GetCommitIndex())
+	require.Empty(t, txn.indexes)
+}
+
 func TestRawMutationsReturnAppliedIndex(t *testing.T) {
 	t.Parallel()
 	runRawReceiptStores(t, checkRawMutationsReturnAppliedIndex)
@@ -140,7 +195,7 @@ func TestRawMutationsReturnAppliedIndex(t *testing.T) {
 func checkRawMutationsReturnAppliedIndex(t *testing.T, st store.MVCCStore, refusals []error) {
 	t.Helper()
 	ctx := t.Context()
-	key := []byte("jepsen-grpc/raw/79")
+	key := []byte(rawReceiptKey)
 
 	// Neither field orders the other. Also exercise low bits above the
 	// exact integer range of a float64 and an index without an HLC.
@@ -154,7 +209,7 @@ func checkRawMutationsReturnAppliedIndex(t *testing.T, st store.MVCCStore, refus
 		{CommitIndex: 42, CommitTS: 0},
 		{CommitIndex: 1<<63 + 3, CommitTS: 0},
 	} {
-		coordinator := &rawReceiptCoordinator{receipt: &receipt, refusals: refusals}
+		coordinator := &rawReceiptCoordinator{t: t, op: kv.Put, receipt: &receipt, refusals: refusals}
 		server := NewGRPCServer(st, coordinator)
 		want := receipt.CommitIndex
 		put, err := server.RawPut(ctx, &pb.RawPutRequest{Key: key, Value: []byte("11")})
@@ -163,7 +218,7 @@ func checkRawMutationsReturnAppliedIndex(t *testing.T, st store.MVCCStore, refus
 		require.Equal(t, want, put.GetCommitIndex())
 		require.Equal(t, len(refusals)+1, coordinator.dispatches)
 
-		coordinator = &rawReceiptCoordinator{receipt: &receipt, refusals: refusals}
+		coordinator = &rawReceiptCoordinator{t: t, op: kv.Del, receipt: &receipt, refusals: refusals}
 		server = NewGRPCServer(st, coordinator)
 		deleted, err := server.RawDelete(ctx, &pb.RawDeleteRequest{Key: key})
 		require.NoError(t, err)
