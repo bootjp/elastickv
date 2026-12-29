@@ -25,9 +25,10 @@ type rawReceiptCoordinator struct {
 	receipt    *kv.CoordinateResponse
 	refusals   []error
 	dispatches int
+	cancel     context.CancelFunc
 }
 
-func (c *rawReceiptCoordinator) Dispatch(_ context.Context, req *kv.OperationGroup[kv.OP]) (*kv.CoordinateResponse, error) {
+func (c *rawReceiptCoordinator) Dispatch(ctx context.Context, req *kv.OperationGroup[kv.OP]) (*kv.CoordinateResponse, error) {
 	c.t.Helper()
 	// Inspect each attempt before the next one can change the request.
 	require.NotNil(c.t, req)
@@ -45,6 +46,11 @@ func (c *rawReceiptCoordinator) Dispatch(_ context.Context, req *kv.OperationGro
 		// An illegal replay would mask a lost receipt with a later success.
 		return &kv.CoordinateResponse{CommitIndex: 999}, nil
 	}
+	if c.cancel != nil {
+		require.NoError(c.t, ctx.Err())
+		c.cancel() // The new dispatch has started, so the earlier proof no longer applies.
+		require.ErrorIs(c.t, ctx.Err(), context.Canceled)
+	}
 	return c.receipt, nil
 }
 
@@ -57,6 +63,11 @@ func (*rawReceiptCoordinator) IsLeaderForKey([]byte) bool { return true }
 func requireMissingRawReceipt(t *testing.T, err error, coordinator *rawReceiptCoordinator) {
 	t.Helper()
 	require.Equal(t, len(coordinator.refusals)+1, coordinator.dispatches, "a missing receipt does not authorize a replay")
+	requireRawIndeterminate(t, err)
+}
+
+func requireRawIndeterminate(t *testing.T, err error) {
+	t.Helper()
 	st, ok := status.FromError(err)
 	require.True(t, ok)
 	require.Equal(t, codes.Unknown, st.Code())
@@ -165,26 +176,65 @@ func (x *rawReceiptTransaction) Commit(_ context.Context, requests []*pb.Request
 	return &kv.TransactionResponse{CommitIndex: index}, nil
 }
 
+func checkRawReceiptRPC(t *testing.T, ctx context.Context, server *GRPCServer, op kv.OP, want uint64) {
+	t.Helper()
+	key := []byte(rawReceiptKey)
+	var response interface {
+		GetSuccess() bool
+		GetCommitIndex() uint64
+	}
+	var err error
+	if op == kv.Put {
+		response, err = server.RawPut(ctx, &pb.RawPutRequest{Key: key, Value: []byte("11")})
+	} else {
+		response, err = server.RawDelete(ctx, &pb.RawDeleteRequest{Key: key})
+	}
+	if want == 0 {
+		requireRawIndeterminate(t, err)
+	} else {
+		require.NoError(t, err)
+	}
+	require.Equal(t, want != 0, response.GetSuccess())
+	require.Equal(t, want, response.GetCommitIndex())
+}
+
+func TestRawHandoffCancellationDuringDispatch(t *testing.T) {
+	t.Parallel()
+	proof := handoffNonadmissionProof(t)
+	st := &handoffTestStore{MVCCStore: store.NewMVCCStore()}
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	for _, op := range []kv.OP{kv.Put, kv.Del} {
+		for _, receipt := range []*kv.CoordinateResponse{nil, {CommitTS: 73}, {CommitIndex: 42}} {
+			ctx, cancel := context.WithCancel(t.Context())
+			c := &rawReceiptCoordinator{t: t, op: op, refusals: []error{proof}, receipt: receipt, cancel: cancel}
+			var want uint64
+			if receipt != nil {
+				want = receipt.CommitIndex
+			}
+			checkRawReceiptRPC(t, ctx, NewGRPCServer(st, c), op, want)
+			cancel()
+			require.Equal(t, 2, c.dispatches)
+		}
+	}
+}
+
 func TestRawMutationsReturnTransactionIndex(t *testing.T) {
 	t.Parallel()
 	engine := &raftenginetest.StubEngine{}
 	engine.StateValue = raftengine.StateLeader
-	txn := &rawReceiptTransaction{t: t, indexes: []uint64{17, 42}}
+	txn := &rawReceiptTransaction{t: t}
 	coord := kv.NewCoordinatorWithEngine(txn, engine)
 	t.Cleanup(func() { require.NoError(t, coord.Close()) })
 	st := store.NewMVCCStore()
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	server := NewGRPCServer(st, coord)
-	key := []byte(rawReceiptKey)
-	put, err := server.RawPut(t.Context(), &pb.RawPutRequest{Key: key, Value: []byte("11")})
-	require.NoError(t, err)
-	require.True(t, put.GetSuccess())
-	require.Equal(t, uint64(17), put.GetCommitIndex())
-	deleted, err := server.RawDelete(t.Context(), &pb.RawDeleteRequest{Key: key})
-	require.NoError(t, err)
-	require.True(t, deleted.GetSuccess())
-	require.Equal(t, uint64(42), deleted.GetCommitIndex())
-	require.Empty(t, txn.indexes)
+	for _, op := range []kv.OP{kv.Put, kv.Del} {
+		for _, index := range []uint64{17, 0, 1<<53 + 17, 1<<63 + 43, ^uint64(0)} {
+			txn.indexes = []uint64{index}
+			checkRawReceiptRPC(t, t.Context(), server, op, index)
+			require.Empty(t, txn.indexes)
+		}
+	}
 }
 
 func TestRawMutationsReturnAppliedIndex(t *testing.T) {

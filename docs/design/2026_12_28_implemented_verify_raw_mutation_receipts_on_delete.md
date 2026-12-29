@@ -77,4 +77,7 @@ must not consume the entire package timeout.
 Check the mutation type, key and payload at every dispatch, including
 those following a proven refusal. Pass two distinct transaction receipts
 through the real single-group coordinator and both handlers so a swap
-between timestamp and index cannot pass on ordering alone.
+between timestamp and index cannot pass on ordering alone. Check zero
+and full-width indexes here as well. When cancellation arrives during
+a handoff redispatch, the new outcome supersedes the earlier refusal,
+including when the new submission has no receipt.
