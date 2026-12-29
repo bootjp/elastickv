@@ -58,4 +58,5 @@ row contributes one record and 24 logical bytes to
 `transaction_retirement_unproven`, leaving the unknown-format count
 and bytes at zero. The older row has a different, unrecognized body.
 The marker key and its canonical value are tested on both sides of
-their exact lengths.
+their exact lengths. The reader must also reject a same-length
+case variant, the encryption flag and a reserved flag bit.

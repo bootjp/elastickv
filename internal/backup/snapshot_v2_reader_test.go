@@ -132,6 +132,10 @@ func TestV2SnapshotControlMetadata(t *testing.T) {
 	canonical := append(make([]byte, snapshotValueHeaderSize), 1)
 	tombstone := bytes.Clone(canonical)
 	tombstone[0] = 1
+	encrypted := bytes.Clone(canonical)
+	encrypted[0] = 0x02
+	reserved := bytes.Clone(canonical)
+	reserved[0] = 0x80
 	expiring := bytes.Clone(canonical)
 	binary.LittleEndian.PutUint64(expiring[1:snapshotValueHeaderSize], 42)
 	// An unknown tag-zero name can resemble an ordinary versioned key.
@@ -143,11 +147,14 @@ func TestV2SnapshotControlMetadata(t *testing.T) {
 		wantErr error
 	}{
 		{name: "rebased", key: marker, value: canonical},
+		{name: "case variant", key: marker[:len(marker)-1] + "S", value: canonical, wantErr: ErrSnapshotProtectedControlMetadata},
 		{name: "extended key", key: marker + "x", value: canonical, wantErr: ErrSnapshotProtectedControlMetadata},
 		{name: "short key", key: marker[:len(marker)-1], value: canonical, wantErr: ErrSnapshotProtectedControlMetadata},
 		{name: "extended value", key: marker, value: append(bytes.Clone(canonical), 0), wantErr: ErrSnapshotProtectedControlMetadata},
 		{name: "short value", key: marker, value: canonical[:len(canonical)-1], wantErr: ErrSnapshotProtectedControlMetadata},
 		{name: "deleted marker", key: marker, value: tombstone, wantErr: ErrSnapshotProtectedControlMetadata},
+		{name: "encrypted marker", key: marker, value: encrypted, wantErr: ErrSnapshotProtectedControlMetadata},
+		{name: "reserved flag", key: marker, value: reserved, wantErr: ErrSnapshotProtectedControlMetadata},
 		{name: "expiring marker", key: marker, value: expiring, wantErr: ErrSnapshotProtectedControlMetadata},
 		{name: "unknown metadata", key: unknown, value: canonical, wantErr: ErrSnapshotV2Key},
 		{name: "malformed", key: marker, value: append(make([]byte, snapshotValueHeaderSize), 2), wantErr: ErrSnapshotProtectedControlMetadata},
