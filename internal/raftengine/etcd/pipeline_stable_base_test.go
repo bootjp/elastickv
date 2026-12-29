@@ -28,11 +28,20 @@ func TestPipelineStableBaseRange(t *testing.T) {
 	for i, entry := range all {
 		require.Same(t, entries[i+1], entry)
 	}
+	middle, err := ms.Entries(3, 5, math.MaxUint64)
+	require.NoError(t, err)
+	require.Len(t, middle, 2)
+	require.Equal(t, 2, cap(middle))
+	require.Same(t, &all[1], &middle[0])
+	require.Same(t, entries[2], middle[0])
+	require.Same(t, entries[3], middle[1])
+
+	total := uint64(proto.Size(entries[1]) + proto.Size(entries[2]))
 	for _, tc := range []struct {
 		limit uint64
 		want  int
 	}{
-		{0, 1}, {uint64(proto.Size(entries[1])), 1}, {math.MaxUint64 - 1, 2}, {math.MaxUint64, 2},
+		{total - 1, 1}, {total, 2}, {0, 1}, {uint64(proto.Size(entries[1])), 1}, {math.MaxUint64 - 1, 2}, {math.MaxUint64, 2},
 	} {
 		part, err := ms.Entries(2, 4, tc.limit)
 		require.NoError(t, err)
