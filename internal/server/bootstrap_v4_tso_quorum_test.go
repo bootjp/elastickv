@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bootjp/elastickv/adapter"
@@ -160,50 +161,67 @@ func activateV4DedicatedPhaseD(t *testing.T, ctx context.Context, peers []v4Dedi
 
 func reserveV4DedicatedTimestamp(t *testing.T, ctx context.Context, caller, leader v4DedicatedTSOPeer, phaseD bool) uint64 {
 	t.Helper()
+	floor, err := requestV4DedicatedTimestamp(ctx, caller, leader, phaseD)
+	require.NoError(t, err, "dedicated timestamp reservation (phase D=%t)", phaseD)
+	return floor
+}
+
+func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4DedicatedTSOPeer, phaseD bool) (uint64, error) {
 	// Phase D prepares the data groups, then commits and releases the floor.
-	// Bound the whole exchange, including retries, with one RPC context.
+	// The single deadline includes time spent waiting between attempts.
 	budget := enablementE2EWait
 	if phaseD {
 		budget += enablementE2EWait
 	}
-	ctx, cancel := context.WithTimeout(ctx, budget)
+	ctx, cancel := context.WithTimeout(parent, budget)
 	defer cancel()
 	for {
-		require.NoError(t, ctx.Err())
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		response := &pb.GetTimestampResponse{}
 		handled, err := caller.network.Startup(ctx, noderuntime.DedicatedTSORaftGroupID, leader.identity.address,
 			pb.Distribution_GetTimestamp_FullMethodName, &pb.GetTimestampRequest{Count: 1, ActivateCutover: true, ActivatePhaseD: phaseD}, response)
-		require.True(t, handled)
-		if err == nil {
-			// A second reservation must never hide an invalid successful reply.
-			require.NoError(t, ctx.Err())
-			require.Greater(t, response.GetTimestamp(), response.GetPhaseDFloor())
-			require.Equal(t, uint32(1), response.GetCount())
-			require.True(t, response.GetCommittedByDedicatedTso())
-			require.True(t, response.GetCutoverActive())
-			require.Equal(t, phaseD, response.GetPhaseDActive())
-			return response.GetPhaseDFloor()
+		if ctx.Err() != nil {
+			return 0, errors.Wrapf(ctx.Err(), "reservation ended during RPC (last error %v)", err)
 		}
-		// A leadership transfer can cancel the peer's admission context
-		// independently of the caller. Never retry a canceled caller.
-		if ctx.Err() != nil || !retryableV4ReservationError(err) {
-			t.Fatalf("dedicated timestamp reservation (phase D=%t): %v", phaseD, err)
+		if !handled {
+			return 0, errors.Errorf("dedicated timestamp RPC was not handled (error %v)", err)
+		}
+		if err == nil {
+			return validateV4TimestampReservation(response, phaseD)
+		}
+		if !retryableV4ReservationError(err, phaseD) {
+			return 0, errors.WithStack(err)
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatalf("dedicated timestamp reservation (phase D=%t): %v, last error: %v", phaseD, ctx.Err(), err)
+			return 0, errors.Wrapf(ctx.Err(), "waiting to retry reservation after %v", err)
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
 }
 
-func retryableV4ReservationError(err error) bool {
+func validateV4TimestampReservation(r *pb.GetTimestampResponse, phaseD bool) (uint64, error) {
+	floor := r.GetPhaseDFloor()
+	if r.GetTimestamp() <= floor || r.GetCount() != 1 || !r.GetCommittedByDedicatedTso() ||
+		!r.GetCutoverActive() || r.GetPhaseDActive() != phaseD || (floor != 0) != phaseD {
+		return 0, errors.Errorf("invalid timestamp reservation (phase D=%t): %v", phaseD, r)
+	}
+	return floor, nil
+}
+
+func retryableV4ReservationError(err error, phaseD bool) bool {
 	if errors.IsAny(err, raftadmission.ErrClosed, raftadmission.ErrStale, context.Canceled, kv.ErrTSOPhaseDActivationPending) {
 		return true
 	}
-	// The fixture pins the TSO leader. A failed precondition may also mean
-	// a missing activation gate, so report it immediately.
+	// A remote prepare inspection has its own shorter deadline in Phase D.
+	// Only the caller can decide whether the shared budget is still live.
 	code := status.Code(err)
+	if code == codes.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
+		return phaseD
+	}
+	// FailedPrecondition can indicate a missing activation gate.
 	return code == codes.Unavailable || code == codes.Aborted || code == codes.Canceled || code == codes.ResourceExhausted
 }
 
@@ -216,13 +234,163 @@ func TestV4ReservationRetryPolicy(t *testing.T) {
 		{codes.Aborted, true},
 		{codes.Canceled, true},
 		{codes.ResourceExhausted, true},
-		{codes.FailedPrecondition, false}, // An activation gate can be missing.
-		{codes.DeadlineExceeded, false},
-		{codes.Internal, false}, // The allocator can return an invalid window.
+		{codes.FailedPrecondition, false},
+		{codes.Internal, false},
+		{codes.InvalidArgument, false},
 	} {
 		t.Run(tc.code.String(), func(t *testing.T) {
 			err := errors.WithStack(status.Error(tc.code, "timestamp reservation"))
-			require.Equal(t, tc.retry, retryableV4ReservationError(err))
+			require.Equal(t, tc.retry, retryableV4ReservationError(err, false))
+			require.Equal(t, tc.retry, retryableV4ReservationError(err, true))
+		})
+	}
+	for _, err := range []error{raftadmission.ErrClosed, raftadmission.ErrStale, context.Canceled, kv.ErrTSOPhaseDActivationPending} {
+		require.True(t, retryableV4ReservationError(errors.WithStack(err), true), "%v", err)
+	}
+	for _, err := range []error{context.DeadlineExceeded, status.Error(codes.DeadlineExceeded, "inspect prepare evidence")} {
+		require.False(t, retryableV4ReservationError(errors.WithStack(err), false))
+		require.True(t, retryableV4ReservationError(errors.WithStack(err), true))
+	}
+}
+
+func runV4ReservationProbe(t *testing.T, parent context.Context, phaseD bool,
+	call func(context.Context, *pb.GetTimestampResponse) (bool, error),
+) (uint64, error) {
+	t.Helper()
+	leader := v4DedicatedTSOPeer{identity: &multiEnablementIdentity{address: "owner"}}
+	caller := v4DedicatedTSOPeer{network: &clusterbootstrap.BootstrapNetwork{}}
+	caller.network.Startup = func(ctx context.Context, group uint64, address, method string, in, out any) (bool, error) {
+		require.Equal(t, uint64(noderuntime.DedicatedTSORaftGroupID), group)
+		require.Equal(t, leader.identity.address, address)
+		require.Equal(t, pb.Distribution_GetTimestamp_FullMethodName, method)
+		req := testutil.RequireType[*pb.GetTimestampRequest](t, in)
+		require.Equal(t, uint32(1), req.GetCount())
+		require.True(t, req.GetActivateCutover())
+		require.Equal(t, phaseD, req.GetActivatePhaseD())
+		response := testutil.RequireType[*pb.GetTimestampResponse](t, out)
+		require.Zero(t, response.GetTimestamp())
+		response.Timestamp, response.Count = 10, 1
+		response.CommittedByDedicatedTso, response.CutoverActive = true, true
+		if phaseD {
+			response.PhaseDActive, response.PhaseDFloor = true, 9
+		}
+		return call(ctx, response)
+	}
+	return requestV4DedicatedTimestamp(parent, caller, leader, phaseD)
+}
+
+func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		phaseD    bool
+		parent    time.Duration
+		budget    time.Duration
+		transient error
+	}{
+		{"cutover", false, time.Minute, 15 * time.Second, raftadmission.ErrClosed},
+		{"phase D", true, time.Minute, 30 * time.Second, status.Error(codes.DeadlineExceeded, "inspect prepare evidence")},
+		{"earlier parent", true, 3 * time.Second, 3 * time.Second, raftadmission.ErrStale},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				parent, cancel := context.WithTimeout(t.Context(), tc.parent)
+				defer cancel()
+				want := time.Now().Add(tc.budget)
+				var attempts []context.Context
+				floor, err := runV4ReservationProbe(t, parent, tc.phaseD, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
+					require.NoError(t, ctx.Err())
+					end, ok := ctx.Deadline()
+					require.True(t, ok)
+					require.Equal(t, want, end)
+					attempts = append(attempts, ctx)
+					if len(attempts) == 1 {
+						return true, errors.WithStack(tc.transient)
+					}
+					return true, nil
+				})
+				require.NoError(t, err)
+				require.Len(t, attempts, 2)
+				require.Equal(t, attempts[0].Done(), attempts[1].Done())
+				require.ErrorIs(t, attempts[0].Err(), context.Canceled)
+				require.NoError(t, parent.Err())
+				if tc.phaseD {
+					require.Equal(t, uint64(9), floor)
+				} else {
+					require.Zero(t, floor)
+				}
+			})
+		})
+	}
+}
+
+func TestV4ReservationStopsOnInvalidReply(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		phaseD     bool
+		invalidate func(*pb.GetTimestampResponse)
+	}{
+		{"equal to floor", true, func(r *pb.GetTimestampResponse) { r.Timestamp = r.PhaseDFloor }},
+		{"below floor", true, func(r *pb.GetTimestampResponse) { r.Timestamp = r.PhaseDFloor - 1 }},
+		{"missing floor", true, func(r *pb.GetTimestampResponse) { r.PhaseDFloor = 0 }},
+		{"inactive floor", false, func(r *pb.GetTimestampResponse) { r.PhaseDFloor = 1 }},
+		{"wrong count", true, func(r *pb.GetTimestampResponse) { r.Count++ }},
+		{"uncommitted", true, func(r *pb.GetTimestampResponse) { r.CommittedByDedicatedTso = false }},
+		{"cutover missing", true, func(r *pb.GetTimestampResponse) { r.CutoverActive = false }},
+		{"phase missing", true, func(r *pb.GetTimestampResponse) { r.PhaseDActive = false }},
+		{"premature activation", false, func(r *pb.GetTimestampResponse) { r.PhaseDActive = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			floor, err := runV4ReservationProbe(t, t.Context(), tc.phaseD, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
+				calls++
+				if calls == 1 {
+					tc.invalidate(r)
+				}
+				return true, nil
+			})
+			require.ErrorContains(t, err, "invalid timestamp reservation")
+			require.Zero(t, floor)
+			require.Equal(t, 1, calls)
+		})
+	}
+}
+
+func TestV4ReservationStopsWhenCallerEnds(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		handled bool
+		cancel  bool
+		err     error
+	}{
+		{"canceled during timeout", true, true, status.Error(codes.DeadlineExceeded, "prepare timeout")},
+		{"late success", true, true, nil},
+		{"unhandled", false, false, status.Error(codes.Unavailable, "no route")},
+		{"terminal", true, false, status.Error(codes.Internal, "invalid window")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			calls := 0
+			floor, err := runV4ReservationProbe(t, parent, true, func(context.Context, *pb.GetTimestampResponse) (bool, error) {
+				calls++
+				if tc.cancel {
+					cancel()
+				}
+				if calls == 1 {
+					return tc.handled, tc.err
+				}
+				return true, nil
+			})
+			switch {
+			case tc.cancel:
+				require.ErrorIs(t, err, context.Canceled)
+			case !tc.handled:
+				require.ErrorContains(t, err, "not handled")
+			default:
+				require.ErrorIs(t, err, tc.err)
+			}
+			require.Zero(t, floor)
+			require.Equal(t, 1, calls)
 		})
 	}
 }

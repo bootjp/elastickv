@@ -70,3 +70,17 @@ of the centralized TSO design. Before activation the floor is zero.
 The same two replies failed on the first call with this check in place.
 A table test keeps a missing activation gate and an invalid allocation
 window outside the retry policy.
+
+## Additional regression coverage
+
+A remote Phase D evidence inspection has a separate five-second
+deadline. Retry that inner timeout only in Phase D while the caller
+still has time. A completed caller, unhandled call, terminal error
+or malformed success stops immediately. Validate a zero floor before
+Phase D and a positive floor after activation.
+
+The controlled bootstrap route checks the actual request and records
+the same absolute deadline on both calls. Virtual time covers cutover,
+Phase D and a shorter parent deadline without wall-clock tolerances.
+The tests also exercise wrapped local admission errors and verify
+that a later success cannot hide the first invalid reply.
