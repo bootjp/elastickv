@@ -407,6 +407,29 @@
     (is (= 1 (get-in r [:recovery-witness :ordered-keys])))
     (is (= [69 69 69] (mapv :key (get-in r [:recovery-witness :examples]))))))
 
+(deftest raw-recovery-checks-every-ordered-key
+  (let [values {69 3, 70 4}
+        events (mapcat (fn [[process [k v]]]
+                         (map #(assoc % :value (independent/tuple k v))
+                              (raw-write process (* 2 process) v)))
+                       (map-indexed vector (sort-by key values)))
+        check (fn [stale-key]
+                (recovery-result
+                  :grpc-raw events
+                  (for [node nodes [k v] (sort-by key values)]
+                    [node (independent/tuple k (if (= k stale-key) 0 v))])))]
+    (doseq [stale-key [nil 69 70]]
+      (testing (str "stale key " stale-key)
+        (let [result (check stale-key)
+              witness (:recovery-witness result)]
+          (is (empty? (:missing-final-reads result)))
+          (is (= (nil? stale-key) (:valid? result)))
+          (is (= 2 (:ordered-keys witness)))
+          (is (= 0 (:uncertain-keys witness)))
+          (is (= (if stale-key 3 0) (:disagreements witness)))
+          (is (= (if stale-key (set (for [node nodes] [node stale-key])) #{})
+                 (set (map (juxt :node :key) (:examples witness))))))))))
+
 (deftest rotated-acknowledgements-require-final-reads-even-in-completion-only-histories
   (let [history (good-history :pause)
         ack {:type :ok :f :txn :process 1 :value [[:append 12 3]]}
