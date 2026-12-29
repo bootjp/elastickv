@@ -487,6 +487,9 @@ func verifyFreshLearnerSnapshot(t *testing.T, engine *Engine, leader *MVCCPeerAu
 	if len(peers) == 3 {
 		snap.Metadata.ConfState.Voters = append(snap.Metadata.ConfState.Voters, 3)
 	}
+	require.NotNil(t, engine.awaitingMVCCLearner.Load())
+	checkLearnerActivationFailure(t, engine, snap, &learnerActivationCandidate{request: request, entry: a},
+		"enrollment", "participation", "read")
 	message := raftpb.Message{Type: raftpb.MsgSnap.Enum(), From: proto.Uint64(1), To: proto.Uint64(2), Term: proto.Uint64(4), Snapshot: snap}
 	digest, err := engine.mvccPeerSnapshotDigest(t.Context(), message)
 	require.NoError(t, err)
