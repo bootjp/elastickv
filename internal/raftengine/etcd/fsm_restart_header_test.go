@@ -117,11 +117,13 @@ func TestRestartHeaderLocalCheckpoint(t *testing.T) {
 			snap := &testSnapshot{data: payload}
 			selected := raftTestSnapshot(2, 3, []uint64{1}, nil)
 			if async {
-				plan := &pipelineSnapshotPlan{snapshot: &selected,
-					env:   pipelineConfigurationEnvironment{groupID: 7, dataDir: dir, fsmSnapDir: fsmDir},
-					files: &pipelineSnapshotFiles{mu: new(sync.Mutex)},
-					lease: &pipelineSnapshotLease{snapshot: snap},
-				}
+				e := newOwnedPipelineApplyWitness(t, &testStateMachine{})
+				e.groupID, e.dataDir, e.fsmSnapDir = 7, dir, fsmDir
+				plan, err := e.newPipelineSnapshotPlan(nil)
+				require.NoError(t, err)
+				t.Cleanup(func() { e.retirePipelineSnapshot(plan) })
+				plan.snapshot = &selected
+				plan.lease.snapshot = snap
 				require.NoError(t, writePipelineCheckpoint(plan))
 			} else {
 				storage := etcdraft.NewMemoryStorage()
