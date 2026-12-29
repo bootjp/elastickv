@@ -176,6 +176,10 @@ func TestPebbleStore_RebuildsStaleLastCommitTSOnOpen(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	ps := openSSTSnapshotTestStore(t, t.TempDir())
+	// The maximum is neither endpoint of the ordered key range.
+	require.NoError(t, ps.PutAt(ctx, []byte("a"), []byte("v6"), 6, 0))
+	require.NoError(t, ps.PutAt(ctx, []byte("z"), []byte("v7"), 7, 0))
+	require.NoError(t, ps.PutAt(ctx, []byte("k"), []byte("v8"), 8, 0))
 	require.NoError(t, ps.PutAt(ctx, []byte("k"), []byte("v50"), 50, 0))
 	require.Equal(t, uint64(50), ps.LastCommitTS())
 	reopened := reopenWithStaleLastCommitTS(t, ps)
@@ -207,25 +211,38 @@ func TestPebbleStore_RebuildLastCommitTSIgnoresWriterRegistryRows(t *testing.T) 
 
 func TestPebbleStore_UserKeyWithWriterRegistryPrefixRemainsMVCCData(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	ps := openSSTSnapshotTestStore(t, t.TempDir())
-	userKey := append(bytes.Clone(encryption.WriterRegistryPrefix), "tenant-visible-key"...)
-	require.NoError(t, ps.PutAt(ctx, userKey, []byte("visible"), 100, 0))
-	reopened := reopenWithStaleLastCommitTSAndRegistry(t, ps)
-	require.Equal(t, uint64(100), reopened.LastCommitTS())
-	got, err := reopened.GetAt(ctx, userKey, reopened.LastCommitTS())
-	require.NoError(t, err)
-	require.Equal(t, []byte("visible"), got)
+	for _, tc := range []struct {
+		name string
+		key  []byte
+	}{
+		{"prefix", append(bytes.Clone(encryption.WriterRegistryPrefix), "tenant-visible-key"...)},
+		// The logical key equals the registry row. Only the physical tag separates them.
+		{"registry key", encryption.RegistryKey(0xfeedbeef, 0xdef0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			userKey := tc.key
+			ctx := t.Context()
+			ps := openSSTSnapshotTestStore(t, t.TempDir())
+			require.NoError(t, ps.PutAt(ctx, userKey, []byte("visible"), 100, 0))
+			reopened := reopenWithStaleLastCommitTSAndRegistry(t, ps)
+			require.Equal(t, uint64(100), reopened.LastCommitTS())
+			got, err := reopened.GetAt(ctx, userKey, reopened.LastCommitTS())
+			require.NoError(t, err)
+			require.Equal(t, []byte("visible"), got)
 
-	kvs, err := reopened.ScanAt(ctx, nil, nil, 10, reopened.LastCommitTS())
-	require.NoError(t, err)
-	require.Len(t, kvs, 1)
-	require.Equal(t, userKey, kvs[0].Key)
+			kvs, err := reopened.ScanAt(ctx, nil, nil, 10, reopened.LastCommitTS())
+			require.NoError(t, err)
+			require.Len(t, kvs, 1)
+			require.Equal(t, userKey, kvs[0].Key)
+			require.Equal(t, []byte("visible"), kvs[0].Value)
 
-	reverse, err := reopened.ReverseScanAt(ctx, nil, nil, 10, reopened.LastCommitTS())
-	require.NoError(t, err)
-	require.Len(t, reverse, 1)
-	require.Equal(t, userKey, reverse[0].Key)
+			reverse, err := reopened.ReverseScanAt(ctx, nil, nil, 10, reopened.LastCommitTS())
+			require.NoError(t, err)
+			require.Len(t, reverse, 1)
+			require.Equal(t, userKey, reverse[0].Key)
+			require.Equal(t, []byte("visible"), reverse[0].Value)
+		})
+	}
 }
 
 func TestPebbleStore_GetAtBatch(t *testing.T) {
