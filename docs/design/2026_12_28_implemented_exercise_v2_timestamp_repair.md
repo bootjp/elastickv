@@ -59,3 +59,5 @@ whose bytes exactly match the real registry row under a different tag.
 A full-width conflict spans the newest version after a real restart.
 A prefix deletion with no matching keys exercises the opposite order.
 The tagged marker then exceeds all remaining points and must survive.
+The full timestamps and their lower words disagree about which value
+is newer in both cases, detecting a truncated comparison.

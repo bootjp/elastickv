@@ -98,8 +98,10 @@ func TestPebbleStore_LastCommitTSAheadOfPoints(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	st := openSSTSnapshotTestStore(t, t.TempDir())
-	const point = uint64(1_712_345_678_901<<16 | 0x1234)
-	const marker = point + 1
+	// A one-tick increase carries into the upper word. Comparing only
+	// the low word would replace the newer marker with the older point.
+	const marker = uint64(0x018d_1235_0000_0000)
+	const point = marker - 1
 	require.NoError(t, st.PutAt(ctx, []byte("k"), []byte("value"), point, 0))
 	// An empty prefix deletion advances the marker without adding a version.
 	require.NoError(t, st.DeletePrefixAt(ctx, []byte("absent/"), nil, marker))
@@ -202,7 +204,8 @@ func TestPebbleStore_RebuildsStaleLastCommitTSOnOpen(t *testing.T) {
 	require.NoError(t, ps.PutAt(ctx, []byte("a"), []byte("v6"), 6, 0))
 	require.NoError(t, ps.PutAt(ctx, []byte("z"), []byte("v7"), 7, 0))
 	require.NoError(t, ps.PutAt(ctx, []byte("k"), []byte("v8"), 8, 0))
-	const latest = uint64(1_723_456_789_012<<16 | 0x4321)
+	// The newest point has a lower low word than the stale marker (5).
+	const latest = uint64(0x0191_4607_0000_0001)
 	require.NoError(t, ps.PutAt(ctx, []byte("k"), []byte("latest"), latest, 0))
 	require.Equal(t, latest, ps.LastCommitTS())
 	reopened := reopenWithStaleLastCommitTS(t, ps)
