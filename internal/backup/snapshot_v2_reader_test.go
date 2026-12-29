@@ -114,6 +114,10 @@ func TestV2PrefixKeysFlowThroughLogicalBackup(t *testing.T) {
 		if kind.Kind == "rollback" {
 			require.Equal(t, uint64(1), kind.ObservedRecords)
 			require.Equal(t, uint64(1), kind.SupersededVersions)
+			require.Equal(t, []InternalRecordGCRetain{
+				{Reason: "transaction_retirement_unproven", Records: 1, LogicalBytes: uint64(len(rollback) + 1)},
+				{Reason: "unrecognized_record_format"},
+			}, kind.Retained)
 			return
 		}
 	}
@@ -124,6 +128,12 @@ func TestV2SnapshotControlMetadata(t *testing.T) {
 	t.Parallel()
 	const marker = "!txn|meta|raft-control|mvcc-format/rebased-logical-rules"
 	canonical := append(make([]byte, snapshotValueHeaderSize), 1)
+	tombstone := bytes.Clone(canonical)
+	tombstone[0] = 1
+	expiring := bytes.Clone(canonical)
+	binary.LittleEndian.PutUint64(expiring[1:snapshotValueHeaderSize], 42)
+	// An unknown tag-zero name can resemble an ordinary versioned key.
+	unknown := string(binary.BigEndian.AppendUint64([]byte("x"), ^uint64(7)))
 	for _, tc := range []struct {
 		name    string
 		key     string
@@ -131,6 +141,9 @@ func TestV2SnapshotControlMetadata(t *testing.T) {
 		wantErr error
 	}{
 		{name: "rebased", key: marker, value: canonical},
+		{name: "deleted marker", key: marker, value: tombstone, wantErr: ErrSnapshotProtectedControlMetadata},
+		{name: "expiring marker", key: marker, value: expiring, wantErr: ErrSnapshotProtectedControlMetadata},
+		{name: "unknown metadata", key: unknown, value: canonical, wantErr: ErrSnapshotV2Key},
 		{name: "malformed", key: marker, value: append(make([]byte, snapshotValueHeaderSize), 2), wantErr: ErrSnapshotProtectedControlMetadata},
 		{name: "protected", key: "!txn|meta|raft-control|P", value: canonical, wantErr: ErrSnapshotProtectedControlMetadata},
 	} {

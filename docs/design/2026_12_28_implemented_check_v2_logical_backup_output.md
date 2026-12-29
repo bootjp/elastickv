@@ -48,3 +48,12 @@ six consecutive race-enabled runs, and package lint reported no issues.
 Temporary overlays dropped decoded rows, discarded audit counts or accepted
 an invalid marker. The earlier tests passed each fault. The replacement
 tests failed at the intended assertions.
+
+## Additional regression coverage
+
+A tag-zero name that resembles a user version must fail before the
+callback. A rebased marker must have a live, non-expiring header even
+when its body is correct. The rollback audit checks that the latest
+row contributes one record and 24 logical bytes to
+`transaction_retirement_unproven`, leaving the unknown-format count
+and bytes at zero.
