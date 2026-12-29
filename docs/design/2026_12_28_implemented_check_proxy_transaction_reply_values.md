@@ -48,3 +48,10 @@ All 176 proxy tests passed with race detection and two loopback
 Redis instances, including all five integration tests. The two
 parsed transaction tests also passed five times each after the
 instances were stopped. Lint passed.
+
+## Additional regression coverage
+
+Both original sequences end in GET. An implementation that takes the last
+EXEC result for every GET still passes them. The parsed cases now also
+read before writing and read on both sides of a write. The first value
+must remain the old bulk string. The live Redis sequence stays unchanged.

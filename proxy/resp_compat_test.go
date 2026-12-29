@@ -112,6 +112,22 @@ func TestParsedProxyTransactionKeepsElementTypes(t *testing.T) {
 	}
 }
 
+func TestParsedProxyTransactionReadBeforeWrite(t *testing.T) {
+	t.Parallel()
+	get := [][]byte{[]byte("GET"), []byte("k")}
+	set := [][]byte{[]byte("SET"), []byte("k"), []byte("new")}
+
+	// The first GET must keep the value it saw before SET, even when
+	// a later GET in the same transaction reads the replacement.
+	w := &mockRespWriter{}
+	writeTxnResponse(w, [][][]byte{get, set}, []any{"old", "OK"}, nil)
+	require.Equal(t, []any{2, "BULKSTR:old", "STR:OK"}, w.writes)
+
+	w = &mockRespWriter{}
+	writeTxnResponse(w, [][][]byte{get, set, get}, []any{"old", "OK", "new"}, nil)
+	require.Equal(t, []any{3, "BULKSTR:old", "STR:OK", "BULKSTR:new"}, w.writes)
+}
+
 func TestParsedProxyTransactionPingTypes(t *testing.T) {
 	t.Parallel()
 	w := &mockRespWriter{}
