@@ -67,3 +67,6 @@ recovery of the same domain. A boolean response is rejected at either
 step even though it does not implement the error interface. A recovered
 domain with an unloaded catalog must wait before its first proposal.
 A shorter caller deadline also interrupts the wait after a refusal.
+If the final response succeeds but admission expires before completion,
+repeat both steps after recovery. A permanent payload error at either
+step must reach the caller immediately.

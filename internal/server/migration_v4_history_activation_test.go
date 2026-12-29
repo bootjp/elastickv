@@ -166,6 +166,12 @@ func checkV4HistoryAdmissionRetry(t *testing.T, refusal error) {
 }
 
 func TestV4HistoryFencesRetryVersionCASWithinOneBudget(t *testing.T) {
+	t.Run("CAS refusal", func(t *testing.T) { checkV4HistoryFinalRetry(t, false) })
+	t.Run("revoked after success", func(t *testing.T) { checkV4HistoryFinalRetry(t, true) })
+}
+
+func checkV4HistoryFinalRetry(t *testing.T, revoke bool) {
+	t.Helper()
 	engine := &raftenginetest.StubEngine{StatusValue: raftengine.Status{Term: 4, ConfigurationIndex: 7}}
 	rt := newV4HistoryTarget(t, engine)
 	parent := t.Context()
@@ -208,7 +214,14 @@ func TestV4HistoryFencesRetryVersionCASWithinOneBudget(t *testing.T) {
 			require.Equal(t, engine.StatusValue.ConfigurationIndex, proof.ConfigurationIndex)
 			if calls == 2 {
 				engine.StatusValue = raftengine.Status{Term: 5, ConfigurationIndex: 9}
-				return nil, raftengine.ErrVersionCASUnavailable
+				if !revoke {
+					return nil, raftengine.ErrVersionCASUnavailable
+				}
+				// Finish must notice the term change even when the owner
+				// returns a valid acknowledgement instead of cancellation.
+				bootstrapIngressObserve(t, rt.BootstrapDomain.Admission, 2)
+				require.ErrorIs(t, ctx.Err(), context.Canceled)
+				bootstrapTransportRepublish(t, &clusterbootstrap.StartupPublicKVGate{Domain: rt.BootstrapDomain})
 			}
 		default:
 			t.Fatal("unexpected extra activation attempt")
@@ -236,22 +249,33 @@ func TestV4HistoryFencesRejectRevocationAfterSuccess(t *testing.T) {
 	require.Equal(t, 2, calls)
 }
 
-func TestV4HistoryFencesDoNotRetryLiveCancellation(t *testing.T) {
-	for _, stage := range []int{1, 2} {
-		calls := 0
-		engine := &raftenginetest.StubEngine{ProposeFunc: func(ctx context.Context, _ []byte) (*raftengine.ProposalResult, error) {
-			calls++
-			require.NoError(t, ctx.Err())
-			if calls == stage {
-				return nil, context.Canceled
+func TestV4HistoryFencesDoNotRetryTerminalProposal(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause error
+	}{
+		{"live cancellation", context.Canceled},
+		{"invalid payload", clusterbootstrap.ErrBootstrapAdmissionPayload},
+		{"permanent rejection", raftengine.ErrProposalConfigurationChanged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, stage := range []int{1, 2} {
+				calls := 0
+				engine := &raftenginetest.StubEngine{ProposeFunc: func(ctx context.Context, _ []byte) (*raftengine.ProposalResult, error) {
+					calls++
+					require.NoError(t, ctx.Err())
+					if calls == stage {
+						return nil, tc.cause
+					}
+					return &raftengine.ProposalResult{CommitIndex: uint64(calls)}, nil
+				}}
+				err := waitV4HistoryFences(t.Context(), newV4HistoryTarget(t, engine))
+				require.ErrorIs(t, err, tc.cause)
+				require.NotErrorIs(t, err, raftadmission.ErrStale)
+				require.Equal(t, stage, calls)
+				require.NoError(t, t.Context().Err())
 			}
-			return &raftengine.ProposalResult{CommitIndex: uint64(calls)}, nil
-		}}
-		err := waitV4HistoryFences(t.Context(), newV4HistoryTarget(t, engine))
-		require.ErrorIs(t, err, context.Canceled)
-		require.NotErrorIs(t, err, raftadmission.ErrStale)
-		require.Equal(t, stage, calls)
-		require.NoError(t, t.Context().Err())
+		})
 	}
 }
 
