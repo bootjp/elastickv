@@ -159,6 +159,36 @@ func TestProtectedReceivedConfigurationAllowsLaterCommittedLearnerAdd(t *testing
 	require.True(t, e.hasPostSnapshotProtectedAdd(prepared))
 	require.NoError(t, e.recoverProtectedConfigurationIndex(prepared))
 	require.Equal(t, received, e.currentConfigIndex())
+
+	// The same committed add and receipt cannot replace the applied index.
+	baseProof := &recoveryProofFSM{}
+	require.NoError(t, baseProof.RecordAppliedNamespaceConfiguration(received, []uint64{1, 2}))
+	type learnerProof struct {
+		namespaceProofOnly
+		raftengine.ProtectedLearnerMembershipFSM
+	}
+	missing := learnerProof{namespaceProofOnly{baseProof, baseProof}, fsm}
+	zero := struct {
+		learnerProof
+		raftengine.AppliedConfigurationAware
+	}{missing, &configPhaseFSM{}}
+	for _, tc := range []struct {
+		name    string
+		machine StateMachine
+		reason  string
+	}{
+		{"missing index", missing, "lacks applied configuration proof"},
+		{"zero index", zero, "configuration index is inconsistent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			unproven := &Engine{fsm: tc.machine, storage: compacted}
+			unproven.configIndex.Store(added)
+			require.NoError(t, unproven.recoverOpenNamespaceConfiguration(prepared, &compactedSnapshot))
+			require.ErrorContains(t, unproven.recoverProtectedConfigurationIndex(prepared), tc.reason)
+			require.Equal(t, added, unproven.currentConfigIndex())
+		})
+	}
+
 	prepared.cfg.receivedConfiguration = receivedConfiguration
 	prepared.disk.Storage = storage
 	prepared.disk.LocalSnap = baseSnapshot

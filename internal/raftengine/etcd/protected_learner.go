@@ -385,7 +385,7 @@ func (e *Engine) ReadProtectedLearnerAddForMember(ctx context.Context, member ui
 // file can be ahead after a crash and cannot supply this proof by itself.
 func (e *Engine) recoverProtectedLearnerSnapshotIndex(snapshot *raftpb.Snapshot, original error) (uint64, error) {
 	fsm, ok := e.fsm.(raftengine.ProtectedLearnerMembershipFSM)
-	indexed, hasIndex := e.fsm.(raftengine.AppliedConfigurationAware)
+	indexed, hasIndex := appliedConfigurationObserver(e.fsm)
 	base := snapshot.GetMetadata().GetIndex()
 	if !ok || !hasIndex || e.storage == nil || indexed.AppliedConfigurationIndex() <= base {
 		return 0, original

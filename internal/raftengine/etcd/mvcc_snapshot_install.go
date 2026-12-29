@@ -654,7 +654,7 @@ func candidateNativeConfiguration(fsm StateMachine, conf *raftpb.ConfState, peer
 		Voters: conf.GetVoters(), VotersOutgoing: conf.GetVotersOutgoing(), Learners: conf.GetLearners(),
 		LearnersNext: conf.GetLearnersNext(), AutoLeave: conf.GetAutoLeave(),
 	}
-	if reader, ok := fsm.(raftengine.AppliedConfigurationAware); ok {
+	if reader, ok := appliedConfigurationObserver(fsm); ok {
 		native.Index = reader.AppliedConfigurationIndex()
 	}
 	for _, id := range namespaceApplyMembers(confStateValue(conf)) {
