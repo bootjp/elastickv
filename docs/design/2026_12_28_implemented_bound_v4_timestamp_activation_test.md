@@ -118,7 +118,10 @@ retry only a known rejection before append. The tests apply the first
 window and offer a second valid window to detect any replay. A lost
 read barrier still permits another attempt. The protected group's dynamic
 proposal wrapper can also precede a native admission refusal. Match that
-prefix before testing the precise cause.
+prefix before testing the precise cause. A native admission denial proves
+the append action never ran. With that marker, retry an explicit receiver
+cancellation or a Phase D inner timeout. Keep the same failures terminal
+when a mutating proposal has no such proof.
 
 The final leader check runs after the allocation commits. Its failure
 can look identical to a refusal before issuance. The split fixture issues
@@ -131,7 +134,8 @@ return before the log entry applies. If the end advances before the next
 attempt, keep the original error and do not issue that attempt. This
 compares the two observed ends and cannot exclude an entry that is still
 in flight at the second sample. An explicit lost proposal receipt stays
-terminal even before its entry becomes visible.
+terminal even before its entry becomes visible. Test disconnects on the
+first and later attempts so a stale admission cannot mask a later loss.
 
 For an obsolete session hello, retry the local handshake only if the
 caller has published a newer generation. Sample the generation again

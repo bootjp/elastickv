@@ -349,7 +349,7 @@ func v4ReservationStatusMessage(s *status.Status) string {
 func retryableV4Status(s *status.Status, phaseD bool) bool {
 	message := v4ReservationStatusMessage(s)
 	if cause, proposal := v4ReservationProposalError(message); proposal {
-		return retryableV4ProposalRefusal(s.Code(), cause)
+		return retryableV4ProposalRefusal(s.Code(), cause, phaseD)
 	}
 	switch s.Code() {
 	case codes.DeadlineExceeded:
@@ -398,13 +398,20 @@ func v4ReservationProposalError(message string) (string, bool) {
 
 // Once submitted, cancellation or leadership loss can leave an applied
 // window behind. Only retry a refusal known to precede the append.
-func retryableV4ProposalRefusal(code codes.Code, cause string) bool {
+func retryableV4ProposalRefusal(code codes.Code, cause string, phaseD bool) bool {
+	// Group zero routes proposals through the shard's dynamic wrapper.
+	cause = strings.TrimPrefix(cause, "kv: dynamic wrapped propose: ")
+	cause, denied := strings.CutPrefix(cause, raftengine.ErrNativeAdmissionDenied.Error()+": ")
+	// mutateNative adds this mark only when its action never ran.
+	if code == codes.Canceled {
+		return denied && cause == context.Canceled.Error()
+	}
+	if code == codes.DeadlineExceeded {
+		return denied && phaseD && cause == context.DeadlineExceeded.Error()
+	}
 	if code != codes.FailedPrecondition && code != codes.Unavailable {
 		return false
 	}
-	// Group zero routes proposals through the shard's dynamic wrapper.
-	cause = strings.TrimPrefix(cause, "kv: dynamic wrapped propose: ")
-	cause = strings.TrimPrefix(cause, raftengine.ErrNativeAdmissionDenied.Error()+": ")
 	switch cause {
 	case "etcd raft engine is not leader", "etcd raft leadership transfer is in progress",
 		raftengine.ErrNotLeader.Error(), raftengine.ErrLeadershipTransferInProgress.Error(), raftengine.ErrStaleAdmissionTerm.Error(),
@@ -648,6 +655,17 @@ func TestV4ReservationLostNativeResult(t *testing.T) {
 					checkV4LostProposal(t, refusal)
 					checkV4LostProposal(t, errors.WithStack(status.Error(cause.code, refusal.Error())))
 				})
+			}
+			// Only the native refusal proves cancellation preceded the append.
+			for _, stage := range []string{step.stage, step.joined} {
+				prefix := reserve + stage + "kv: dynamic wrapped propose: " + raftengine.ErrNativeAdmissionDenied.Error() + ": "
+				canceled := status.Error(codes.Canceled, prefix+context.Canceled.Error())
+				timeout := status.Error(codes.DeadlineExceeded, prefix+context.DeadlineExceeded.Error())
+				checkV4ReservationRefusal(t, canceled, false, true)
+				checkV4ReservationRefusal(t, canceled, true, true)
+				checkV4ReservationRefusal(t, timeout, false, false)
+				checkV4ReservationRefusal(t, timeout, true, true)
+				checkV4ReservationRefusal(t, status.Error(codes.Canceled, prefix+"unknown result"), true, false)
 			}
 			// The native follower check runs before append.
 			rejected := status.Error(codes.FailedPrecondition, reserve+step.joined+"kv: dynamic wrapped propose: etcd raft engine is not leader")
@@ -1302,9 +1320,11 @@ func TestV4ReservationLateApplyAfterDisconnect(t *testing.T) {
 				if !phaseD && status.Code(tc.refusal) == codes.DeadlineExceeded {
 					continue // Already terminal on cutover.
 				}
-				synctest.Test(t, func(t *testing.T) {
-					checkV4LateApply(t, phaseD, tc.refusal)
-				})
+				for _, interrupted := range []int{1, 2, 3} {
+					synctest.Test(t, func(t *testing.T) {
+						checkV4LateApply(t, phaseD, tc.refusal, interrupted)
+					})
+				}
 				synctest.Test(t, func(t *testing.T) {
 					checkV4UnchangedAfterDisconnect(t, phaseD, tc.refusal)
 				})
@@ -1341,7 +1361,7 @@ func checkV4UnchangedAfterDisconnect(t *testing.T, phaseD bool, refusal error) {
 	require.Equal(t, uint64(43), state.AllocationFloor())
 }
 
-func checkV4LateApply(t *testing.T, phaseD bool, refusal error) {
+func checkV4LateApply(t *testing.T, phaseD bool, refusal error, interrupted int) {
 	t.Helper()
 	state := newV4ReservationState(t, phaseD)
 	applyV4ReservationEnd(t, state, 10)
@@ -1349,7 +1369,10 @@ func checkV4LateApply(t *testing.T, phaseD bool, refusal error) {
 	calls := 0
 	floor, err := runV4ReservationWithState(t, t.Context(), phaseD, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
 		calls++
-		if calls == 1 {
+		if calls < interrupted {
+			return true, raftadmission.ErrStale
+		}
+		if calls == interrupted {
 			time.AfterFunc(50*time.Millisecond, func() {
 				applied <- state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOF\x01"), 11))
 			})
@@ -1368,7 +1391,7 @@ func checkV4LateApply(t *testing.T, phaseD bool, refusal error) {
 	}
 	require.ErrorIs(t, err, refusal)
 	require.Zero(t, floor)
-	require.Equal(t, 1, calls)
+	require.Equal(t, interrupted, calls)
 	require.Equal(t, uint64(11), state.AllocationFloor())
 }
 
