@@ -302,11 +302,20 @@ class TestLatency(unittest.TestCase):
             self.assertEqual(api.compare(samples(), runs)[0], delta > 3_000_000)
 
     def test_percentile_matrix(self):
-        failed, report = api.compare(samples(), samples())
+        base, candidate = samples(), samples()
+        ops = ("GET", "SET", "GetItem", "PutItem")
+        for i, op in enumerate(ops):
+            for runs, offset in ((base, 0), (candidate, 1)):
+                ms = 10 * (i + 1) + offset
+                values = [ms] * 250 + [ms + 2] * 225 + [ms + 4] * 25
+                for run in runs:
+                    run[op] = [v * 1_000_000 for v in values]
+        failed, report = api.compare(base, candidate)
         self.assertFalse(failed)
-        for op in ("GET", "SET", "GetItem", "PutItem"):
-            for p in (50, 95, 99):
-                self.assertIn(f"| {op} | p{p} |", report)
+        for i, op in enumerate(ops):
+            for j, p in enumerate((50, 95, 99)):
+                ms = 10 * (i + 1) + 2 * j
+                self.assertIn(f"| {op} | p{p} | {ms}.000 | {ms+1}.000 | 0/5 | ok |", report)
 
     def test_intermediate_read(self):
         data = {}

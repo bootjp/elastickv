@@ -58,10 +58,14 @@ class RegressionTest(unittest.TestCase):
         for name in WORKLOADS:
             for unit in ("ns/op", "B/op", "allocs/op"):
                 with self.subTest(name=name, unit=unit):
-                    row = sample()
-                    before = row[name][unit]
+                    base = sample()
+                    for i, workload in enumerate(sorted(WORKLOADS)):
+                        for j, metric in enumerate(("ns/op", "B/op", "allocs/op")):
+                            base[workload][metric] = 10 * i + j + 1
+                    row = {key: metrics.copy() for key, metrics in base.items()}
+                    before = base[name][unit]
                     row[name][unit] = 200
-                    failed, report = wal.compare([sample()] * 5, [row] * 5)
+                    failed, report = wal.compare([base] * 5, [row] * 5)
                     self.assertTrue(failed)
                     self.assertEqual(report.count("REGRESSION"), 1)
                     self.assertIn(f"| {name} | {unit} | {before} | 200 | REGRESSION", report)
