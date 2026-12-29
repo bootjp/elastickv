@@ -221,11 +221,15 @@ func TestV4DedicatedReservationBudget(t *testing.T) {
 						<-ctx.Done()
 						return true, ctx.Err()
 					}
-					// A healthy fanout may need more than ten uninterrupted seconds.
+					// Exercise the tail of the final budget, including polling overhead.
+					delay := 11 * time.Second
+					if tc.stalls == 2 {
+						delay = enablementE2EWait - 500*time.Millisecond
+					}
 					select {
 					case <-ctx.Done():
 						return true, ctx.Err()
-					case <-time.After(11 * time.Second):
+					case <-time.After(delay):
 					}
 					response, ok := reply.(*pb.GetTimestampResponse)
 					if !ok {

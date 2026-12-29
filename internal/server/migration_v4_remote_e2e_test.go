@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -108,9 +109,17 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	transferV4Leadership(t, t.Context(), targetLeader, remoteTarget, targetIdentities[targetIndex])
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
+	// Keep background lease proposals out of Phase D while its seal and
+	// release fan out across both durable data groups. Resume before serving reads.
+	var reserving atomic.Bool
+	for _, node := range nodes {
+		node.coordinate.SetHLCLeaseRenewalBlocker(reserving.Load)
+	}
 	activateProtectedV4RedisPrefixFences(t, nodes, targets)
 	seedV4ResolvedLockHistory(t, ctx, leader)
+	reserving.Store(true)
 	phaseDFloor := activateV4DedicatedPhaseD(t, ctx, tso)
+	reserving.Store(false)
 	assertV4PrepareDrainPending(t, ctx, nodes[targetIndex])
 	for i, node := range nodes {
 		runV4PrepareDrain(node)
