@@ -53,3 +53,37 @@ class TestLatency(unittest.TestCase):
             marked = [block for block in report.split("### ") if "REGRESSION" in block]
             self.assertEqual(len(marked), 1)
             self.assertTrue(marked[0].startswith(phase))
+
+    def test_final_write(self):
+        from threading import Barrier
+        data = {}
+
+        def drop_last(key, value):
+            if value != str(api.COUNT - 1) + "x" * 256:
+                data[key] = value
+
+        with self.assertRaisesRegex(ValueError, "final readback"):
+            api.exercise(drop_last, data.get, Barrier(1))
+        times = api.exercise(data.__setitem__, data.get, Barrier(1))
+        self.assertEqual(len(times["read"]), api.COUNT)
+
+    def test_last_seed(self):
+        data = {}
+        with self.assertRaises(ValueError):
+            api.seed_history(data.__setitem__, lambda k: "bad" if k == "history:511" else data[k])
+
+    def test_strict_thresholds(self):
+        def runs(ns):
+            return [dict.fromkeys(api.OPS, [x] * api.COUNT) for x in ns]
+        for x, y in [(1_000_004, 2_000_004), (10_000_000, 13_500_000)]:
+            self.assertFalse(api.compare(runs([x]*5), runs([y]*5))[0])
+            self.assertTrue(api.compare(runs([x]*5), runs([y+1]*5))[0])
+        self.assertFalse(api.compare(runs([1_000_000]*2 + [10_000_000]*3),
+                                     runs([4_000_000]*2 + [15_000_000]*2 + [1_000_000]))[0])
+
+    def test_unsorted_tail_and_floor(self):
+        for delta in (3_000_000, 3_000_001):
+            runs = samples()
+            for row in runs:
+                row["GET"][:6] = [2_000_000 + delta]*6
+            self.assertEqual(api.compare(samples(), runs)[0], delta > 3_000_000)

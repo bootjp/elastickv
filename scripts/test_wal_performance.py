@@ -31,5 +31,27 @@ class RegressionTest(unittest.TestCase):
             wal.compare([sample()], [sample()])
 
 
+    def test_workload_isolation(self):
+        for name in wal.EXPECTED:
+            row = sample()
+            row[name]["ns/op"] = 200
+            failed, report = wal.compare([sample()]*5, [row]*5)
+            self.assertTrue(failed)
+            self.assertEqual(report.count("REGRESSION"), 1)
+            self.assertIn(f"| {name} | ns/op | 100 | 200 | REGRESSION", report)
+
+    def test_complete_unique_metrics(self):
+        rows = [f"{name}-2 100 100 ns/op 0 B/op 0 allocs/op" for name in wal.EXPECTED]
+        with self.assertRaises(ValueError):
+            wal.parse("\n".join(rows[:-1]))
+        with self.assertRaises(ValueError):
+            wal.parse("\n".join(rows).replace("100 ns/op", "nan ns/op 100 ns/op", 1))
+
+    def test_absolute_floor_and_median(self):
+        self.assertFalse(wal.compare([sample()]*5, [sample(allocations=2)]*5)[0])
+        self.assertFalse(wal.compare([sample()]*2 + [sample(1000)]*3,
+                                     [sample(200)]*2 + [sample(1500)]*2 + [sample()])[0])
+
+
 if __name__ == "__main__":
     unittest.main()

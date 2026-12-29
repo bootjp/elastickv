@@ -26,7 +26,11 @@ def parse(raw):
             continue
         label, iterations, *fields = line.split()
         key = re.sub(r"-[0-9]+$", "", label)
-        values = {unit: float(value) for value, unit in zip(fields[::2], fields[1::2], strict=True)}
+        values = {}
+        for value, unit in zip(fields[::2], fields[1::2], strict=True):
+            if unit in values:
+                raise ValueError(f"Duplicate unit: {unit}")
+            values[unit] = float(value)
         if key in rows or int(iterations) < 1 or values["ns/op"] <= 0:
             raise ValueError(line)
         if any(not math.isfinite(values[u]) or values[u] < 0 for u in LIMITS):

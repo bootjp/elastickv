@@ -52,6 +52,9 @@ def exercise(write, read, start):
         if i >= 0:
             times["write"].append(sent - before)
             times["read"].append(end - sent)
+    # The timed reads trail writes by one iteration. Verify the tail outside timing.
+    if read(key) != values[key]:
+        raise ValueError("Incorrect final readback")
     return times
 
 
@@ -179,16 +182,16 @@ def compare(base, candidate):
     for op in OPS:
         for p, floor in FLOORS_MS.items():
             rank = (COUNT * p + 99) // 100 - 1
-            a, b = ([sorted(r[op])[rank] / 1e6 for r in runs] for runs in (base, candidate))
+            a, b = ([sorted(r[op])[rank] for r in runs] for runs in (base, candidate))
 
             def slower(x, y):
-                return y > max(1.35 * x, x + floor)
+                return 100 * y > 135 * x and y - x > floor * 1_000_000
 
             count = sum(map(slower, a, b))
             regression = count >= 4 and slower(median(a), median(b))
             failed |= regression
             result = "REGRESSION" if regression else "ok"
-            lines.append(f"| {op} | p{p} | {median(a):.3f} | {median(b):.3f} | {count}/5 | {result} |")
+            lines.append(f"| {op} | p{p} | {median(a)/1e6:.3f} | {median(b)/1e6:.3f} | {count}/5 | {result} |")
     return failed, "\n".join(lines)
 
 
