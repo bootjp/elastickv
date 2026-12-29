@@ -17,7 +17,7 @@ func TestV4SourceOwnershipCommitsWithParticipantDecision(t *testing.T) {
 	st, ok := db.(*pebbleStore)
 	require.True(t, ok)
 	require.NoError(t, st.ApplyRaftEntry(ctx, 8, func(tx context.Context) error {
-		budget, err := v4AdmissionBudget(tx, st, true)
+		budget, err := v4AdmissionBudgetWithCredit(tx, st, true, 0)
 		if err != nil {
 			return err
 		}

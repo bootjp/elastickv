@@ -26,7 +26,8 @@ import (
 	"google.golang.org/grpc"
 )
 
-func TestSplitMigrationThreeNodeTwoGroupAcceptance(t *testing.T) {
+func splitAcceptanceCluster(t *testing.T, storageOnly bool) ([]*bootstrapE2ENode, []bootstrapE2EMultiGroupEndpoint, []pb.RawKVClient, int) {
+	t.Helper()
 	flags := enableMigrationRuntimeFlags(t)
 	cert, certKey := writeSelfSignedCert(t)
 	require.NoError(t, internalutil.ConfigureGRPCTLS(cert, cert, certKey))
@@ -40,25 +41,35 @@ func TestSplitMigrationThreeNodeTwoGroupAcceptance(t *testing.T) {
 	migration := bootstrapE2EMigrationConfig{flags: flags, auth: auth, token: token, readWatermarkAdvance: true}
 	groupIDs := []uint64{1, 2}
 	endpoints, listeners := allocateBootstrapE2EMultiGroupEndpoints(t, 3, groupIDs)
+	t.Cleanup(func() { closeBootstrapE2EMultiGroupListeners(listeners) })
 	groupPeers := bootstrapGroupPeersArg(endpoints, groupIDs)
-	// Redis may read legacy collection rows from the catalog group even
-	// when the current route is owned by the destination group.
-	var redisAddresses []string
-	for _, endpoint := range endpoints {
-		for _, groupID := range groupIDs {
-			redisAddresses = append(redisAddresses, endpoint.raftAddrs[groupID]+"="+endpoint.redisAddr)
+	if storageOnly {
+		for i := range endpoints {
+			require.NoError(t, listeners[i].redis.Close())
+			require.NoError(t, listeners[i].dynamo.Close())
+			listeners[i].storageOnly = true
+			endpoints[i].redisAddr, endpoints[i].dynamoAddr = "", ""
+		}
+	} else {
+		// Redis may read legacy collection rows from the catalog group even
+		// when the current route is owned by the destination group.
+		var redisAddresses []string
+		for _, endpoint := range endpoints {
+			for _, groupID := range groupIDs {
+				redisAddresses = append(redisAddresses, endpoint.raftAddrs[groupID]+"="+endpoint.redisAddr)
+			}
+		}
+		for i := range endpoints {
+			endpoints[i].raftRedisMap = strings.Join(redisAddresses, ",")
 		}
 	}
-	for i := range endpoints {
-		endpoints[i].raftRedisMap = strings.Join(redisAddresses, ",")
-	}
 	nodes := make([]*bootstrapE2ENode, 0, len(endpoints))
+	t.Cleanup(func() { closeBootstrapE2ENodes(t, nodes) })
 	for i := range endpoints {
 		node, startErr := startBootstrapE2EMultiGroupNode(t.TempDir(), endpoints[i], listeners[i], true, groupIDs, groupPeers, noderuntime.RaftEngineEtcd, migration)
 		require.NoError(t, startErr)
 		nodes = append(nodes, node)
 	}
-	t.Cleanup(func() { closeBootstrapE2ENodes(t, nodes) })
 	waitForMultiGroupBootstrapClusterConfig(t, nodes, endpoints, groupIDs, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
 	leader := waitForGroupLeader(t, nodes, 1, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
 	startBootstrapMultiGroupFenceGC(t, nodes)
@@ -74,6 +85,11 @@ func TestSplitMigrationThreeNodeTwoGroupAcceptance(t *testing.T) {
 		clients = append(clients, pb.NewRawKVClient(conn))
 	}
 	t.Cleanup(func() { closeGRPCConns(conns) })
+	return nodes, endpoints, clients, leader
+}
+
+func TestSplitMigrationThreeNodeTwoGroupAcceptance(t *testing.T) {
+	nodes, endpoints, clients, leader := splitAcceptanceCluster(t, false)
 	key, value := []byte("z-migrated-key"), []byte("migrated-value")
 	require.Eventually(t, func() bool { return rawPutWithTimeout(clients[leader], key, value) == nil }, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
 	const redisKey = "z-migrated-list"

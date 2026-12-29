@@ -354,8 +354,7 @@ func (e *Engine) queuePipelineSnapshotDisk(plan *pipelineSnapshotPlan, stage pip
 		return errors.Wrap(errStoragePipelineResource, "snapshot disk reservation")
 	}
 	task := &pipelineTask{permit: permit, snapshotPlan: plan, snapshotStage: stage}
-	p.diskIssued++
-	task.diskSequence = p.diskIssued
+	p.issueDiskTask(task)
 	task.work = storageWork{token: task, retainedBytes: size, run: func() (any, error) {
 		if failure := p.firstFailure(nil); failure != nil {
 			return nil, failure
@@ -460,7 +459,6 @@ func (e *Engine) completePipelineSnapshotApply(task *pipelineTask, err error) er
 func (e *Engine) completePipelineSnapshotDisk(task *pipelineTask, err error) error {
 	p, plan := e.storagePipeline, task.snapshotPlan
 	p.diskOutstanding--
-	p.diskRetired = maxUint64(p.diskRetired, task.diskSequence)
 	if task.snapshotStage != pipelineReceivedSave {
 		defer task.retire()
 	}

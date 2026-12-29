@@ -30,6 +30,7 @@ type ttlInlineMigrationHandler struct {
 // page per call and returns where it stopped, so the cursor advances even when
 // the page held no row the group serves.
 type ttlInlineGroupScanner interface {
+	store.MVCCStore
 	ScanGroupOwnedAt(ctx context.Context, groupID uint64, start []byte, end []byte, limit int, ts uint64) ([]*store.KVPair, []byte, error)
 }
 

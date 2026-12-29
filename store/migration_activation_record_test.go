@@ -11,7 +11,7 @@ import (
 )
 
 func TestRouteActivationSnapshotFloor(t *testing.T) {
-	s, inv := newDrainInventoryFixture(t, pebbleMemComparableKeys)
+	s, inv := newDrainInventoryFixture(t)
 	ctx := t.Context()
 	id := raftbootstrap.Identity{Group: inv.Group, Cluster: inv.Lineage}
 	key, err := raftbootstrap.PolicyMetadataKey(id)
@@ -86,7 +86,7 @@ func TestRouteActivationSnapshotFloor(t *testing.T) {
 }
 
 func TestRouteScopedRecordBindsRestoredCut(t *testing.T) {
-	s, inventory := newDrainInventoryFixture(t, pebbleMemComparableKeys)
+	s, inventory := newDrainInventoryFixture(t)
 	require.NoError(t, publishDrainInventory(t, s, inventory))
 	logical, found, err := s.ReadMVCCActivation(t.Context())
 	require.NoError(t, err)

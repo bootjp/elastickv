@@ -51,7 +51,7 @@ func TestServiceListFilePlacementStatsAllowsMigrationDualPlacement(t *testing.T)
 	home.TargetHomeSlot = 20
 	home.Epoch++
 	meta.Epoch = home.Epoch
-	elems, err := putElems(fskeys.HomeKey(created.Inode), home, fskeys.InodeKey(created.Inode), meta)
+	elems, err := putElems(jsonPut(fskeys.HomeKey(created.Inode), home), jsonPut(fskeys.InodeKey(created.Inode), meta))
 	require.NoError(t, err)
 	require.NoError(t, svc.dispatchTxn(ctx, ts, elems, [][]byte{fskeys.HomeKey(created.Inode), fskeys.InodeKey(created.Inode)}))
 	require.NoError(t, placement.PutAt(ctx, fskeys.ChunkKey(10, created.Inode, 0), []byte("source"), placement.LastCommitTS()+1, 0))

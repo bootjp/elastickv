@@ -166,12 +166,12 @@ func (f *fifoProgressFixture) ageKey(id string) []byte {
 	return sqsMsgByAgeKeyDispatch(f.meta, f.meta.Name, f.partition, f.meta.Generation, f.visibleAt, id)
 }
 
-func (f *fifoProgressFixture) receive(t *testing.T) []map[string]any {
+func (f *fifoProgressFixture) receive(t *testing.T) []*sqsReceivedMessage {
 	t.Helper()
 	return f.receiveAfterStartGate(t, nil)
 }
 
-func (f *fifoProgressFixture) receiveAfterStartGate(t *testing.T, startGate <-chan struct{}) []map[string]any {
+func (f *fifoProgressFixture) receiveAfterStartGate(t *testing.T, startGate <-chan struct{}) []*sqsReceivedMessage {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -182,7 +182,7 @@ func (f *fifoProgressFixture) receiveAfterStartGate(t *testing.T, startGate <-ch
 	}
 	f.srv.store = gated
 	type result struct {
-		messages []map[string]any
+		messages []*sqsReceivedMessage
 		err      error
 	}
 	returned, joined := make(chan result, 1), make(chan struct{})
@@ -249,16 +249,14 @@ func (f *fifoProgressFixture) requireUnchanged(t *testing.T, id string) {
 	require.Equal(t, f.original[id], raw)
 }
 
-func (f *fifoProgressFixture) requireHeadDelivered(t *testing.T, message map[string]any) {
+func (f *fifoProgressFixture) requireHeadDelivered(t *testing.T, message *sqsReceivedMessage) {
 	t.Helper()
 	ctx := context.Background()
-	require.Equal(t, f.head, message[sqsFieldMessageID])
-	require.Equal(t, "body-of-"+f.head, message["Body"])
-	attrs, ok := message["Attributes"].(map[string]string)
-	require.True(t, ok, "delivery must contain string-valued system attributes")
+	require.Equal(t, f.head, message.MessageID)
+	require.Equal(t, "body-of-"+f.head, message.Body)
+	attrs := message.Attributes
 	require.Equal(t, "1", attrs["SequenceNumber"])
-	receipt, ok := message["ReceiptHandle"].(string)
-	require.True(t, ok, "delivery must contain a string receipt handle")
+	receipt := message.ReceiptHandle
 	handle, err := decodeReceiptHandle(receipt)
 	require.NoError(t, err)
 	require.Equal(t, f.head, handle.MessageIDHex)

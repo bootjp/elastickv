@@ -4935,6 +4935,10 @@ func (e *Engine) resolveReadyReads() {
 		return
 	}
 	for _, req := range e.readyReads(e.applied) {
+		if e.storagePipeline != nil {
+			e.storagePipeline.publishVerifiedRead(req)
+			continue
+		}
 		req.done <- readResult{index: req.target}
 	}
 }

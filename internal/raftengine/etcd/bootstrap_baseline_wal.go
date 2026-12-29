@@ -30,10 +30,12 @@ const (
 )
 
 type baselineWALImage struct {
+	lastCRC        uint32
 	metadataSeen   bool
 	metadata       []byte
 	hardState      *raftpb.HardState
 	entries        map[uint64]*raftpb.Entry
+	entryIndexes   []uint64 // sorted indexes of surviving entries
 	entryDigests   map[uint64]raftbootstrap.Digest
 	entrySequence  hash.Hash
 	segmentPaths   []string
@@ -41,6 +43,7 @@ type baselineWALImage struct {
 	lastSegment    string
 	lastRecordEnd  int64
 	keepPayloads   bool
+	decodeEntry    func([]byte) (*raftpb.Entry, error)
 	inspectEntry   func(*raftpb.Entry) error
 	recordSink     func(*walpb.Record) error
 	genesisAllowed bool
@@ -304,11 +307,23 @@ func (w *baselineWALImage) consumeState(data []byte) error {
 	return nil
 }
 
+func unmarshalBaselineWALEntry(data []byte) (*raftpb.Entry, error) {
+	entry := new(raftpb.Entry)
+	if err := proto.Unmarshal(data, entry); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return entry, nil
+}
+
 func (w *baselineWALImage) consumeEntry(data []byte) error {
 	w.entryCount++
-	entry := &raftpb.Entry{}
-	if err := proto.Unmarshal(data, entry); err != nil {
-		return errors.WithStack(err)
+	decode := w.decodeEntry
+	if decode == nil {
+		decode = unmarshalBaselineWALEntry
+	}
+	entry, err := decode(data)
+	if err != nil {
+		return err
 	}
 	if entry.GetIndex() == 0 || entry.GetTerm() == 0 {
 		return errors.Wrap(ErrOfflineBaseline, "invalid retained entry")
@@ -328,16 +343,20 @@ func (w *baselineWALImage) consumeEntry(data []byte) error {
 		entry.Data = nil
 	}
 	w.entries[entry.GetIndex()] = entry
+	w.entryIndexes = append(w.entryIndexes, entry.GetIndex())
 	return nil
 }
 
 func (w *baselineWALImage) truncateEntriesFrom(firstIndex uint64) {
-	for index := range w.entries {
-		if index >= firstIndex {
-			delete(w.entries, index)
-			delete(w.entryDigests, index)
-		}
+	if len(w.entryIndexes) == 0 || firstIndex > w.entryIndexes[len(w.entryIndexes)-1] {
+		return
 	}
+	start, _ := slices.BinarySearch(w.entryIndexes, firstIndex)
+	for _, index := range w.entryIndexes[start:] {
+		delete(w.entries, index)
+		delete(w.entryDigests, index)
+	}
+	w.entryIndexes = w.entryIndexes[:start]
 }
 
 func (w *baselineWALImage) witnessBaselineEntry(entry *raftpb.Entry, kind byte) {

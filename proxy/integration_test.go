@@ -245,20 +245,25 @@ func TestIntegration_Transaction(t *testing.T) {
 
 	ctx := context.Background()
 	key := fmt.Sprintf("proxy-txn-%d", time.Now().UnixNano())
+	defer func() { assert.NoError(t, client.Del(ctx, key).Err()) }()
 
-	// MULTI/EXEC via pipeline (go-redis TxPipelined)
+	var set *redis.StatusCmd
+	var get *redis.StringCmd
 	_, err := client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-		pipe.Set(ctx, key, "txn-val", 0)
-		pipe.Get(ctx, key)
+		set = pipe.Set(ctx, key, "txn-val", 0)
+		get = pipe.Get(ctx, key)
 		return nil
 	})
 	require.NoError(t, err)
+	status, err := set.Result()
+	require.NoError(t, err)
+	require.Equal(t, "OK", status)
+	queued, err := get.Result()
+	require.NoError(t, err)
+	require.Equal(t, "txn-val", queued)
 
-	// Verify
+	// Check the committed value independently of the EXEC replies.
 	val, err := client.Get(ctx, key).Result()
 	require.NoError(t, err)
 	assert.Equal(t, "txn-val", val)
-
-	// Clean up
-	client.Del(ctx, key)
 }

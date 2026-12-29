@@ -8,8 +8,8 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
-func requestExistsAt(ctx context.Context, backend any, key []byte, ts uint64) (bool, error) {
-	request, snapshot, closeRead, err := requestReadSnapshot(ctx, backend, ts)
+func requestExistsAt(ctx context.Context, st store.MVCCStore, key []byte, ts uint64) (bool, error) {
+	request, snapshot, closeRead, err := requestReadSnapshot(ctx, st, ts)
 	if err != nil {
 		return false, err
 	}
@@ -17,8 +17,8 @@ func requestExistsAt(ctx context.Context, backend any, key []byte, ts uint64) (b
 	return wrappedReadResult(request.Exists(requestReadContext(ctx, request), snapshot, key))
 }
 
-func requestScanKeysAt(ctx context.Context, backend any, start []byte, end []byte, limit int, ts uint64) ([][]byte, error) {
-	request, snapshot, closeRead, err := requestReadSnapshot(ctx, backend, ts)
+func requestScanKeysAt(ctx context.Context, st store.MVCCStore, start []byte, end []byte, limit int, ts uint64) ([][]byte, error) {
+	request, snapshot, closeRead, err := requestReadSnapshot(ctx, st, ts)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -26,8 +26,8 @@ func requestScanKeysAt(ctx context.Context, backend any, start []byte, end []byt
 	return wrappedReadResult(request.ScanKeys(requestReadContext(ctx, request), snapshot, start, end, limit))
 }
 
-func requestReverseScanAt(ctx context.Context, backend any, start []byte, end []byte, limit int, ts uint64) ([]*store.KVPair, error) {
-	request, snapshot, closeRead, err := requestReadSnapshot(ctx, backend, ts)
+func requestReverseScanAt(ctx context.Context, st store.MVCCStore, start []byte, end []byte, limit int, ts uint64) ([]*store.KVPair, error) {
+	request, snapshot, closeRead, err := requestReadSnapshot(ctx, st, ts)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -35,8 +35,8 @@ func requestReverseScanAt(ctx context.Context, backend any, start []byte, end []
 	return wrappedReadResult(request.ReverseScan(requestReadContext(ctx, request), snapshot, start, end, limit))
 }
 
-func requestGetGroupAt(ctx context.Context, backend any, groupID uint64, key []byte, ts uint64) ([]byte, error) {
-	request, snapshot, closeRead, err := requestReadSnapshot(ctx, backend, ts)
+func requestGetGroupAt(ctx context.Context, st store.MVCCStore, groupID uint64, key []byte, ts uint64) ([]byte, error) {
+	request, snapshot, closeRead, err := requestReadSnapshot(ctx, st, ts)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -44,8 +44,8 @@ func requestGetGroupAt(ctx context.Context, backend any, groupID uint64, key []b
 	return wrappedReadResult(request.GetGroup(requestReadContext(ctx, request), snapshot, groupID, key))
 }
 
-func requestScanGroupAt(ctx context.Context, backend any, groupID uint64, start []byte, end []byte, limit int, ts uint64) ([]*store.KVPair, error) {
-	request, snapshot, closeRead, err := requestReadSnapshot(ctx, backend, ts)
+func requestScanGroupAt(ctx context.Context, st store.MVCCStore, groupID uint64, start []byte, end []byte, limit int, ts uint64) ([]*store.KVPair, error) {
+	request, snapshot, closeRead, err := requestReadSnapshot(ctx, st, ts)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -53,8 +53,8 @@ func requestScanGroupAt(ctx context.Context, backend any, groupID uint64, start 
 	return wrappedReadResult(request.ScanGroup(requestReadContext(ctx, request), snapshot, groupID, start, end, limit))
 }
 
-func requestReverseScanGroupAt(ctx context.Context, backend any, groupID uint64, start []byte, end []byte, limit int, ts uint64) ([]*store.KVPair, error) {
-	request, snapshot, closeRead, err := requestReadSnapshot(ctx, backend, ts)
+func requestReverseScanGroupAt(ctx context.Context, st store.MVCCStore, groupID uint64, start []byte, end []byte, limit int, ts uint64) ([]*store.KVPair, error) {
+	request, snapshot, closeRead, err := requestReadSnapshot(ctx, st, ts)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -62,8 +62,8 @@ func requestReverseScanGroupAt(ctx context.Context, backend any, groupID uint64,
 	return wrappedReadResult(request.ReverseScanGroup(requestReadContext(ctx, request), snapshot, groupID, start, end, limit))
 }
 
-func requestScanGroupKeysAt(ctx context.Context, backend any, groupID uint64, start []byte, end []byte, limit int, ts uint64) ([][]byte, error) {
-	request, snapshot, closeRead, err := requestReadSnapshot(ctx, backend, ts)
+func requestScanGroupKeysAt(ctx context.Context, st store.MVCCStore, groupID uint64, start []byte, end []byte, limit int, ts uint64) ([][]byte, error) {
+	request, snapshot, closeRead, err := requestReadSnapshot(ctx, st, ts)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -71,8 +71,8 @@ func requestScanGroupKeysAt(ctx context.Context, backend any, groupID uint64, st
 	return wrappedReadResult(request.ScanGroupKeys(requestReadContext(ctx, request), snapshot, groupID, start, end, limit))
 }
 
-func requestScanKeysAtWithReadFence(ctx context.Context, backend any, start []byte, end []byte, limit int, ts uint64, groupID uint64, readRouteVersion uint64) ([][]byte, error) {
-	request, snapshot, closeRead, err := requestReadSnapshot(ctx, backend, ts)
+func requestScanKeysAtWithReadFence(ctx context.Context, st store.MVCCStore, start []byte, end []byte, limit int, ts uint64, groupID uint64, readRouteVersion uint64) ([][]byte, error) {
+	request, snapshot, closeRead, err := requestReadSnapshot(ctx, st, ts)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -80,8 +80,8 @@ func requestScanKeysAtWithReadFence(ctx context.Context, backend any, start []by
 	return wrappedReadResult(request.ScanKeysWithFence(requestReadContext(ctx, request), snapshot, start, end, limit, groupID, readRouteVersion))
 }
 
-func requestScanAtWithReadFence(ctx context.Context, backend any, start []byte, end []byte, limit int, ts uint64, reverse bool, groupID uint64, readRouteVersion uint64, routeStart []byte, routeEnd []byte) ([]*store.KVPair, error) {
-	request, snapshot, closeRead, err := requestReadSnapshot(ctx, backend, ts)
+func requestScanAtWithReadFence(ctx context.Context, st store.MVCCStore, start []byte, end []byte, limit int, ts uint64, reverse bool, groupID uint64, readRouteVersion uint64, routeStart []byte, routeEnd []byte) ([]*store.KVPair, error) {
+	request, snapshot, closeRead, err := requestReadSnapshot(ctx, st, ts)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -89,8 +89,8 @@ func requestScanAtWithReadFence(ctx context.Context, backend any, start []byte, 
 	return wrappedReadResult(request.ScanWithFence(requestReadContext(ctx, request), snapshot, start, end, limit, reverse, groupID, readRouteVersion, routeStart, routeEnd))
 }
 
-func requestScanGroupOwnedAt(ctx context.Context, backend any, groupID uint64, start, end []byte, limit int, ts uint64) ([]*store.KVPair, []byte, error) {
-	request, snapshot, closeRead, err := requestReadSnapshot(ctx, backend, ts)
+func requestScanGroupOwnedAt(ctx context.Context, st store.MVCCStore, groupID uint64, start, end []byte, limit int, ts uint64) ([]*store.KVPair, []byte, error) {
+	request, snapshot, closeRead, err := requestReadSnapshot(ctx, st, ts)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -99,8 +99,8 @@ func requestScanGroupOwnedAt(ctx context.Context, backend any, groupID uint64, s
 	return rows, resume, errors.WithStack(err)
 }
 
-func requestScanGroupOwnedPageAt(ctx context.Context, backend any, groupID uint64, start, end []byte, limit int, ts uint64) (kv.GroupOwnedScanPage, error) {
-	request, snapshot, closeRead, err := requestReadSnapshot(ctx, backend, ts)
+func requestScanGroupOwnedPageAt(ctx context.Context, st store.MVCCStore, groupID uint64, start, end []byte, limit int, ts uint64) (kv.GroupOwnedScanPage, error) {
+	request, snapshot, closeRead, err := requestReadSnapshot(ctx, st, ts)
 	if err != nil {
 		return kv.GroupOwnedScanPage{}, err
 	}
@@ -108,8 +108,8 @@ func requestScanGroupOwnedPageAt(ctx context.Context, backend any, groupID uint6
 	return wrappedReadResult(request.ScanGroupOwnedPage(requestReadContext(ctx, request), snapshot, groupID, start, end, limit))
 }
 
-func requestScanPhysicalAt(ctx context.Context, backend any, start, end []byte, visibleLimit, physicalLimit int, ts uint64, reverse bool) ([]*store.KVPair, bool, error) {
-	request, snapshot, closeRead, err := requestReadSnapshot(ctx, backend, ts)
+func requestScanPhysicalAt(ctx context.Context, st store.MVCCStore, start, end []byte, visibleLimit, physicalLimit int, ts uint64, reverse bool) ([]*store.KVPair, bool, error) {
+	request, snapshot, closeRead, err := requestReadSnapshot(ctx, st, ts)
 	if err != nil {
 		return nil, false, err
 	}

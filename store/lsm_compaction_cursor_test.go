@@ -15,7 +15,7 @@ func persistedCompactionCursor(t *testing.T, st MVCCStore, through uint64) pebbl
 	require.True(t, ok)
 	snapshot := ps.db.NewSnapshot()
 	defer snapshot.Close()
-	cursor, err := readCompactionCursor(snapshot, through)
+	cursor, err := ps.keys.readCompactionCursor(snapshot, through)
 	require.NoError(t, err)
 	return cursor
 }
@@ -95,42 +95,38 @@ func TestPebbleStore_CompactResumedAnchorRemoved(t *testing.T) {
 }
 
 func TestPebbleStore_CompactionCursorIsLocalToSnapshotSource(t *testing.T) {
-	for _, format := range []string{"native"} {
-		t.Run(format, func(t *testing.T) {
-			ctx := context.Background()
-			source, err := NewPebbleStore(t.TempDir())
-			require.NoError(t, err)
-			defer source.Close()
-			dest, err := NewPebbleStore(t.TempDir())
-			require.NoError(t, err)
-			defer dest.Close()
+	ctx := context.Background()
+	source, err := NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	defer source.Close()
+	dest, err := NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	defer dest.Close()
 
-			key := []byte("key")
-			for ts := uint64(1); ts <= 20; ts++ {
-				require.NoError(t, source.PutAt(ctx, key, []byte{byte(ts)}, ts, 0))
-			}
-			const floor = 20
-			slice := &cancelAfterErrCallsContext{Context: ctx, maxNilErrCalls: 5}
-			require.ErrorIs(t, source.Compact(slice, floor), context.Canceled)
-			require.NotEmpty(t, persistedCompactionCursor(t, source, floor).position)
-
-			snapshot, err := source.Snapshot()
-			require.NoError(t, err)
-			var encoded bytes.Buffer
-			_, err = snapshot.WriteTo(&encoded)
-			require.NoError(t, err)
-			require.NoError(t, snapshot.Close())
-			require.NoError(t, dest.Restore(&encoded))
-
-			require.Empty(t, persistedCompactionCursor(t, dest, floor).position)
-			require.Zero(t, requirePebbleRetentionController(t, dest).MinRetainedTS())
-			_, err = dest.GetAt(ctx, key, floor-1)
-			require.ErrorIs(t, err, ErrReadTSCompacted)
-			require.NoError(t, dest.Compact(ctx, floor))
-			require.Equal(t, uint64(floor), requirePebbleRetentionController(t, dest).MinRetainedTS())
-			require.Equal(t, 1, countPebbleVersions(t, dest))
-		})
+	key := []byte("key")
+	for ts := uint64(1); ts <= 20; ts++ {
+		require.NoError(t, source.PutAt(ctx, key, []byte{byte(ts)}, ts, 0))
 	}
+	const floor = 20
+	slice := &cancelAfterErrCallsContext{Context: ctx, maxNilErrCalls: 5}
+	require.ErrorIs(t, source.Compact(slice, floor), context.Canceled)
+	require.NotEmpty(t, persistedCompactionCursor(t, source, floor).position)
+
+	snapshot, err := source.Snapshot()
+	require.NoError(t, err)
+	var encoded bytes.Buffer
+	_, err = snapshot.WriteTo(&encoded)
+	require.NoError(t, err)
+	require.NoError(t, snapshot.Close())
+	require.NoError(t, dest.Restore(&encoded))
+
+	require.Empty(t, persistedCompactionCursor(t, dest, floor).position)
+	require.Zero(t, requirePebbleRetentionController(t, dest).MinRetainedTS())
+	_, err = dest.GetAt(ctx, key, floor-1)
+	require.ErrorIs(t, err, ErrReadTSCompacted)
+	require.NoError(t, dest.Compact(ctx, floor))
+	require.Equal(t, uint64(floor), requirePebbleRetentionController(t, dest).MinRetainedTS())
+	require.Equal(t, 1, countPebbleVersions(t, dest))
 }
 
 func TestPebbleStore_CompactCheckpointsBeforeAnyDeletes(t *testing.T) {

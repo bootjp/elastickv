@@ -33,7 +33,7 @@ func newSelectedHeadFixture(t *testing.T, partitions uint32, count int) (*fifoPr
 	return f, coord
 }
 
-func selectedHeadScan(t *testing.T, f *fifoProgressFixture, readTS uint64) []map[string]any {
+func selectedHeadScan(t *testing.T, f *fifoProgressFixture, readTS uint64) []*sqsReceivedMessage {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -144,15 +144,13 @@ func requireSelectedHeadCleanup(t *testing.T, f *fifoProgressFixture, rec *sqsMe
 	}
 }
 
-func requireSelectedHeadRotation(t *testing.T, f *fifoProgressFixture, message map[string]any, id string, sequence uint64) {
+func requireSelectedHeadRotation(t *testing.T, f *fifoProgressFixture, message *sqsReceivedMessage, id string, sequence uint64) {
 	t.Helper()
-	require.Equal(t, id, message[sqsFieldMessageID])
-	require.Equal(t, "body-of-"+id, message["Body"])
-	attrs, ok := message["Attributes"].(map[string]string)
-	require.True(t, ok)
+	require.Equal(t, id, message.MessageID)
+	require.Equal(t, "body-of-"+id, message.Body)
+	attrs := message.Attributes
 	require.Equal(t, strconv.FormatUint(sequence, 10), attrs["SequenceNumber"])
-	receipt, ok := message["ReceiptHandle"].(string)
-	require.True(t, ok)
+	receipt := message.ReceiptHandle
 	handle, err := decodeReceiptHandle(receipt)
 	require.NoError(t, err)
 	require.Equal(t, id, handle.MessageIDHex)
@@ -215,7 +213,7 @@ func runSelectedHeadCleanup(t *testing.T, partitions uint32, redrive, owned bool
 	}
 	rec := selectedHeadPrepareCleanup(t, f, redrive, owned)
 	readTS := f.st.LastCommitTS()
-	var messages []map[string]any
+	var messages []*sqsReceivedMessage
 	if owned {
 		// An owned lock forbids successor substitution; the later outer
 		// page must instead clean its actual owner and release the lock.
