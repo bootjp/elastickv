@@ -69,3 +69,6 @@ the round trip checks this prefix before reading back the key. The
 smaller image in the ceiling test also checks the emitted byte count.
 Short-input cases vary the length and content and check a single
 store call, including binary data distinct from the shared magic.
+All prefix lengths from zero through seven reach the store. A read
+failure other than EOF, before any data or after a partial prefix,
+must instead reach the caller without a store call or clock change.

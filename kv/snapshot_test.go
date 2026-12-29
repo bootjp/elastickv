@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"testing"
 
@@ -174,15 +175,19 @@ func (s *legacySnapshotReceiver) Restore(r io.Reader) error {
 }
 
 // The last short read carries ErrUnexpectedEOF. Subsequent reads reach EOF.
-type shortLegacyReader []byte
+type shortLegacyReader struct {
+	payload []byte
+	done    bool
+}
 
 func (r *shortLegacyReader) Read(p []byte) (int, error) {
-	if len(*r) == 0 {
+	if r.done {
 		return 0, io.EOF
 	}
-	n := copy(p, *r)
-	*r = (*r)[n:]
-	if len(*r) == 0 {
+	n := copy(p, r.payload)
+	r.payload = r.payload[n:]
+	if len(r.payload) == 0 {
+		r.done = true
 		return n, io.ErrUnexpectedEOF
 	}
 	return n, nil
@@ -190,16 +195,34 @@ func (r *shortLegacyReader) Read(p []byte) (int, error) {
 
 func TestFSMSnapshotRestoreSmallLegacy(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		name    string
-		payload string
-	}{
-		{"partial magic", "EKVTHLC"},
-		{"binary", "\x00a\xffbcde"},
-		{"single byte", "x"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			checkShortLegacyRestore(t, []byte(tc.payload))
+	const magic = "EKVTHLC1"
+	for size := range len(magic) {
+		t.Run(fmt.Sprintf("prefix_%d", size), func(t *testing.T) {
+			checkShortLegacyRestore(t, []byte(magic[:size]))
+		})
+	}
+	t.Run("binary", func(t *testing.T) {
+		checkShortLegacyRestore(t, []byte("\x00a\xffbcde"))
+	})
+	t.Run("single byte", func(t *testing.T) {
+		checkShortLegacyRestore(t, []byte("x"))
+	})
+}
+
+func TestFSMSnapshotRestoreHeaderFailure(t *testing.T) {
+	t.Parallel()
+	for _, prefix := range []string{"", "EKVTHLC"} {
+		t.Run(fmt.Sprintf("after_%d_bytes", len(prefix)), func(t *testing.T) {
+			st := &legacySnapshotReceiver{MVCCStore: newSnapshotTestStore(t)}
+			hlc := NewHLC()
+			const ceiling = int64(42)
+			hlc.SetPhysicalCeiling(ceiling)
+			readErr := errors.New("header read failed")
+			r := &flakyReader{prefix: []byte(prefix), err: readErr}
+			err := NewKvFSMWithHLC(st, hlc).Restore(r)
+			require.ErrorIs(t, err, readErr)
+			require.Zero(t, st.calls)
+			require.Equal(t, ceiling, hlc.PhysicalCeiling())
 		})
 	}
 }
@@ -221,8 +244,7 @@ func checkShortLegacyRestore(t *testing.T, payload []byte) {
 			t.Run(input+"/"+rejection.name, func(t *testing.T) {
 				var r io.Reader = bytes.NewReader(bytes.Clone(payload))
 				if input == "unexpected EOF" {
-					short := shortLegacyReader(bytes.Clone(payload))
-					r = &short
+					r = &shortLegacyReader{payload: bytes.Clone(payload)}
 				}
 				st := &legacySnapshotReceiver{MVCCStore: newSnapshotTestStore(t), reject: rejection.err}
 				hlc := NewHLC()
