@@ -323,3 +323,27 @@ func writeMismatchedRestartRecord(t *testing.T, dir, name string, key restartHea
 		require.NoError(t, writeAndSyncFile(filepath.Join(dir, restartHeaderFile), data))
 	}
 }
+
+func TestRestartHeaderPreflightRejectsNonzeroStalePebble(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	fsmDir := filepath.Join(dir, fsmSnapDirName)
+	require.NoError(t, prepareDataDirs(dir, filepath.Join(dir, snapDirName), fsmDir))
+	crc, path := writeFSMFileForTest(t, fsmDir, 2, make([]byte, 8192))
+	state := bootstrapStateForPeers([]Peer{{NodeID: 1}}, encodeSnapshotToken(2, crc))
+	state.Snapshot.Metadata.Index = uint64Ptr(2)
+	state.HardState.Commit = uint64Ptr(2)
+	disk, err := persistBootState(zap.NewNop(), filepath.Join(dir, walDirName), filepath.Join(dir, snapDirName), fsmDir, nil, state)
+	require.NoError(t, err)
+	defer disk.Persist.Close()
+	key, err := restartKey(7, &state.Snapshot)
+	require.NoError(t, err)
+	_, err = key.read(fsmDir, restartRefreshHeader)
+	require.NoError(t, err)
+	flipSnapshotByte(t, path, 4096)
+	_, present, err := ReadNewestFSMSnapshotHeader(dir, 7, 2)
+	require.NoError(t, err)
+	require.True(t, present)
+	_, _, err = ReadNewestFSMSnapshotHeader(dir, 7, 1)
+	require.ErrorIs(t, err, ErrFSMSnapshotFileCRC)
+}
