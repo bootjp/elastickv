@@ -177,14 +177,14 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 	ctx, cancel := context.WithTimeout(parent, budget)
 	defer cancel()
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := v4ReservationContextError(ctx); err != nil {
 			return 0, err
 		}
 		response := &pb.GetTimestampResponse{}
 		handled, err := caller.network.Startup(ctx, noderuntime.DedicatedTSORaftGroupID, leader.identity.address,
 			pb.Distribution_GetTimestamp_FullMethodName, &pb.GetTimestampRequest{Count: 1, ActivateCutover: true, ActivatePhaseD: phaseD}, response)
-		if ctx.Err() != nil {
-			return 0, errors.Wrapf(ctx.Err(), "reservation ended during RPC (last error %v)", err)
+		if ended := v4ReservationContextError(ctx); ended != nil {
+			return 0, errors.Wrapf(ended, "reservation ended during RPC (last error %v)", err)
 		}
 		if !handled {
 			return 0, errors.Errorf("dedicated timestamp RPC was not handled (error %v)", err)
@@ -203,9 +203,20 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 	}
 }
 
+// A timer can reach its deadline before its cancellation is delivered.
+func v4ReservationContextError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 func validateV4TimestampReservation(r *pb.GetTimestampResponse, phaseD bool) (uint64, error) {
 	floor := r.GetPhaseDFloor()
-	if r.GetTimestamp() <= floor || r.GetCount() != 1 || !r.GetCommittedByDedicatedTso() ||
+	if r.GetTimestamp() <= floor || r.GetTimestamp() <= r.GetPreviousAllocationFloor() || r.GetCount() != 1 || !r.GetCommittedByDedicatedTso() ||
 		!r.GetCutoverActive() || r.GetPhaseDActive() != phaseD || (floor != 0) != phaseD {
 		return 0, errors.Errorf("invalid timestamp reservation (phase D=%t): %v", phaseD, r)
 	}
@@ -213,6 +224,11 @@ func validateV4TimestampReservation(r *pb.GetTimestampResponse, phaseD bool) (ui
 }
 
 func retryableV4ReservationError(err error, phaseD bool) bool {
+	// Revalidation after a successful call may report both outcome
+	// unknown and stale admission. Never replay the lost reservation.
+	if errors.Is(err, kv.ErrTransactionOutcomeUnknown) {
+		return false
+	}
 	if errors.IsAny(err, raftadmission.ErrClosed, raftadmission.ErrStale, context.Canceled,
 		kv.ErrTSOPhaseDActivationPending, kv.ErrTSONotLeader, kv.ErrLeaderNotFound) {
 		return true
@@ -426,6 +442,84 @@ func TestV4ReservationDeadlineDuringBackoff(t *testing.T) {
 	})
 }
 
+func TestV4ReservationStopsOnLostResult(t *testing.T) {
+	for _, phaseD := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			calls := 0
+			floor, err := runV4ReservationProbe(t, t.Context(), phaseD, func(ctx context.Context, reply *pb.GetTimestampResponse) (bool, error) {
+				calls++
+				if calls > 1 {
+					return true, nil
+				}
+				_, lost := clusterbootstrap.RunBootstrapStartupControl(ctx, nil,
+					func(context.Context, any) (any, error) { return reply, nil },
+					func(original error) error {
+						require.NoError(t, original)
+						return raftadmission.ErrStale
+					})
+				require.ErrorIs(t, lost, raftadmission.ErrStale)
+				require.ErrorIs(t, lost, kv.ErrTransactionOutcomeUnknown)
+				return true, lost
+			})
+			require.Equal(t, 1, calls)
+			require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+			require.ErrorIs(t, err, raftadmission.ErrStale)
+			require.Zero(t, floor)
+		})
+	}
+}
+
+// Model an earlier parent timer whose cancellation goroutine has not
+// run yet. A context deadline can expire before Done is closed.
+type v4PendingDeadline struct {
+	context.Context
+	at time.Time
+}
+
+func (p v4PendingDeadline) Deadline() (time.Time, bool) { return p.at, true }
+
+func TestV4ReservationDeadlineBeforeNotification(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		until     time.Duration
+		retry     bool
+		wantCalls int
+	}{
+		{"before start", 0, false, 0},
+		{"during RPC", time.Second, false, 1},
+		{"before retry", 100 * time.Millisecond, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				parent := v4PendingDeadline{Context: t.Context(), at: time.Now().Add(tc.until)}
+				calls := 0
+				floor, err := runV4ReservationProbe(t, parent, true, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
+					calls++
+					if tc.retry && calls == 1 {
+						return true, raftadmission.ErrStale
+					}
+					time.Sleep(time.Until(parent.at))
+					require.NoError(t, ctx.Err())
+					return true, nil
+				})
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.Equal(t, tc.wantCalls, calls)
+				require.Zero(t, floor)
+			})
+		})
+	}
+}
+
+func TestV4ReservationAcceptsNewWindowAboveBothFloors(t *testing.T) {
+	floor, err := runV4ReservationProbe(t, t.Context(), true, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
+		r.PreviousAllocationFloor = r.PhaseDFloor + 1
+		r.Timestamp = r.PreviousAllocationFloor + 1
+		return true, nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(9), floor)
+}
+
 func TestV4ReservationExpiresDuringRPC(t *testing.T) {
 	for _, phaseD := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
@@ -477,6 +571,14 @@ func TestV4ReservationStopsOnInvalidReply(t *testing.T) {
 		{"wrong count", true, func(r *pb.GetTimestampResponse) { r.Count++ }},
 		{"uncommitted", true, func(r *pb.GetTimestampResponse) { r.CommittedByDedicatedTso = false }},
 		{"cutover missing", true, func(r *pb.GetTimestampResponse) { r.CutoverActive = false }},
+		{"cutover not activated", false, func(r *pb.GetTimestampResponse) { r.CutoverActive = false }},
+		{"cutover missing count", false, func(r *pb.GetTimestampResponse) { r.Count = 0 }},
+		{"cutover wrong count", false, func(r *pb.GetTimestampResponse) { r.Count++ }},
+		{"cutover uncommitted", false, func(r *pb.GetTimestampResponse) { r.CommittedByDedicatedTso = false }},
+		{"cutover at previous allocation", false, func(r *pb.GetTimestampResponse) { r.PreviousAllocationFloor = r.Timestamp }},
+		{"cutover below previous allocation", false, func(r *pb.GetTimestampResponse) { r.PreviousAllocationFloor = r.Timestamp + 1 }},
+		{"phase D at previous allocation", true, func(r *pb.GetTimestampResponse) { r.PreviousAllocationFloor = r.Timestamp }},
+		{"phase D below previous allocation", true, func(r *pb.GetTimestampResponse) { r.PreviousAllocationFloor = r.Timestamp + 1 }},
 		{"phase missing", true, func(r *pb.GetTimestampResponse) { r.PhaseDActive = false }},
 		{"premature activation", false, func(r *pb.GetTimestampResponse) { r.PhaseDActive = true }},
 	} {

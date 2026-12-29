@@ -96,3 +96,8 @@ the current transport descriptions and require no wire format changes.
 For a leader failure, the cause at the end of the first line matters.
 It remains the same across active-term recovery and group-specific
 annotations. A shorter parent deadline must also interrupt backoff.
+Check the deadline before and after each call even if the timer has yet
+to publish cancellation. A result lost at admission revalidation has an
+unknown outcome and cannot be retried as a stale refusal. Both calls
+must confirm cutover and return timestamps above the previous allocation
+and the applicable Phase D floor.
