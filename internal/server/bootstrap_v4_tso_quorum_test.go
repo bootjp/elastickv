@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bootjp/elastickv/adapter"
@@ -168,9 +169,9 @@ func activateV4DedicatedPhaseD(t *testing.T, ctx context.Context, peers []v4Dedi
 
 func reserveV4DedicatedTimestamp(t *testing.T, ctx context.Context, caller, leader v4DedicatedTSOPeer, phaseD bool) uint64 {
 	t.Helper()
-	// Phase D performs several sequential quorum writes. Leave room for
-	// multiple attempts without canceling a healthy but slow fanout.
-	const attemptTimeout = 10 * time.Second
+	// Phase D performs several sequential quorum writes. Keep the original
+	// convergence window for each fanout, including after a stalled RPC.
+	const attemptTimeout = enablementE2EWait
 	const reservationTimeout = 3 * attemptTimeout
 	window, stop := context.WithTimeout(ctx, reservationTimeout)
 	defer stop()
@@ -192,6 +193,53 @@ func reserveV4DedicatedTimestamp(t *testing.T, ctx context.Context, caller, lead
 		floor = response.GetPhaseDFloor()
 	}, reservationTimeout, 100*time.Millisecond)
 	return floor
+}
+
+func TestV4DedicatedReservationBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stalls int
+	}{
+		{"slow success", 0}, {"stall then slow success", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				owner := v4DedicatedTSOPeer{
+					identity: &multiEnablementIdentity{id: "owner"},
+					runtime:  &clusterbootstrap.GroupRuntime{GroupRuntime: &noderuntime.GroupRuntime{Engine: &mainTSOEngine{state: raftengine.StateLeader}}},
+				}
+				caller := v4DedicatedTSOPeer{identity: &multiEnablementIdentity{id: "caller"}, network: &clusterbootstrap.BootstrapNetwork{}}
+				attempts := 0
+				caller.network.Startup = func(ctx context.Context, _ uint64, _, _ string, _, reply any) (bool, error) {
+					attempts++
+					if attempts <= tc.stalls {
+						<-ctx.Done()
+						return true, ctx.Err()
+					}
+					// A healthy fanout may need more than ten uninterrupted seconds.
+					select {
+					case <-ctx.Done():
+						return true, ctx.Err()
+					case <-time.After(11 * time.Second):
+					}
+					response, ok := reply.(*pb.GetTimestampResponse)
+					if !ok {
+						return true, errors.New("unexpected timestamp response type")
+					}
+					response.Timestamp = 42
+					response.CommittedByDedicatedTso = true
+					response.CutoverActive = true
+					response.PhaseDActive = true
+					response.PhaseDFloor = 41
+					return true, nil
+				}
+				start := time.Now()
+				require.Equal(t, uint64(41), reserveV4DedicatedTimestamp(t, t.Context(), caller, owner, true))
+				require.Equal(t, tc.stalls+1, attempts)
+				require.Less(t, time.Since(start), time.Duration(tc.stalls+1)*enablementE2EWait)
+			})
+		})
+	}
 }
 
 func assertV4PrepareDrainPending(t *testing.T, ctx context.Context, p *multiEnablementProcess) {
