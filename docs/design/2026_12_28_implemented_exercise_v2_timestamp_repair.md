@@ -48,8 +48,9 @@ a repair that failed to write the corrected marker.
 ## Additional regression coverage
 
 Compare the entire stored marker with the eight little-endian bytes
-expected by offline readers. A separate test seeds a durable point at
-50 and a stale marker at 5 in Pebble's crashable memory filesystem.
+expected by offline readers. A separate test seeds a durable point with a
+nonzero high word and logical counter and a stale marker at 5 in
+Pebble's crashable memory filesystem.
 Immediately after repair it discards unsynced writes, opens the clone
 read-only and checks the raw marker without running another repair.
 This exercises the simulated crash boundary. The restart tests place

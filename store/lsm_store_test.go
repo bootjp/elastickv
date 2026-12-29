@@ -111,7 +111,8 @@ func TestPebbleStore_LastCommitTSRepairSurvivesCrash(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	s := &pebbleStore{db: db, keys: pebbleMemComparableKeys}
 	key := s.keys.meta(metaLastCommitTSBytes)
-	const want, stale = uint64(50), uint64(5)
+	// A repaired HLC must retain both the high physical bits and the logical counter.
+	const want, stale = uint64(1_700_000_000_000<<16 | 0x1235), uint64(5)
 	value := encodeValue([]byte("v"), false, 0, 0)
 	require.NoError(t, db.Set(s.keys.point([]byte("k"), want), value, pebble.Sync))
 	require.NoError(t, writePebbleUint64(db, key, stale, pebble.Sync))
