@@ -192,6 +192,54 @@ func TestTxnOwnerTerminalIsolation(t *testing.T) {
 	}
 }
 
+func TestTxnOwnerSecondaryTerminalIsolation(t *testing.T) {
+	t.Parallel()
+	for _, phase := range []pb.Phase{pb.Phase_COMMIT, pb.Phase_ABORT} {
+		t.Run(phase.String(), func(t *testing.T) {
+			c := newOwnerTestCluster(t, false)
+			secondary := c.groups[1]
+			secondary.after = loseOwnerReply(pb.Phase_PREPARE)
+			_, err := c.coordinator().Dispatch(t.Context(), ownerTestRequest("first", 10, 30))
+			require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
+			secondary.after = nil
+			own := ownerTerminal(t, secondary, phase)
+			meta, _, err := extractTxnMeta(own.Mutations)
+			require.NoError(t, err)
+			key := []byte("a")
+			lockKey, intentKey := txnLockKey(key), txnIntentKey(key)
+			lock := secondary.readOwnerRecord(t, lockKey)
+			intent := secondary.readOwnerRecord(t, intentKey)
+			foreign := meta.Owner
+			foreign[0] ^= 1
+			for _, owner := range []txnOwner{foreign, {}} {
+				bad := proto.CloneOf(own)
+				meta.Owner = owner
+				bad.Mutations[0].Value = EncodeTxnMeta(meta)
+				_, err = secondary.Commit(t.Context(), []*pb.Request{bad})
+				require.ErrorIs(t, err, ErrTxnInvalidMeta)
+				require.Equal(t, lock, secondary.readOwnerRecord(t, lockKey))
+				require.Equal(t, intent, secondary.readOwnerRecord(t, intentKey))
+			}
+			primary := c.groups[2]
+			_, err = primary.Commit(t.Context(), []*pb.Request{ownerTerminal(t, primary, phase)})
+			require.NoError(t, err)
+			_, err = secondary.Commit(t.Context(), []*pb.Request{own})
+			require.NoError(t, err)
+			for _, internalKey := range [][]byte{lockKey, intentKey} {
+				_, err = secondary.fsm.store.GetAt(t.Context(), internalKey, ^uint64(0))
+				require.ErrorIs(t, err, store.ErrKeyNotFound)
+			}
+			value, err := secondary.fsm.store.GetAt(t.Context(), key, ^uint64(0))
+			if phase == pb.Phase_COMMIT {
+				require.NoError(t, err)
+				require.Equal(t, []byte("first"), value)
+			} else {
+				require.ErrorIs(t, err, store.ErrKeyNotFound)
+			}
+		})
+	}
+}
+
 func TestTxnOwnerExpiryIndependentOfReplicaClock(t *testing.T) {
 	t.Parallel()
 	const physicalMS = uint64(1_000_000)
