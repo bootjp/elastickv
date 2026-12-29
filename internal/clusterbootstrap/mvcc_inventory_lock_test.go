@@ -4,6 +4,7 @@ package clusterbootstrap
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -121,7 +122,7 @@ func TestMVCCInventoryLockProbe(t *testing.T) {
 	defer func() { require.NoError(t, file.Close()) }()
 	lock := unix.Flock_t{Type: unix.F_WRLCK, Whence: io.SeekStart}
 	err = unix.FcntlFlock(file.Fd(), unix.F_SETLK, &lock)
-	if err == unix.EAGAIN || err == unix.EACCES {
+	if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EACCES) {
 		t.Log("INVENTORY_LOCK_CONTENDED")
 		return
 	}
