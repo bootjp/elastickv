@@ -277,9 +277,7 @@ func retryableV4RemoteRefusal(err error) bool {
 	message := strings.TrimPrefix(s.Message(), "rpc error: code = "+s.Code().String()+" desc = ")
 	switch {
 	case s.Code() == codes.Unavailable:
-		// timestampRPCError also maps a committed proposal with a missing
-		// marker to Unavailable. Retrying could conceal that invariant failure.
-		return !strings.HasSuffix(message, " proposal committed without applied marker")
+		return retryableV4Unavailable(message)
 	case s.Code() == codes.Unknown:
 		return message == raftadmission.ErrClosed.Error() || message == raftadmission.ErrStale.Error()
 	case s.Code() == codes.FailedPrecondition:
@@ -290,6 +288,37 @@ func retryableV4RemoteRefusal(err error) bool {
 			if primary == cause.Error() || strings.HasSuffix(primary, ": "+cause.Error()) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// timestampRPCError also maps untyped allocator failures to Unavailable.
+// A failed validation or a missing receipt must survive the first attempt.
+// Only retry a wrapped allocator error for a known transient cause.
+func retryableV4Unavailable(message string) bool {
+	cause, allocator := strings.CutPrefix(message, "reserve dedicated TSO window: ")
+	if !allocator {
+		return true // The transport itself can be unavailable.
+	}
+	primary, _, _ := strings.Cut(cause, "\n")
+	if strings.Contains(primary, ": rpc error: code = Unavailable desc = ") {
+		return true
+	}
+	if _, remote, ok := strings.Cut(primary, "rpc error: code = Unknown desc = "); ok {
+		primary = remote
+	}
+	// gRPC preserves the native engine message but loses its not-leader mark.
+	const follower = "etcd raft engine is not leader"
+	if primary == follower || strings.HasSuffix(primary, ": "+follower) || primary == adapter.ErrNotLeader.Error() {
+		return true
+	}
+	for _, err := range []error{
+		kv.ErrTSOCommitFloorUnavailable, raftadmission.ErrClosed, raftadmission.ErrStale,
+		raftengine.ErrLeadershipLost, raftengine.ErrNotLeader, raftengine.ErrStaleAdmissionTerm,
+	} {
+		if primary == err.Error() || strings.HasSuffix(primary, ": "+err.Error()) {
+			return true
 		}
 	}
 	return false
@@ -339,9 +368,20 @@ func TestV4ReservationRemoteRefusals(t *testing.T) {
 		{"leader revalidation", codes.FailedPrecondition, "reserve dedicated TSO window: check active phase-D protocol: leader not found", true},
 		{"TSO election", codes.FailedPrecondition, "reserve dedicated TSO window: tso: not leader", true},
 		{"transport unavailable", codes.Unavailable, "transport is closing", true},
+		{"prepare marker", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: inspect prepare evidence group 1: invalid prepare evidence marker: txn meta invalid", false},
+		{"admission fence", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: inspect prepare evidence group 2: invalid prepare admission fence: txn meta invalid", false},
+		{"no control receipt", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: prepare evidence control group 1: " + kv.ErrTSOProtocolUnsupported.Error(), false},
 		{"peer canceled", codes.Canceled, "leadership changed", true},
 		{"peer aborted", codes.Aborted, "retry reservation", true},
 		{"activation pending", codes.ResourceExhausted, kv.ErrTSOPhaseDActivationPending.Error(), true},
+		{"unknown allocator failure", codes.Unavailable, "reserve dedicated TSO window: unexpected state", false},
+		{"peer connection", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: inspect prepare evidence group 1: rpc error: code = Unavailable desc = transport is closing", true},
+		{"native election", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: etcd raft engine is not leader", true},
+		{"remote corrupt marker", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: inspect prepare evidence group 1: rpc error: code = Unknown desc = invalid prepare evidence marker: txn meta invalid", false},
+		{"peer election", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: inspect prepare evidence group 1: rpc error: code = Unknown desc = not leader", true},
+		{"floor election", codes.Unavailable, "reserve dedicated TSO window: tso initialize leader term commit floor: " + kv.ErrTSOCommitFloorUnavailable.Error(), true},
+		{"stale admission term", codes.Unavailable, "reserve dedicated TSO window: prepare evidence control group 2: " + raftengine.ErrStaleAdmissionTerm.Error(), true},
+		{"secondary transport error", codes.Unavailable, "reserve dedicated TSO window: invalid state\n" + raftengine.ErrLeadershipLost.Error(), false},
 		{"cutover marker missing", codes.Unavailable, "reserve dedicated TSO window: tso cutover proposal committed without applied marker", false},
 		{"pending marker missing", codes.Unavailable, "reserve dedicated TSO window: pending phase-D proposal committed without applied marker", false},
 		{"phase D marker missing", codes.Unavailable, "reserve dedicated TSO window: tso phase-D proposal committed without applied marker", false},

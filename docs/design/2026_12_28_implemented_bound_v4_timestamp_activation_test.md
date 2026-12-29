@@ -123,3 +123,8 @@ Treat a committed proposal with a missing applied marker as terminal.
 The RPC layer reports this invariant failure as Unavailable for cutover,
 pending Phase D and Phase D itself. A second reservation could hide the
 missing marker. Keep ordinary transport interruptions retryable.
+
+The same status can carry invalid prepare metadata or a missing control
+receipt. When the dedicated allocator reports a failure, retry only a
+known temporary refusal or a peer connection failure. Preserve unknown
+allocator failures on the first call.
