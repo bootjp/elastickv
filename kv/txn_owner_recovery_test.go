@@ -3,8 +3,11 @@ package kv
 import (
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
@@ -125,4 +128,39 @@ func TestTxnOwnerRetirementFencesReplays(t *testing.T) {
 	exists, err := st.ExistsAt(ctx, txnLockKey([]byte("z")), ^uint64(0))
 	require.NoError(t, err)
 	require.False(t, exists)
+}
+
+func TestTxnOwnerWALRestart(t *testing.T) {
+	dir := t.TempDir()
+	requireOwnerTestDir(t, dir)
+	g, stop := openItemReceiptEngine(t, dir, dynamoReceiptFixture(t))
+	ctx := t.Context()
+	require.NoError(t, g.activateAttempts(ctx, func(context.Context, string) error { return nil }))
+	require.NoError(t, g.activateGroupFormats(ctx, func(context.Context, string, uint64, uint64) error { return nil }))
+	n, _, ok := g.attemptCut()
+	require.True(t, ok)
+	for _, frame := range ownerRecoveryFrames(t, n)[2:] {
+		result, err := g.Engine.Propose(ctx, frame)
+		require.NoError(t, err)
+		require.Nil(t, result.Response)
+	}
+	stop()
+	restored := dynamoReceiptFixture(t)
+	g, stop = openItemReceiptEngine(t, dir, restored)
+	require.True(t, g.RequiresTxnOwners())
+	value, err := restored.store.GetAt(ctx, []byte("z"), 30)
+	require.NoError(t, err)
+	require.Equal(t, []byte("original"), value)
+	stop()
+	for _, marker := range []string{raftbootstrap.MarkerLegacyFenced, "etcd+m1b+ddi1\n"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(marker), 0o600))
+		reopened, openErr := newSingleRaftFactory().Create(itemReceiptConfig(dir, dynamoReceiptFixture(t)))
+		if openErr == nil {
+			require.NoError(t, reopened.Engine.Close())
+			if reopened.Close != nil {
+				require.NoError(t, reopened.Close())
+			}
+		}
+		require.ErrorIs(t, openErr, ErrTxnOwnerInactive)
+	}
 }
