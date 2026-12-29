@@ -690,12 +690,14 @@ func TestProbeWriterRegistryRow(t *testing.T) {
 	badPrefix := bytes.Clone(key)
 	badPrefix[0] ^= 1
 	for name, invalid := range map[string][]byte{
-		"ordinary MVCC row": pebbleMemComparableKeys.point([]byte("ordinary"), 10),
-		"other metadata":    metaLastCommitTSBytes,
-		"wrong separator":   badSeparator,
-		"wrong prefix":      badPrefix,
-		"short key":         key[:len(key)-1],
-		"long key":          append(bytes.Clone(key), 0),
+		"ordinary MVCC row":     pebbleMemComparableKeys.point([]byte("ordinary"), 10),
+		"other metadata":        metaLastCommitTSBytes,
+		"physical registry key": OfflineMVCCMetadataKey(key),
+		"empty key":             nil,
+		"wrong separator":       badSeparator,
+		"wrong prefix":          badPrefix,
+		"short key":             key[:len(key)-1],
+		"long key":              append(bytes.Clone(key), 0),
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, found, err := ProbeWriterRegistryRow(dir, invalid)
