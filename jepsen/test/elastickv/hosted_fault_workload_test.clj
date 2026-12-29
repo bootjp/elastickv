@@ -417,3 +417,33 @@
                            (for [n nodes] [n (independent/tuple 0 nil)]))]
     (is (false? (:valid? r)))
     (is (= (set (for [n nodes] [n 69])) (set (:missing-final-reads r))))))
+
+(deftest raw-recovery-requires-completion-before-the-final-phase
+  (let [[invoke completion] (raw-write 3 1 3)
+        faults (filter #(= :nemesis (:process %)) (good-history :pause))
+        read-invoke {:type :invoke :process 0 :f :read :final true
+                     :value (independent/tuple 69 nil)}
+        read-ok (assoc read-invoke :type :ok :node "n1")
+        remaining (for [[process node] [[1 "n2"] [2 "n3"]]]
+                    {:type :ok :process process :f :read :final true :node node
+                     :value (independent/tuple 69 3)})
+        check (fn [events]
+                (checker/check (hosted/evidence-checker nodes :pause 0 1 :grpc-raw)
+                               {} (concat faults events remaining) {}))]
+    (testing "a write completing during final reads leaves the key uncertain"
+      (doseq [events [[invoke read-invoke read-ok completion]
+                      [invoke read-invoke completion read-ok]]]
+        (let [result (check events)
+              witness (:recovery-witness result)]
+          (is (true? (:valid? result)))
+          (is (= 0 (:ordered-keys witness)))
+          (is (= 1 (:uncertain-keys witness)))
+          (is (= 0 (:disagreements witness))))))
+    (testing "a completion before the first final invocation fixes the value"
+      (let [result (check [invoke completion read-invoke read-ok])
+            witness (:recovery-witness result)]
+        (is (false? (:valid? result)))
+        (is (= 1 (:ordered-keys witness)))
+        (is (= 0 (:uncertain-keys witness)))
+        (is (= 1 (:disagreements witness)))
+        (is (= ["n1"] (mapv :node (:examples witness))))))))
