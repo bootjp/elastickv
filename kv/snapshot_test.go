@@ -91,6 +91,10 @@ func TestSnapshot(t *testing.T) {
 	snapshot, err := fsm.Snapshot()
 	require.NoError(t, err)
 	buf := writeAndCloseSnapshot(t, snapshot)
+	// Restore also accepts unframed legacy streams. Check the writer's
+	// pre-cutover format independently, even with a zero HLC ceiling.
+	const header = "EKVTHLC1\x00\x00\x00\x00\x00\x00\x00\x00"
+	require.True(t, bytes.HasPrefix(buf.Bytes(), []byte(header)), "missing zero-ceiling V1 header")
 
 	target := newSnapshotTestStore(t)
 	restored := NewKvFSMWithHLC(target, NewHLC())
