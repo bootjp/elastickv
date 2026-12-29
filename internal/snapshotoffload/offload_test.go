@@ -280,33 +280,49 @@ func TestPublishStopsOnClaimFailure(t *testing.T) {
 
 func TestPublishRejectsExistingPayloadMismatchBeforeManifest(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
-	root := t.TempDir()
+	ctx := t.Context()
+	const prefix = "cluster-a"
 	payload := []byte("EKVTHLC1payload-with-known-sha")
-	sourceDataDir := seedPhysicalSnapshot(t, root, payload, 11, 4, singlePeer())
-	store := newTestLocalStore(t, filepath.Join(root, "objects"))
-	payloadKey, err := payloadKey("cluster-a", hexSHA256Bytes(payload))
+	payloadObject, err := payloadKey(prefix, hexSHA256Bytes(payload))
 	require.NoError(t, err)
-	bad := []byte("different-payload")
-	_, err = store.PutObject(ctx, payloadKey, bytes.NewReader(bad), PutOptions{
-		Size:   int64(len(bad)),
-		SHA256: hexSHA256Bytes(bad),
-	})
+	manifestObject, err := manifestKey(prefix, 1, 11, 4)
 	require.NoError(t, err)
-
-	_, err = PublishPersistedSnapshot(ctx, PublishOptions{
-		Store:         store,
-		DataDir:       sourceDataDir,
-		Prefix:        "cluster-a",
-		GroupID:       1,
-		SourceCluster: "cluster-a",
-	})
-	require.ErrorIs(t, err, ErrIntegrity)
-	manifestKey, err := manifestKey("cluster-a", 1, 11, 4)
-	require.NoError(t, err)
-	_, ok, err := store.HeadObject(ctx, manifestKey)
-	require.NoError(t, err)
-	require.False(t, ok)
+	corrupt := bytes.Clone(payload)
+	corrupt[len(corrupt)-1] ^= 1
+	for _, tc := range []struct {
+		name string
+		bad  []byte
+	}{
+		{"different size", []byte("different-payload")},
+		{"wrong checksum", corrupt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			local := newTestLocalStore(t, filepath.Join(root, "objects"))
+			_, err := local.PutObject(ctx, payloadObject, bytes.NewReader(tc.bad), PutOptions{
+				Size: int64(len(tc.bad)), SHA256: hexSHA256Bytes(tc.bad),
+			})
+			require.NoError(t, err)
+			store := &rejectingClaimStore{
+				PublishStore: local, rejectKey: manifestObject,
+				rejectErr: errors.New("unexpected manifest claim"), payloadKey: payloadObject,
+			}
+			result, err := PublishPersistedSnapshot(ctx, PublishOptions{
+				Store: store, DataDir: seedPhysicalSnapshot(t, root, payload, 11, 4, singlePeer()),
+				Prefix: prefix, GroupID: 1, SourceCluster: prefix,
+			})
+			require.ErrorIs(t, err, ErrIntegrity)
+			require.Nil(t, result)
+			require.NotContains(t, store.operations, "claim "+manifestObject)
+			require.Equal(t, tc.bad, publicationObjectBytes(t, local, payloadObject))
+			_, exists, err := local.HeadObject(ctx, manifestObject)
+			require.NoError(t, err)
+			require.False(t, exists)
+			claim, err := local.AcquireObjectClaim(ctx, payloadObject)
+			require.NoError(t, err)
+			require.NoError(t, claim.Release(ctx))
+		})
+	}
 }
 
 func TestPublishRejectsExistingManifestMismatch(t *testing.T) {

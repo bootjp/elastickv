@@ -54,4 +54,6 @@ claim, read, put, refresh and release operations in order so reacquisition
 and same-content writes cannot hide an interruption or an unclaimed
 upload. Reuse must be verified under the payload claim. Canceling
 the publisher as the manifest claim fails must still release the
-payload for a new caller.
+payload for a new caller. Both a size mismatch and a single changed
+byte at the original length must fail before manifest acquisition,
+preserve the stored bytes and leave the claim available.
