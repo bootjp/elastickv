@@ -294,3 +294,18 @@ func TestGRPCPeerTLSPrepareKeepsOneCredentialSnapshot(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })
 	require.Equal(t, codes.Aborted, peerRPCCode(t, conn, pb.EtcdRaft_Send_FullMethodName, "", false))
 }
+
+func TestGRPCPeerTLSRuntimePublishesCredentials(t *testing.T) {
+	resetPeerTLS(t)
+	pki := newBootstrapGatePKI(t)
+	address := peerTLSListener(t, peerTLSNode(t, pki, 2, "required"))
+	require.NoError(t, internalutil.ConfigureGRPCTLS("", "", ""))
+	f := peerTLSFlags(t, "--raftId=node1")
+	f.nodeAuth = peerTLSNode(t, pki, 3, "optional")
+	_, _, _, _, err := resolveNetworkRuntimeInputs(f)
+	require.NoError(t, err)
+	conn, err := grpc.NewClient(address, internalutil.GRPCDialOptions()...)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	require.Equal(t, codes.Aborted, peerRPCCode(t, conn, pb.EtcdRaft_Send_FullMethodName, "", false))
+}
