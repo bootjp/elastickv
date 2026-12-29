@@ -47,3 +47,10 @@ apply, when a put or delete reported failure or index zero, and when
 the missing read returned stale bytes. All seven variations were
 detected by the updated test. The focused and package tests passed
 with race detection.
+
+## Additional regression coverage
+
+In this single-group fixture, a later completed mutation must have a
+higher applied index. Comparing each response with the preceding one
+rejects a stale positive delete receipt as well as zero. Raft entries
+can intervene, so the test allows gaps.

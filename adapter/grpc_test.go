@@ -239,12 +239,16 @@ func Test_value_can_be_deleted(t *testing.T) {
 	ctx := t.Context()
 	key := []byte("test-key")
 
+	// These mutations finish in order on one Raft group. Other entries
+	// may intervene, so compare the indexes without requiring a fixed gap.
+	var lastIndex uint64
 	for _, value := range []string{"first", "second"} {
 		want := []byte(value)
 		put, err := c.RawPut(ctx, &pb.RawPutRequest{Key: key, Value: want})
 		require.NoError(t, err)
 		require.True(t, put.GetSuccess())
-		require.Positive(t, put.GetCommitIndex())
+		require.Greater(t, put.GetCommitIndex(), lastIndex)
+		lastIndex = put.GetCommitIndex()
 
 		got, err := c.RawGet(ctx, &pb.RawGetRequest{Key: key})
 		require.NoError(t, err)
@@ -255,7 +259,7 @@ func Test_value_can_be_deleted(t *testing.T) {
 	deleted, err := c.RawDelete(ctx, &pb.RawDeleteRequest{Key: key})
 	require.NoError(t, err)
 	require.True(t, deleted.GetSuccess())
-	require.Positive(t, deleted.GetCommitIndex())
+	require.Greater(t, deleted.GetCommitIndex(), lastIndex)
 
 	got, err := c.RawGet(ctx, &pb.RawGetRequest{Key: key})
 	require.NoError(t, err)
