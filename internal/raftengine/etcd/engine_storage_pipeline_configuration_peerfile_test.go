@@ -145,20 +145,57 @@ func TestEnginePipelineConfigurationPeerPipeJoinsAfterEarlyFailure(t *testing.T)
 }
 
 func TestConfigurationPeerPipeCancelsAfterReaderDisconnects(t *testing.T) {
+	testConfigurationPeerPipe(t, true, "", context.Canceled)
+}
+
+func TestConfigurationPeerPipeReportsDisconnectedWrite(t *testing.T) {
+	testConfigurationPeerPipe(t, true, "saved metadata", unix.EPIPE)
+}
+
+func TestConfigurationPeerPipeClosesConnectedWriter(t *testing.T) {
+	t.Run("cancel", func(t *testing.T) {
+		testConfigurationPeerPipe(t, false, "", context.Canceled)
+	})
+	t.Run("publish", func(t *testing.T) {
+		testConfigurationPeerPipe(t, false, "saved metadata", nil)
+	})
+}
+
+func testConfigurationPeerPipe(t *testing.T, disconnect bool, payload string, wantErr error) {
+	t.Helper()
 	path := peersFilePath(t.TempDir())
 	require.NoError(t, unix.Mkfifo(path, 0o600))
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK, 0)
 	require.NoError(t, err)
+	closeReader := sync.OnceFunc(func() { require.NoError(t, unix.Close(fd)) })
+	t.Cleanup(closeReader)
+
 	entered, finished, publish := holdConfigurationPeerPipe(path)
-	select {
-	case err = <-entered:
-	case <-time.After(storageLifecycleTimeout):
-		t.Error("peer pipe writer did not connect")
+	cancel := sync.OnceFunc(func() { close(publish) })
+	t.Cleanup(cancel)
+	require.NoError(t, storageLifecycleReceive(t, entered))
+	if disconnect {
+		closeReader()
 	}
-	closeErr := unix.Close(fd)
-	close(publish)
-	result := storageLifecycleReceive(t, finished)
+	if payload == "" {
+		cancel()
+	} else {
+		publish <- []byte(payload)
+	}
+	require.ErrorIs(t, storageLifecycleReceive(t, finished), wantErr)
+	if disconnect {
+		return
+	}
+
+	// The writer must close before reporting completion. With a nonblocking
+	// reader a leaked writer produces EAGAIN instead of EOF.
+	buf := make([]byte, len(payload)+1)
+	if payload != "" {
+		n, err := unix.Read(fd, buf)
+		require.NoError(t, err)
+		require.Equal(t, payload, string(buf[:n]))
+	}
+	n, err := unix.Read(fd, buf)
 	require.NoError(t, err)
-	require.NoError(t, closeErr)
-	require.ErrorIs(t, result, context.Canceled)
+	require.Zero(t, n)
 }

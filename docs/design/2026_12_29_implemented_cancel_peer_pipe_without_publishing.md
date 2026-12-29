@@ -51,3 +51,11 @@ still reports EPIPE and that a close failure still reports EIO.
 
 The etcd engine race suite passed 943 top-level tests with 16 skips.
 Package lint reported no issues.
+
+## Additional regression coverage
+
+The initial runs above covered the original three cases. The extended
+fixture also publishes to a disconnected reader and requires EPIPE.
+With the reader still connected, cancellation must return no bytes
+and publication must deliver the supplied bytes. Both paths must
+leave the reader at EOF when the writer reports completion.
