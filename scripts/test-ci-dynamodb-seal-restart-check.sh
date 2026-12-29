@@ -26,7 +26,7 @@ request=$2
 node=${3: -2:1}
 jq -e '.TableName == "jepsen_append" and .ConsistentRead and .Limit == 100' <<< "$request" >/dev/null
 case ${FAULT:-} in
-  unavailable) [[ $node != 3 ]] || exit 22 ;;
+  unavailable) [[ $node != ${FAULT_NODE:-3} ]] || exit 22 ;;
   invalid) echo '{"Items":null}'; exit ;;
   empty) echo '{"Items":[]}'; exit ;;
   cursor) echo '{"Items":[],"LastEvaluatedKey":{}}'; exit ;;
@@ -36,7 +36,7 @@ if [[ ${FAULT:-} == stalled ]] || ! jq -e '.ExclusiveStartKey' <<< "$request" >/
 else
   jq -e '.ExclusiveStartKey == {"pk":{"S":"1"}}' <<< "$request" >/dev/null
   token=2
-  if [[ ${FAULT:-} == mismatch && $node == 2 ]]; then token=3; fi
+  if [[ ${FAULT:-} == mismatch && $node == ${FAULT_NODE:-2} ]]; then token=3; fi
   jq -nc --arg token "$token" '{Items:[{pk:{S:"2"},val:{L:[{N:$token}]}}]}'
 fi
 if [[ ${FAULT:-} == late && $node == 2 ]]; then exit 22; fi
@@ -48,7 +48,7 @@ check() {
 }
 reject() {
   if check "$1" > "$work/failure.log" 2>&1; then
-    echo "unexpected success: $1 mode=$mode fault=${FAULT:-none}" >&2
+    echo "unexpected success: $1 mode=$mode fault=${FAULT:-none} node=${FAULT_NODE:-default}" >&2
     exit 1
   fi
 }
@@ -82,7 +82,10 @@ for mode in off on; do
   for node in 1 2 3; do
     cmp "$directory/dynamodb-seal-before.jsonl" "$directory/dynamodb-seal-before-n$node.jsonl"
   done
-  FAULT=mismatch reject verify
+  for fault_node in 1 2 3; do
+    FAULT_NODE="$fault_node" FAULT=mismatch reject verify
+    FAULT_NODE="$fault_node" FAULT=unavailable reject verify
+  done
   FAULT=late reject verify
   check verify
   for node in 1 2 3; do
