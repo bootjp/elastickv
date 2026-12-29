@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -212,7 +213,8 @@ func validateV4TimestampReservation(r *pb.GetTimestampResponse, phaseD bool) (ui
 }
 
 func retryableV4ReservationError(err error, phaseD bool) bool {
-	if errors.IsAny(err, raftadmission.ErrClosed, raftadmission.ErrStale, context.Canceled, kv.ErrTSOPhaseDActivationPending) {
+	if errors.IsAny(err, raftadmission.ErrClosed, raftadmission.ErrStale, context.Canceled,
+		kv.ErrTSOPhaseDActivationPending, kv.ErrTSONotLeader, kv.ErrLeaderNotFound) {
 		return true
 	}
 	// A remote prepare inspection has its own shorter deadline in Phase D.
@@ -221,8 +223,38 @@ func retryableV4ReservationError(err error, phaseD bool) bool {
 	if code == codes.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
 		return phaseD
 	}
-	// FailedPrecondition can indicate a missing activation gate.
+	if code == codes.Unknown || code == codes.FailedPrecondition {
+		return retryableV4RemoteRefusal(err)
+	}
 	return code == codes.Unavailable || code == codes.Aborted || code == codes.Canceled || code == codes.ResourceExhausted
+}
+
+// The startup transport does not carry Go error identities. Inspect the
+// original gRPC status, including the nested status text emitted by a
+// wrapped handler. A missing activation gate uses the same status code
+// as a temporarily missing leader and must remain terminal.
+func retryableV4RemoteRefusal(err error) bool {
+	var remote interface{ GRPCStatus() *status.Status }
+	if !errors.As(err, &remote) || remote.GRPCStatus() == nil {
+		return false
+	}
+	s := remote.GRPCStatus()
+	message := strings.TrimPrefix(s.Message(), "rpc error: code = "+s.Code().String()+" desc = ")
+	switch {
+	case s.Code() == codes.Unknown:
+		return message == raftadmission.ErrClosed.Error() || message == raftadmission.ErrStale.Error()
+	case s.Code() == codes.FailedPrecondition:
+		message = strings.TrimPrefix(message, "reserve dedicated TSO window: ")
+		switch message {
+		case kv.ErrLeaderNotFound.Error(), kv.ErrTSONotLeader.Error(),
+			"check phase-D protocol: " + kv.ErrLeaderNotFound.Error(),
+			"check active phase-D protocol: " + kv.ErrLeaderNotFound.Error(),
+			"prepare data groups for phase D: " + kv.ErrLeaderNotFound.Error(),
+			"tso leader has no active term: " + kv.ErrTSONotLeader.Error():
+			return true
+		}
+	}
+	return false
 }
 
 func TestV4ReservationRetryPolicy(t *testing.T) {
@@ -250,6 +282,51 @@ func TestV4ReservationRetryPolicy(t *testing.T) {
 	for _, err := range []error{context.DeadlineExceeded, status.Error(codes.DeadlineExceeded, "inspect prepare evidence")} {
 		require.False(t, retryableV4ReservationError(errors.WithStack(err), false))
 		require.True(t, retryableV4ReservationError(errors.WithStack(err), true))
+	}
+}
+
+func TestV4ReservationRemoteRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		code    codes.Code
+		message string
+		retry   bool
+	}{
+		{"unknown data leader", codes.FailedPrecondition, "reserve dedicated TSO window: check phase-D protocol: leader not found", true},
+		{"leader revalidation", codes.FailedPrecondition, "reserve dedicated TSO window: check active phase-D protocol: leader not found", true},
+		{"TSO election", codes.FailedPrecondition, "reserve dedicated TSO window: tso: not leader", true},
+		{"closed", codes.Unknown, "raft admission is closed", true},
+		{"revoked", codes.Unknown, "raft admission handle is stale", true},
+		{"missing gate", codes.FailedPrecondition, "reserve dedicated TSO window: tso: phase-D activation gate is required", false},
+		{"unrelated unknown", codes.Unknown, "unrelated: raft admission is closed", false},
+		{"wrong status", codes.Unknown, "leader not found", false},
+		{"untyped", codes.Unknown, "invalid configuration", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				refusal := status.Error(tc.code, tc.message)
+				require.Equal(t, tc.retry, retryableV4ReservationError(refusal, true))
+				// A wrapped handler can emit the inner status as the wire message.
+				wire := errors.WithStack(status.Error(tc.code, refusal.Error()))
+				floor, err := runV4ReservationProbe(t, t.Context(), true, func(context.Context, *pb.GetTimestampResponse) (bool, error) {
+					calls++
+					if calls == 1 {
+						return true, wire
+					}
+					return true, nil
+				})
+				if tc.retry {
+					require.NoError(t, err)
+					require.Equal(t, 2, calls)
+					require.Equal(t, uint64(9), floor)
+					return
+				}
+				require.ErrorIs(t, err, wire)
+				require.Zero(t, floor)
+				require.Equal(t, 1, calls)
+			})
+		})
 	}
 }
 
@@ -323,6 +400,42 @@ func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
 	}
 }
 
+func TestV4ReservationExpiresDuringRPC(t *testing.T) {
+	for _, phaseD := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			parent, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			calls := 0
+			floor, err := runV4ReservationProbe(t, parent, phaseD, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
+				calls++
+				<-ctx.Done()
+				return true, nil
+			})
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Zero(t, floor)
+			require.Equal(t, 1, calls)
+			require.NoError(t, parent.Err())
+		})
+	}
+}
+
+func TestV4ReservationCutoverDoesNotRetryTimeout(t *testing.T) {
+	for _, timeout := range []error{context.DeadlineExceeded, status.Error(codes.DeadlineExceeded, "cutover timeout")} {
+		calls := 0
+		floor, err := runV4ReservationProbe(t, t.Context(), false, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
+			require.NoError(t, ctx.Err())
+			calls++
+			if calls == 1 {
+				return true, timeout
+			}
+			return true, nil
+		})
+		require.ErrorIs(t, err, timeout)
+		require.Zero(t, floor)
+		require.Equal(t, 1, calls)
+	}
+}
+
 func TestV4ReservationStopsOnInvalidReply(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -333,6 +446,8 @@ func TestV4ReservationStopsOnInvalidReply(t *testing.T) {
 		{"below floor", true, func(r *pb.GetTimestampResponse) { r.Timestamp = r.PhaseDFloor - 1 }},
 		{"missing floor", true, func(r *pb.GetTimestampResponse) { r.PhaseDFloor = 0 }},
 		{"inactive floor", false, func(r *pb.GetTimestampResponse) { r.PhaseDFloor = 1 }},
+		{"missing count", true, func(r *pb.GetTimestampResponse) { r.Count = 0 }},
+		{"zero timestamp", false, func(r *pb.GetTimestampResponse) { r.Timestamp = 0 }},
 		{"wrong count", true, func(r *pb.GetTimestampResponse) { r.Count++ }},
 		{"uncommitted", true, func(r *pb.GetTimestampResponse) { r.CommittedByDedicatedTso = false }},
 		{"cutover missing", true, func(r *pb.GetTimestampResponse) { r.CutoverActive = false }},
@@ -364,6 +479,7 @@ func TestV4ReservationStopsWhenCallerEnds(t *testing.T) {
 	}{
 		{"canceled during timeout", true, true, status.Error(codes.DeadlineExceeded, "prepare timeout")},
 		{"late success", true, true, nil},
+		{"unhandled without error", false, false, nil},
 		{"unhandled", false, false, status.Error(codes.Unavailable, "no route")},
 		{"terminal", true, false, status.Error(codes.Internal, "invalid window")},
 	} {

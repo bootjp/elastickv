@@ -83,4 +83,13 @@ The controlled bootstrap route checks the actual request and records
 the same absolute deadline on both calls. Virtual time covers cutover,
 Phase D and a shorter parent deadline without wall-clock tolerances.
 The tests also exercise wrapped local admission errors and verify
-that a later success cannot hide the first invalid reply.
+that a later success cannot hide the first invalid reply. An omitted
+count, a declined call without an error and an otherwise successful
+reply arriving at the reservation deadline are terminal.
+
+The receiver may return a plain admission refusal as gRPC Unknown.
+A missing data leader during inspection also shares FailedPrecondition
+with a missing activation gate. Match the known admission and leader
+messages on their respective statuses, leaving unrelated refusals
+terminal. These checks are local to the split test. They depend on
+the current transport descriptions and require no wire format changes.
