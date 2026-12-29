@@ -102,15 +102,6 @@ func objectClaimKey(targetKey string) string {
 	return path.Join(prefix, "v1", "claims", "sha256", hexSum[:2], hexSum+".lock")
 }
 
-func objectClaimStore(store ObjectStore) (ObjectClaimStore, error) {
-	claimStore, ok := store.(ObjectClaimStore)
-	if !ok {
-		return nil, errors.Wrap(ErrInvalidOptions,
-			"object store must support cross-process claims when snapshot publication and retention can overlap")
-	}
-	return claimStore, nil
-}
-
 func acquireObjectClaimWaiting(ctx context.Context, store ObjectClaimStore, key string) (ObjectClaim, error) {
 	return acquireObjectClaimWithin(ctx, store, key, claimAcquireTimeout)
 }

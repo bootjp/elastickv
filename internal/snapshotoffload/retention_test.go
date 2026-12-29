@@ -1635,48 +1635,6 @@ func TestLocalStoreListObjectsRejectsTraversingPrefixes(t *testing.T) {
 	}
 }
 
-// nonRefreshingStore exposes only ObjectStore, so a type assertion to the
-// storage-visible claim capability fails — the shape a decorator that forwards
-// a narrow interface produces.
-type nonRefreshingStore struct {
-	put  func(context.Context, string, io.Reader, PutOptions) (ObjectInfo, error)
-	get  func(context.Context, string) (io.ReadCloser, ObjectInfo, error)
-	head func(context.Context, string) (ObjectInfo, bool, error)
-}
-
-func (s nonRefreshingStore) PutObject(
-	ctx context.Context, key string, body io.Reader, opts PutOptions,
-) (ObjectInfo, error) {
-	return s.put(ctx, key, body, opts)
-}
-
-func (s nonRefreshingStore) GetObject(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
-	return s.get(ctx, key)
-}
-
-func (s nonRefreshingStore) HeadObject(ctx context.Context, key string) (ObjectInfo, bool, error) {
-	return s.head(ctx, key)
-}
-
-// TestObjectClaimStoreRequiredForPublicationCoordination prevents a decorator
-// from silently dropping the capability that closes the publish/GC race.
-func TestObjectClaimStoreRequiredForPublicationCoordination(t *testing.T) {
-	t.Parallel()
-
-	f := newGCFixture(t)
-	narrow := nonRefreshingStore{
-		put:  f.store.PutObject,
-		get:  f.store.GetObject,
-		head: f.store.HeadObject,
-	}
-	_, err := objectClaimStore(narrow)
-	require.ErrorIs(t, err, ErrInvalidOptions)
-
-	claimable, err := objectClaimStore(f.store)
-	require.NoError(t, err)
-	require.NotNil(t, claimable)
-}
-
 // TestLocalStoreListObjectsRejectsNativeSeparatorTraversal covers the
 // Windows form: cleanObjectPrefix uses path (slash) semantics but
 // filepath.Join interprets the platform separator, so a backslash
