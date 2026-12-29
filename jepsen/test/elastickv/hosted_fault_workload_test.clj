@@ -418,6 +418,30 @@
     (is (false? (:valid? r)))
     (is (= (set (for [n nodes] [n 69])) (set (:missing-final-reads r))))))
 
+(deftest raw-recovery-does-not-order-completion-only-writes
+  (let [first-write (second (raw-write 1 10 3))
+        second-write (second (raw-write 2 12 4))]
+    (testing "response order alone does not order two writes"
+      (let [result (raw-recovery [first-write second-write] [3 3 3])
+            witness (:recovery-witness result)]
+        (is (empty? (:missing-final-reads result)))
+        (is (true? (:valid? result)))
+        (is (= 1 (:uncertain-keys witness)))
+        (is (= 0 (:ordered-keys witness)))
+        (is (= 0 (:disagreements witness)))))
+    (testing "a single completion-only write still fixes the final value"
+      (let [result (raw-recovery [first-write] [3 3 3])
+            witness (:recovery-witness result)]
+        (is (true? (:valid? result)))
+        (is (= 0 (:uncertain-keys witness)))
+        (is (= 1 (:ordered-keys witness)))
+        (is (= 0 (:disagreements witness))))
+      (let [result (raw-recovery [first-write] [3 2 3])
+            witness (:recovery-witness result)]
+        (is (false? (:valid? result)))
+        (is (= 1 (:disagreements witness)))
+        (is (= ["n2"] (mapv :node (:examples witness))))))))
+
 (deftest raw-recovery-requires-completion-before-the-final-phase
   (let [[invoke completion] (raw-write 3 1 3)
         faults (filter #(= :nemesis (:process %)) (good-history :pause))
