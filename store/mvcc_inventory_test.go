@@ -112,3 +112,30 @@ func TestMVCCInventoryPublicationCut(t *testing.T) {
 	o.AppliedIndex = 6
 	require.NoError(t, o.checkReplay(format, nil, activation, 7))
 }
+
+func TestMVCCInventoryLegacyImportReceipts(t *testing.T) {
+	for _, mode := range []string{"absent", "empty", "pending", "malformed"} {
+		t.Run(mode, func(t *testing.T) {
+			st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+			require.NoError(t, st.SetDurableAppliedIndex(4))
+			if mode != "absent" {
+				acks := map[migrationAckID]migrationImportAck{}
+				if mode == "pending" {
+					acks[migrationAckID{jobID: 1, bracketID: 1}] = migrationImportAck{batchSeq: 1, cursor: []byte("private cursor")}
+				}
+				raw := encodeMigrationImportAcks(acks)
+				if mode == "malformed" {
+					raw = []byte("invalid")
+				}
+				require.NoError(t, st.db.Set(st.keys.meta(migrationAckMetaKeyBytes), raw, pebble.Sync))
+			}
+			result, err := InspectOfflineMVCC(t.Context(), st.dir, st.db, 4)
+			if mode == "malformed" {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, mode == "pending", result.History.UnfinishedMigration)
+		})
+	}
+}

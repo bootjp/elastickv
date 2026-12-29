@@ -4,6 +4,7 @@ package clusterbootstrap
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"io"
@@ -320,4 +321,20 @@ func TestMVCCInventoryRejectsSnapshotAlias(t *testing.T) {
 	report := inspectInventoryCopy(t, dir)
 	require.Contains(t, report.Blockers, "invalid_raft_generation")
 	require.Nil(t, report.WAL)
+}
+
+func TestMVCCInventoryLegacyImportPending(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	st, err := store.NewPebbleStore(filepath.Join(dir, BootstrapOfflineDataPath))
+	require.NoError(t, err)
+	importer := testutil.RequireType[interface {
+		ImportVersions(context.Context, store.ImportVersionsOptions) (store.ImportVersionsResult, error)
+	}](t, st)
+	_, err = importer.ImportVersions(t.Context(), store.ImportVersionsOptions{JobID: 7, BracketID: 1, BatchSeq: 1, Cursor: []byte(inventorySecret)})
+	require.NoError(t, err)
+	require.NoError(t, st.Close())
+	report := inspectInventoryCopy(t, dir)
+	require.NotNil(t, report.FSM)
+	require.True(t, report.FSM.History.UnfinishedMigration)
+	require.Contains(t, report.Blockers, "history_or_export_pending")
 }

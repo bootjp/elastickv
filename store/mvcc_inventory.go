@@ -184,7 +184,14 @@ func (s *pebbleStore) inspectOfflineHistory(ctx context.Context, applied uint64)
 }
 
 func (s *pebbleStore) offlineMigrationPending(ctx context.Context) (bool, error) {
-	err := s.checkLegacyMVCCHistoryDrainedAfterOpen()
+	acks, err := s.readMigrationImportAcks()
+	if err != nil {
+		return false, err
+	}
+	if len(acks) != 0 {
+		return true, nil
+	}
+	err = s.checkLegacyMVCCHistoryDrainedAfterOpen()
 	if err == nil {
 		err = s.checkDrainedControls(ctx, s.db)
 	}
