@@ -139,7 +139,7 @@ func TestV2SnapshotControlMetadata(t *testing.T) {
 	expiring := bytes.Clone(canonical)
 	binary.LittleEndian.PutUint64(expiring[1:snapshotValueHeaderSize], 42)
 	// An unknown tag-zero name can resemble an ordinary versioned key.
-	unknown := string(binary.BigEndian.AppendUint64([]byte("x"), ^uint64(7)))
+	versionSuffix := string(binary.BigEndian.AppendUint64(nil, ^uint64(7)))
 	for _, tc := range []struct {
 		name    string
 		key     string
@@ -156,7 +156,10 @@ func TestV2SnapshotControlMetadata(t *testing.T) {
 		{name: "encrypted marker", key: marker, value: encrypted, wantErr: ErrSnapshotProtectedControlMetadata},
 		{name: "reserved flag", key: marker, value: reserved, wantErr: ErrSnapshotProtectedControlMetadata},
 		{name: "expiring marker", key: marker, value: expiring, wantErr: ErrSnapshotProtectedControlMetadata},
-		{name: "unknown metadata", key: unknown, value: canonical, wantErr: ErrSnapshotV2Key},
+		{name: "unknown metadata", key: "x" + versionSuffix, value: canonical, wantErr: ErrSnapshotV2Key},
+		{name: "control prefix case", key: "!txn|meta|raft-controL|P" + versionSuffix, value: canonical, wantErr: ErrSnapshotV2Key},
+		{name: "missing delimiter", key: "!txn|meta|raft-control" + versionSuffix, value: canonical, wantErr: ErrSnapshotV2Key},
+		{name: "sibling namespace", key: "!txn|meta|raft-controlX|P" + versionSuffix, value: canonical, wantErr: ErrSnapshotV2Key},
 		{name: "former marker", key: "_meta_mvcc_rebased_logical_rules", value: canonical, wantErr: ErrSnapshotV2Key},
 		{name: "malformed", key: marker, value: append(make([]byte, snapshotValueHeaderSize), 2), wantErr: ErrSnapshotProtectedControlMetadata},
 		{name: "protected", key: "!txn|meta|raft-control|P", value: canonical, wantErr: ErrSnapshotProtectedControlMetadata},

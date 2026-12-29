@@ -61,3 +61,5 @@ The marker key and its canonical value are tested on both sides of
 their exact lengths. The reader must also reject a same-length
 case variant, the encryption flag and a reserved flag bit. The former
 marker spelling is a possible user key but cannot be tag-zero metadata.
+A version-shaped name under `!txn|meta|` with a misspelled control
+prefix or missing delimiter must also fail before the first callback.
