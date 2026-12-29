@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -193,7 +194,18 @@ func TestTxnOwnerTerminalIsolation(t *testing.T) {
 
 func TestTxnOwnerExpiryIndependentOfReplicaClock(t *testing.T) {
 	t.Parallel()
+	const physicalMS = uint64(1_000_000)
+	const commitTS = physicalMS<<hlcLogicalBits | 7
 	requests := ownerPrepareRequests()
+	for _, req := range requests {
+		meta, _, err := extractTxnMeta(req.Mutations)
+		require.NoError(t, err)
+		meta.CommitTS = commitTS
+		if meta.PrepareCommitTS != 0 {
+			meta.PrepareCommitTS = commitTS
+		}
+		req.Mutations[0].Value = EncodeTxnMeta(meta)
+	}
 	_, err := bindTxnOwner(requests, 2)
 	require.NoError(t, err)
 	var first []byte
@@ -204,13 +216,33 @@ func TestTxnOwnerExpiryIndependentOfReplicaClock(t *testing.T) {
 		data := replica.readOwnerRecord(t, txnLockKey([]byte("z")))
 		lock, err := decodeTxnLock(data)
 		require.NoError(t, err)
-		require.Equal(t, defaultTxnLockTTLms<<hlcLogicalBits, lock.TTLExpireAt)
+		require.Equal(t, (physicalMS+defaultTxnLockTTLms)<<hlcLogicalBits, lock.TTLExpireAt)
 		if first != nil {
 			require.Equal(t, first, data)
 			break
 		}
 		first = data
 		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+func TestTxnOwnerExpiryBounds(t *testing.T) {
+	t.Parallel()
+	const maxPhysicalMS = uint64(math.MaxUint64 >> hlcLogicalBits)
+	for _, tc := range []struct {
+		name       string
+		physicalMS uint64
+		ttlMS      uint64
+		want       uint64
+	}{
+		{"bounded TTL", 1_000_000, math.MaxUint64, (1_000_000 + maxTxnLockTTLms) << hlcLogicalBits},
+		{"last representable deadline", maxPhysicalMS - maxTxnLockTTLms, maxTxnLockTTLms, maxPhysicalMS << hlcLogicalBits},
+		{"saturated deadline", maxPhysicalMS - maxTxnLockTTLms + 1, maxTxnLockTTLms, math.MaxUint64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := TxnMeta{Owner: txnOwner{1}, CommitTS: tc.physicalMS<<hlcLogicalBits | 7, LockTTLms: tc.ttlMS}
+			require.Equal(t, tc.want, prepareLockExpiry(meta))
+		})
 	}
 }
 
