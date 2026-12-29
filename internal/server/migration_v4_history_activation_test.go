@@ -211,6 +211,16 @@ func TestV4HistoryFencesRejectInvalidAcknowledgement(t *testing.T) {
 	}
 }
 
+func requireV4HistoryDataAdmission(t *testing.T, rt *clusterbootstrap.GroupRuntime, ctx context.Context) {
+	t.Helper()
+	require.NoError(t, rt.BootstrapDomain.Admission.ValidateResult(ctx))
+	// Only a data admission can be reused for a nested data operation.
+	nested, finish, err := rt.BootstrapDomain.OperationAdmission(ctx, rt.Spec.ID, kv.AdmissionData)
+	require.NoError(t, err)
+	require.NoError(t, finish(nil))
+	require.Equal(t, ctx.Done(), nested.Done())
+}
+
 func TestV4HistoryFencesRefreshAdmission(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -239,7 +249,7 @@ func checkV4HistoryAdmissionRetry(t *testing.T, refusal error) {
 	deadline, _ := parent.Deadline()
 	var calls []context.Context
 	engine.ProposeFunc = func(ctx context.Context, data []byte) (*raftengine.ProposalResult, error) {
-		require.NoError(t, rt.BootstrapDomain.Admission.ValidateResult(ctx))
+		requireV4HistoryDataAdmission(t, rt, ctx)
 		until, ok := ctx.Deadline()
 		require.True(t, ok)
 		require.Equal(t, deadline, until)
@@ -293,7 +303,7 @@ func checkV4HistoryFinalRetry(t *testing.T, revoke bool, resultErr error) {
 	earliest := time.Now().Add(15 * time.Second)
 	engine.ProposeFunc = func(ctx context.Context, data []byte) (*raftengine.ProposalResult, error) {
 		calls++
-		require.NoError(t, rt.BootstrapDomain.Admission.ValidateResult(ctx))
+		requireV4HistoryDataAdmission(t, rt, ctx)
 		until, ok := ctx.Deadline()
 		require.True(t, ok)
 		if calls == 1 {
@@ -425,6 +435,33 @@ func TestV4HistoryFencesFinishAdmission(t *testing.T) {
 			require.NotNil(t, owned)
 			require.ErrorIs(t, owned.Err(), context.Canceled)
 			require.NoError(t, t.Context().Err())
+		})
+	}
+}
+
+func TestV4HistoryFencesParentCancelsProposal(t *testing.T) {
+	for i, stage := range []string{"commit timestamp fence", "migration version identity"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				parent, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				calls := 0
+				engine := &raftenginetest.StubEngine{ProposeFunc: func(ctx context.Context, _ []byte) (*raftengine.ProposalResult, error) {
+					calls++
+					if calls == i+1 {
+						cancel()
+						synctest.Wait() // Let the arbiter forward the cancellation.
+						require.ErrorIs(t, ctx.Err(), context.Canceled)
+						return nil, ctx.Err()
+					}
+					return &raftengine.ProposalResult{CommitIndex: uint64(calls)}, nil
+				}}
+				err := waitV4HistoryFences(parent, newV4HistoryTarget(t, engine))
+				require.ErrorIs(t, err, context.Canceled)
+				require.NotErrorIs(t, err, raftadmission.ErrStale)
+				require.ErrorContains(t, err, stage)
+				require.Equal(t, i+1, calls)
+			})
 		})
 	}
 }
