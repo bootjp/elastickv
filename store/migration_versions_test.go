@@ -553,6 +553,21 @@ func TestPebbleWriterRegistryCollisionPreservesLeadingZero(t *testing.T) {
 			got, err := st.GetAt(ctx, key, ts)
 			require.NoError(t, err)
 			require.Equal(t, value, got)
+
+			// Native restore classifies the normalized version again.
+			snap, err := st.Snapshot()
+			require.NoError(t, err)
+			rawSnapshot := snapshotBytes(t, snap)
+			require.NoError(t, snap.Close())
+			dst := openSSTSnapshotTestStore(t, t.TempDir())
+			require.NoError(t, dst.Restore(bytes.NewReader(rawSnapshot)))
+			restored, err := dst.GetAt(ctx, key, ts)
+			require.NoError(t, err)
+			require.Equal(t, value, restored)
+			exported, err := dst.ExportVersions(ctx, ExportVersionsOptions{MaxVersions: 10})
+			require.NoError(t, err)
+			require.True(t, exported.Done)
+			require.Equal(t, []MVCCVersion{{Key: key, CommitTS: ts, Value: value}}, exported.Versions)
 		})
 	}
 }

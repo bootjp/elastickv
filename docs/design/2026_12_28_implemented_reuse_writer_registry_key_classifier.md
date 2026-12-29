@@ -60,4 +60,6 @@ removing the storage tag. The restored user point has the same
 logical name as the registry key. Its timestamp suffix must keep it
 on the MVCC decoding path. For the version whose encoding is exactly
 a registry key, a leading user-supplied zero must make it representable.
-Direct writes and imports each read back that version in a fresh store.
+Direct writes and imports each read back that version, then restore
+a native snapshot into a fresh store. The original key, timestamp and
+value must still appear together in the exported versions.
