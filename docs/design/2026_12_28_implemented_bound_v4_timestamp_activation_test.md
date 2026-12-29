@@ -107,6 +107,13 @@ and the applicable Phase D floor. Sample the applied allocation floor
 before issuing each RPC. After a leader change this prevents a stale
 reply from validating itself against its own earlier window. A lost
 result remains terminal when the receiver sends only its gRPC status.
+A proposal may apply just before its native result admission expires.
+If the allocator joins a leader refusal to this lost proposal result,
+preserve the failure. A lost read barrier still permits another attempt.
+
+For an obsolete session hello, retry the local handshake only if the
+caller has published a newer generation. A stable local denial, a wire
+permission error and an unknown outcome all remain terminal.
 
 Check each successful reply against the leader's applied allocation end
 after that RPC and its durable activation markers. A subsequent allocation

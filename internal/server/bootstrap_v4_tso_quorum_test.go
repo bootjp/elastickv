@@ -15,6 +15,7 @@ import (
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	"github.com/bootjp/elastickv/internal/nodeauth"
 	"github.com/bootjp/elastickv/internal/noderuntime"
+	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftadmission"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/testutil"
@@ -75,13 +76,14 @@ func prepareV4DedicatedTSOQuorum(t *testing.T, base string, identities []*multiE
 }
 
 type v4DedicatedTSOPeer struct {
-	base     string
-	modeFile string
-	identity *multiEnablementIdentity
-	runtime  *clusterbootstrap.GroupRuntime
-	state    *kv.TSOStateMachine
-	network  *clusterbootstrap.BootstrapNetwork
-	wiring   tsowiring.Wiring
+	base              string
+	modeFile          string
+	identity          *multiEnablementIdentity
+	runtime           *clusterbootstrap.GroupRuntime
+	state             *kv.TSOStateMachine
+	network           *clusterbootstrap.BootstrapNetwork
+	wiring            tsowiring.Wiring
+	sessionGeneration func() uint64
 }
 
 func newV4DedicatedTSOPeers(base, modeFile string, identities []*multiEnablementIdentity) []v4DedicatedTSOPeer {
@@ -95,6 +97,12 @@ func newV4DedicatedTSOPeers(base, modeFile string, identities []*multiEnablement
 func startV4DedicatedTSOPeer(t *testing.T, p *multiEnablementProcess, tso *v4DedicatedTSOPeer, local *kv.ShardGroup, shards map[uint64]*kv.ShardGroup) {
 	t.Helper()
 	runtime := tso.runtime
+	owner := runtime.BootstrapDomain.Owners[noderuntime.DedicatedTSORaftGroupID]
+	require.NotNil(t, owner)
+	tso.sessionGeneration = func() uint64 {
+		group, _ := owner.GroupProjection(noderuntime.DedicatedTSORaftGroupID)
+		return group.Generation
+	}
 	gate := &clusterbootstrap.StartupPublicKVGate{Domain: p.domain, BlockRuntime: func() bool { return !runtime.PublicReady() }}
 	gate.MarkReady()
 	auth := nodeauth.AdminGRPCInterceptors{Unary: []grpc.UnaryServerInterceptor{gate.UnaryInterceptor},
@@ -184,6 +192,7 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 		}
 		// The RPC itself can advance the leader's applied floor. Sample
 		// it first so a replay cannot validate against its own fields.
+		generation := caller.sessionGeneration()
 		applied := leader.state.AllocationFloor()
 		response := &pb.GetTimestampResponse{}
 		handled, err := caller.network.Startup(ctx, noderuntime.DedicatedTSORaftGroupID, leader.identity.address,
@@ -197,7 +206,7 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 		if err == nil {
 			return validateV4TimestampReservation(response, phaseD, applied, leader.state)
 		}
-		if !retryableV4ReservationError(err, phaseD) {
+		if !caller.retryV4Reservation(err, phaseD, generation) {
 			return 0, errors.WithStack(err)
 		}
 		last = err
@@ -206,6 +215,15 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 		case <-time.After(min(100*time.Millisecond, time.Until(deadline))):
 		}
 	}
+}
+
+// The local handshake rejects an obsolete hello before invoking GetTimestamp.
+// A wire PermissionDenied or a stable local denial is not a reconnect signal.
+func (p v4DedicatedTSOPeer) retryV4Reservation(err error, phaseD bool, generation uint64) bool {
+	if errors.Is(err, peersession.ErrDenied) {
+		return generation != 0 && !errors.Is(err, kv.ErrTransactionOutcomeUnknown) && p.sessionGeneration() > generation
+	}
+	return retryableV4ReservationError(err, phaseD)
 }
 
 // A timer can reach its deadline before its cancellation is delivered.
@@ -276,18 +294,40 @@ func retryableV4RemoteRefusal(err error, phaseD bool) bool {
 	s := remote.GRPCStatus()
 	message := strings.TrimPrefix(s.Message(), "rpc error: code = "+s.Code().String()+" desc = ")
 	switch {
+	case lostV4NativeReservation(message):
+		return false
 	case s.Code() == codes.Unavailable:
 		return retryableV4Unavailable(message, phaseD)
 	case s.Code() == codes.Unknown:
 		return message == raftadmission.ErrClosed.Error() || message == raftadmission.ErrStale.Error()
 	case s.Code() == codes.FailedPrecondition:
-		// Preparation and revalidation annotate the same sentinel differently.
-		// A joined term error puts the underlying transport failure on a new line.
-		primary, _, _ := strings.Cut(message, "\n")
-		for _, cause := range []error{kv.ErrLeaderNotFound, kv.ErrTSONotLeader} {
-			if primary == cause.Error() || strings.HasSuffix(primary, ": "+cause.Error()) {
-				return true
-			}
+		return retryableV4LeaderRefusal(message)
+	}
+	return false
+}
+
+func retryableV4LeaderRefusal(message string) bool {
+	// Preparation and revalidation annotate the same sentinel differently.
+	// A joined term error puts the underlying transport failure on a new line.
+	primary, _, _ := strings.Cut(message, "\n")
+	for _, cause := range []error{kv.ErrLeaderNotFound, kv.ErrTSONotLeader} {
+		if primary == cause.Error() || strings.HasSuffix(primary, ": "+cause.Error()) {
+			return true
+		}
+	}
+	return false
+}
+
+// The allocator can join a leader refusal to a lost proposal receipt.
+// Retrying a read barrier is safe. A mutation may already have applied.
+func lostV4NativeReservation(message string) bool {
+	stage, _, lost := strings.Cut(message, "native result admission expired: ")
+	if !lost {
+		return false
+	}
+	for _, proposal := range []string{"tso commit allocation floor", "tso commit cutover marker", "commit pending phase D", "tso commit phase-D marker"} {
+		if strings.Contains(stage, proposal+": ") {
+			return true
 		}
 	}
 	return false
@@ -431,6 +471,78 @@ func TestV4ReservationCapabilityProbe(t *testing.T) {
 	}
 }
 
+func TestV4ReservationLostNativeResult(t *testing.T) {
+	const reserve = "reserve dedicated TSO window: "
+	lost := "native result admission expired: " + raftadmission.ErrStale.Error() + ": " + raftengine.ErrLeadershipLost.Error()
+	leader := kv.ErrTSONotLeader.Error() + "\n"
+	for _, tc := range []struct {
+		name      string
+		operation string
+		retry     bool
+	}{
+		{"allocation", leader + "tso commit allocation floor: ", false},
+		{"cutover", leader + "tso commit cutover marker: ", false},
+		{"pending", "commit pending phase D: " + leader, false},
+		{"Phase D", leader + "tso commit phase-D marker: ", false},
+		{"read fence", "tso fence leader term: " + leader, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refusal := status.Error(codes.FailedPrecondition, reserve+tc.operation+lost)
+			checkV4ReservationRefusal(t, refusal, false, tc.retry)
+			checkV4ReservationRefusal(t, refusal, true, tc.retry)
+		})
+	}
+}
+
+func TestV4ReservationSessionChange(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refusal error
+		next    uint64
+		retry   bool
+	}{
+		{"rotated during handshake", peersession.ErrDenied, 2, true},
+		{"stable denial", peersession.ErrDenied, 1, false},
+		{"owner closed", peersession.ErrDenied, 0, false},
+		{"remote denial", status.Error(codes.PermissionDenied, peersession.ErrDenied.Error()), 2, false},
+		{"outcome unknown", errors.Join(peersession.ErrDenied, kv.ErrTransactionOutcomeUnknown), 2, false},
+		{"invalid reply", peersession.ErrFormat, 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, phaseD := range []bool{false, true} {
+				synctest.Test(t, func(t *testing.T) {
+					state := newV4ReservationState(t, phaseD)
+					generation := uint64(1)
+					calls := 0
+					var deadline time.Time
+					caller, leader := newV4ReservationPeers(t, phaseD, state, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
+						calls++
+						until, ok := ctx.Deadline()
+						require.True(t, ok)
+						if calls == 1 {
+							deadline = until
+							generation = tc.next
+							return true, errors.WithStack(tc.refusal)
+						}
+						require.Equal(t, deadline, until)
+						applyV4ReservationEnd(t, state, 10)
+						return true, nil
+					})
+					caller.sessionGeneration = func() uint64 { return generation }
+					_, err := requestV4DedicatedTimestamp(t.Context(), caller, leader, phaseD)
+					if tc.retry {
+						require.NoError(t, err)
+						require.Equal(t, 2, calls)
+					} else {
+						require.ErrorIs(t, err, tc.refusal)
+						require.Equal(t, 1, calls)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestV4ReservationMembershipProbe(t *testing.T) {
 	const prefix = "reserve dedicated TSO window: check phase-D protocol: group 1 membership unavailable: "
 	for _, tc := range []struct {
@@ -485,6 +597,7 @@ func TestV4ReservationRemoteRefusals(t *testing.T) {
 		{"peer election", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: inspect prepare evidence group 1: rpc error: code = Unknown desc = not leader", true},
 		{"floor election", codes.Unavailable, "reserve dedicated TSO window: tso initialize leader term commit floor: " + kv.ErrTSOCommitFloorUnavailable.Error(), true},
 		{"stale admission term", codes.Unavailable, "reserve dedicated TSO window: prepare evidence control group 2: " + raftengine.ErrStaleAdmissionTerm.Error(), true},
+		{"inspection leadership lost", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: inspect prepare evidence group 1: rpc error: code = Unknown desc = " + raftengine.ErrLeadershipLost.Error(), true},
 		{"secondary transport error", codes.Unavailable, "reserve dedicated TSO window: invalid state\n" + raftengine.ErrLeadershipLost.Error(), false},
 		{"cutover marker missing", codes.Unavailable, "reserve dedicated TSO window: tso cutover proposal committed without applied marker", false},
 		{"pending marker missing", codes.Unavailable, "reserve dedicated TSO window: pending phase-D proposal committed without applied marker", false},
@@ -591,7 +704,7 @@ func newV4ReservationPeers(t *testing.T, phaseD bool, state *kv.TSOStateMachine,
 ) (v4DedicatedTSOPeer, v4DedicatedTSOPeer) {
 	t.Helper()
 	leader := v4DedicatedTSOPeer{identity: &multiEnablementIdentity{address: "owner"}, state: state}
-	caller := v4DedicatedTSOPeer{network: &clusterbootstrap.BootstrapNetwork{}}
+	caller := v4DedicatedTSOPeer{network: &clusterbootstrap.BootstrapNetwork{}, sessionGeneration: func() uint64 { return 1 }}
 	caller.network.Startup = func(ctx context.Context, group uint64, address, method string, in, out any) (bool, error) {
 		require.Equal(t, uint64(noderuntime.DedicatedTSORaftGroupID), group)
 		require.Equal(t, leader.identity.address, address)
@@ -966,6 +1079,9 @@ func TestV4ReservationStopsOnInvalidReply(t *testing.T) {
 		{"wire version", true, func(r *pb.GetTimestampResponse) { r.ReservationProtocolVersion = kv.TSOPhysicalBandProtocolVersion }},
 		{"wire version cutover", false, func(r *pb.GetTimestampResponse) { r.ReservationProtocolVersion = kv.TSOPhysicalBandProtocolVersion }},
 		{"unknown version", true, func(r *pb.GetTimestampResponse) { r.ReservationProtocolVersion = 2 }},
+		{"band end cutover", false, func(r *pb.GetTimestampResponse) { r.CommittedBandEnd = 11 }},
+		{"issued cursor cutover", false, func(r *pb.GetTimestampResponse) { r.PreviousIssuedCursor = 8 }},
+		{"unknown version cutover", false, func(r *pb.GetTimestampResponse) { r.ReservationProtocolVersion = 2 }},
 		{"band end", true, func(r *pb.GetTimestampResponse) { r.CommittedBandEnd = 11 }},
 		{"issued cursor", true, func(r *pb.GetTimestampResponse) { r.PreviousIssuedCursor = 8 }},
 		{"previous below phase D", true, func(r *pb.GetTimestampResponse) { r.PreviousAllocationFloor = r.PhaseDFloor - 1 }},
