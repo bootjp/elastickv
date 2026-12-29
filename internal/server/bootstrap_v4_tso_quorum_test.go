@@ -193,7 +193,7 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 			return 0, errors.Errorf("dedicated timestamp RPC was not handled (error %v)", err)
 		}
 		if err == nil {
-			return validateV4TimestampReservation(response, phaseD, applied)
+			return validateV4TimestampReservation(response, phaseD, applied, leader.state)
 		}
 		if !retryableV4ReservationError(err, phaseD) {
 			return 0, errors.WithStack(err)
@@ -217,15 +217,21 @@ func v4ReservationContextError(ctx context.Context) error {
 	return nil
 }
 
-func validateV4TimestampReservation(r *pb.GetTimestampResponse, phaseD bool, applied uint64) (uint64, error) {
+func validateV4TimestampReservation(r *pb.GetTimestampResponse, phaseD bool, before uint64, state *kv.TSOStateMachine) (uint64, error) {
 	floor := r.GetPhaseDFloor()
 	previous := r.GetPreviousAllocationFloor()
-	if previous < max(applied, floor) || r.GetTimestamp() <= previous ||
-		r.GetCount() != 1 || !r.GetCommittedByDedicatedTso() || !r.GetCutoverActive() ||
-		r.GetPhaseDActive() != phaseD || (floor != 0) != phaseD {
-		return 0, errors.Errorf("invalid timestamp reservation (phase D=%t, applied=%d): %v", phaseD, applied, r)
+	end := state.AllocationFloor()
+	if previous < max(before, floor) || r.GetTimestamp() <= previous || r.GetTimestamp() > end ||
+		r.GetCount() != 1 || !r.GetCommittedByDedicatedTso() || !matchesV4ReservationMode(r, phaseD, state) {
+		return 0, errors.Errorf("invalid timestamp reservation (phase D=%t, before=%d, end=%d): %v", phaseD, before, end, r)
 	}
 	return floor, nil
+}
+
+func matchesV4ReservationMode(r *pb.GetTimestampResponse, phaseD bool, state *kv.TSOStateMachine) bool {
+	return r.GetCutoverActive() && state.CutoverActive() &&
+		r.GetPhaseDActive() == phaseD && state.PhaseDActive() == phaseD &&
+		(r.GetPhaseDFloor() != 0) == phaseD && r.GetPhaseDFloor() == state.PhaseDFloor()
 }
 
 func retryableV4ReservationError(err error, phaseD bool) bool {
@@ -360,7 +366,31 @@ func runV4ReservationProbe(t *testing.T, parent context.Context, phaseD bool,
 	call func(context.Context, *pb.GetTimestampResponse) (bool, error),
 ) (uint64, error) {
 	t.Helper()
-	return runV4ReservationWithState(t, parent, phaseD, nil, call)
+	state := newV4ReservationState(t, phaseD)
+	return runV4ReservationWithState(t, parent, phaseD, state, func(ctx context.Context, r *pb.GetTimestampResponse) (bool, error) {
+		handled, err := call(ctx, r)
+		if handled && err == nil {
+			// Bound the fixture's windows independently of the reply under test.
+			applyV4ReservationEnd(t, state, 11)
+		}
+		return handled, err
+	})
+}
+
+func newV4ReservationState(t *testing.T, phaseD bool) *kv.TSOStateMachine {
+	t.Helper()
+	state := kv.NewTSOStateMachine(kv.NewHLC())
+	require.Nil(t, state.Apply([]byte("\x07TSOC\x01")))
+	if phaseD {
+		require.Nil(t, state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOD\x01"), 9)))
+	}
+	return state
+}
+
+func applyV4ReservationEnd(t *testing.T, state *kv.TSOStateMachine, end uint64) {
+	t.Helper()
+	require.Nil(t, state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOF\x01"), end)))
+	require.Equal(t, end, state.AllocationFloor())
 }
 
 func runV4ReservationWithState(t *testing.T, parent context.Context, phaseD bool, state *kv.TSOStateMachine,
@@ -592,38 +622,86 @@ func TestV4ReservationCutoverDoesNotRetryTimeout(t *testing.T) {
 	}
 }
 
-func TestV4ReservationRejectsReplayedWindow(t *testing.T) {
-	_, state, _, _ := newActiveMainTSOCutover(t)
-	applied := state.AllocationFloor()
-	require.Greater(t, applied, uint64(1))
+func TestV4ReservationChecksAppliedWindow(t *testing.T) {
 	for _, tc := range []struct {
-		name                string
-		previous, timestamp uint64
-		valid               bool
+		name                     string
+		previous, timestamp, end uint64
+		valid                    bool
 	}{
-		{"replay", applied - 1, applied, false},
-		{"older window", applied - 2, applied - 1, false},
-		{"stale previous floor", applied - 1, applied + 1, false},
-		{"fresh", applied, applied + 1, true},
-		{"intervening allocation", applied + 1, applied + 2, true},
+		{"replay", 9, 10, 10, false},
+		{"older window", 8, 9, 10, false},
+		{"stale previous floor", 9, 11, 11, false},
+		{"past the durable end", 10, 12, 11, false},
+		{"no allocation", 10, 11, 10, false},
+		{"fresh", 10, 11, 11, true},
+		{"intervening allocation", 11, 12, 12, true},
+		{"later allocation", 10, 11, 12, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, phaseD := range []bool{false, true} {
+				state := newV4ReservationState(t, phaseD)
+				applyV4ReservationEnd(t, state, 10)
+				calls := 0
+				floor, err := runV4ReservationWithState(t, t.Context(), phaseD, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
+					calls++
+					applyV4ReservationEnd(t, state, tc.end)
+					r.PreviousAllocationFloor, r.Timestamp = tc.previous, tc.timestamp
+					return true, nil
+				})
+				require.Equal(t, 1, calls)
+				if tc.valid {
+					require.NoError(t, err)
+					require.Equal(t, state.PhaseDFloor(), floor)
+				} else {
+					require.ErrorContains(t, err, "invalid timestamp reservation")
+					require.Zero(t, floor)
+				}
+			}
+		})
+	}
+}
+
+func TestV4ReservationRefreshesAppliedWindow(t *testing.T) {
+	for _, phaseD := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			state := newV4ReservationState(t, phaseD)
+			applyV4ReservationEnd(t, state, 10)
+			calls := 0
+			floor, err := runV4ReservationWithState(t, t.Context(), phaseD, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
+				calls++
+				if calls == 1 {
+					// Another reservation commits before our retry.
+					applyV4ReservationEnd(t, state, 11)
+					return true, raftadmission.ErrStale
+				}
+				r.PreviousAllocationFloor, r.Timestamp = 10, 11
+				return true, nil
+			})
+			require.Equal(t, 2, calls)
+			require.ErrorContains(t, err, "invalid timestamp reservation")
+			require.Zero(t, floor)
+		})
+	}
+}
+
+func TestV4ReservationChecksAppliedMode(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		requestD bool
+		state    *kv.TSOStateMachine
+	}{
+		{"cutover not applied", false, kv.NewTSOStateMachine(kv.NewHLC())},
+		{"phase D not applied", true, newV4ReservationState(t, false)},
+		{"unexpected phase D", false, newV4ReservationState(t, true)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
-			floor, err := runV4ReservationWithState(t, t.Context(), true, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
+			floor, err := runV4ReservationWithState(t, t.Context(), tc.requestD, tc.state, func(_ context.Context, _ *pb.GetTimestampResponse) (bool, error) {
 				calls++
-				r.PhaseDFloor = applied - 1
-				r.PreviousAllocationFloor, r.Timestamp = tc.previous, tc.timestamp
-				if calls > 1 {
-					r.PreviousAllocationFloor, r.Timestamp = applied, applied+1
-				}
+				applyV4ReservationEnd(t, tc.state, 10)
 				return true, nil
 			})
 			require.Equal(t, 1, calls)
-			if tc.valid {
-				require.NoError(t, err)
-				require.Equal(t, applied-1, floor)
-				return
-			}
 			require.ErrorContains(t, err, "invalid timestamp reservation")
 			require.Zero(t, floor)
 		})
@@ -639,6 +717,7 @@ func TestV4ReservationStopsOnInvalidReply(t *testing.T) {
 		{"previous below phase D", true, func(r *pb.GetTimestampResponse) { r.PreviousAllocationFloor = r.PhaseDFloor - 1 }},
 		{"equal to floor", true, func(r *pb.GetTimestampResponse) { r.Timestamp = r.PhaseDFloor }},
 		{"below floor", true, func(r *pb.GetTimestampResponse) { r.Timestamp = r.PhaseDFloor - 1 }},
+		{"different applied floor", true, func(r *pb.GetTimestampResponse) { r.PhaseDFloor-- }},
 		{"missing floor", true, func(r *pb.GetTimestampResponse) { r.PhaseDFloor = 0 }},
 		{"inactive floor", false, func(r *pb.GetTimestampResponse) { r.PhaseDFloor, r.PreviousAllocationFloor = 1, 1 }},
 		{"missing count", true, func(r *pb.GetTimestampResponse) { r.Count = 0 }},
