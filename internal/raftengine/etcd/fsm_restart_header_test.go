@@ -177,6 +177,25 @@ func TestRestartHeaderEncryptionGuards(t *testing.T) {
 		require.Equal(t, uint64(1), cp.Index)
 		require.Equal(t, byte(42), cp.State[0])
 	}
+	for _, marker := range []string{externalRestoreOriginFile, filepath.Join("fsm.db", "ELASTICKV-RAFT-SNAPSHOT-GENERATION")} {
+		t.Run(marker, func(t *testing.T) {
+			path := filepath.Join(dir, marker)
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+			require.NoError(t, os.WriteFile(path, []byte("pending recovery"), 0o600))
+			recordPath := filepath.Join(fsmDir, restartHeaderFile)
+			record, err := os.ReadFile(recordPath)
+			require.NoError(t, err)
+			_, _, err = ReadNewestFSMSnapshotHeader(dir, engine.groupID, 1)
+			require.ErrorIs(t, err, ErrFSMSnapshotFileCRC)
+			after, err := os.ReadFile(recordPath)
+			require.NoError(t, err)
+			require.Equal(t, record, after)
+			markerBytes, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, []byte("pending recovery"), markerBytes)
+			require.NoError(t, os.Remove(path))
+		})
+	}
 	prefix, present, err := ReadNewestFSMSnapshotHeader(dir, engine.groupID, 1)
 	require.NoError(t, err)
 	require.True(t, present)
