@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -175,4 +176,28 @@ func TestMVCCInventoryOnlineControlResidue(t *testing.T) {
 			require.Zero(t, result.History.PendingReclamations)
 		})
 	}
+}
+
+func TestMVCCInventoryPendingReclamations(t *testing.T) {
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	reclaimed, _ := prepareMVCCReclamation(t, st)
+	states := []mvccReclamationState{{MVCCHistoryReclamation: reclaimed, ReleaseIndex: 13}}
+	for i := uint64(0); i < 2; i++ {
+		pending := reclaimed
+		pending.Key = []byte{'b', byte('1' + i)}
+		pending.AnchorDigest = MVCCPromotionDigest(MVCCVersion{Key: pending.Key, CommitTS: pending.AnchorTS, Tombstone: true})
+		pending.DeleteIndex = 14 + i
+		states = append(states, mvccReclamationState{MVCCHistoryReclamation: pending})
+	}
+	body, err := json.Marshal(states)
+	require.NoError(t, err)
+	require.NoError(t, st.ApplyRaftEntry(t.Context(), 16, func(ctx context.Context) error {
+		return st.StageRaftControlMetadata(ctx, mvccHistoryReclamationKey, body)
+	}))
+	observed, err := st.readMVCCReclamations(st.db, 16)
+	require.NoError(t, err)
+	require.Len(t, observed, 3)
+	result, err := InspectOfflineMVCC(t.Context(), st.dir, st.db, 16)
+	require.NoError(t, err)
+	require.Equal(t, 2, result.History.PendingReclamations)
 }

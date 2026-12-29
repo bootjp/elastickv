@@ -4,6 +4,7 @@ package clusterbootstrap
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func TestMVCCInventoryKeepsLock(t *testing.T) {
@@ -34,6 +36,7 @@ func TestMVCCInventoryKeepsLock(t *testing.T) {
 		called := false
 		err = withInventoryData(t.Context(), dir, func(_ *pebble.DB) error {
 			called = true
+			assertInventoryLockAvailable(t, path, false)
 			return nil
 		})
 		if contended {
@@ -42,6 +45,9 @@ func TestMVCCInventoryKeepsLock(t *testing.T) {
 			require.NoError(t, err)
 		}
 		require.Equal(t, !contended, called)
+		if !contended {
+			assertInventoryLockAvailable(t, path, true)
+		}
 		last, err := os.Stat(path)
 		require.NoError(t, err)
 		got, err := os.ReadFile(path)
@@ -90,4 +96,35 @@ func TestMVCCInventoryLockHolder(t *testing.T) {
 	var data [1]byte
 	_, _ = os.Stdin.Read(data[:])
 	require.NoError(t, file.Close())
+}
+
+func assertInventoryLockAvailable(t *testing.T, path string, available bool) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestMVCCInventoryLockProbe$", "-test.v")
+	cmd.Env = append(os.Environ(), "ELASTICKV_TEST_INVENTORY_PROBE="+path)
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	if available {
+		require.Contains(t, string(output), "INVENTORY_LOCK_AVAILABLE")
+	} else {
+		require.Contains(t, string(output), "INVENTORY_LOCK_CONTENDED")
+	}
+}
+
+func TestMVCCInventoryLockProbe(t *testing.T) {
+	path := os.Getenv("ELASTICKV_TEST_INVENTORY_PROBE")
+	if path == "" {
+		t.Skip("inventory lock probe subprocess")
+	}
+	file, err := os.OpenFile(path, os.O_RDWR|unix.O_NOFOLLOW, 0)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, file.Close()) }()
+	lock := unix.Flock_t{Type: unix.F_WRLCK, Whence: io.SeekStart}
+	err = unix.FcntlFlock(file.Fd(), unix.F_SETLK, &lock)
+	if err == unix.EAGAIN || err == unix.EACCES {
+		t.Log("INVENTORY_LOCK_CONTENDED")
+		return
+	}
+	require.NoError(t, err)
+	t.Log("INVENTORY_LOCK_AVAILABLE")
 }

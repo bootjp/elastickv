@@ -377,3 +377,15 @@ func TestMVCCInventoryOnlineControlResidue(t *testing.T) {
 		})
 	}
 }
+
+func TestMVCCInventoryReclamationBlocker(t *testing.T) {
+	for _, count := range []int{0, 2} {
+		report := MVCCInventory{}
+		report.checkHistory(&store.OfflineMVCCHistory{PendingReclamations: count})
+		if count == 0 {
+			require.Empty(t, report.Blockers)
+		} else {
+			require.Equal(t, []string{"history_or_export_pending"}, report.Blockers)
+		}
+	}
+}
