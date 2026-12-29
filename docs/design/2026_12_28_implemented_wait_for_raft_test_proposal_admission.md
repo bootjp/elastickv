@@ -121,4 +121,6 @@ cause. Cancellation after handoff must wake the caller even without a
 reply. An owner refusal after handoff, including loss of leadership,
 term or configuration changes and leadership transfer, is terminal.
 Resume within one retry interval after lifting the pause or releasing a
-full proposal budget. Virtual time makes this bound independent of load.
+full proposal budget. Check both the first retry and a later release
+in virtual time. A shutdown while paused must surface the engine
+closure on the next retry while the caller is still live.

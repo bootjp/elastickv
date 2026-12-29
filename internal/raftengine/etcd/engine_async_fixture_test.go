@@ -372,6 +372,29 @@ func TestProposeAfterStorageAdmissionDeadline(t *testing.T) {
 	})
 }
 
+func TestProposeAfterStorageAdmissionShutdownWhilePaused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		engine := newPipelineAdmissionFixture(t)
+		engine.proposeCh = make(chan proposalRequest, 1)
+		engine.storagePipeline.bulkPaused.Store(true)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		done := startAdmissionProposal(ctx, engine, []byte("shutting down"))
+		synctest.Wait()
+		require.Empty(t, done)
+
+		stopped := time.Now()
+		engine.requestShutdown()
+		got := <-done
+		require.ErrorIs(t, got.err, errClosed)
+		require.Nil(t, got.result)
+		require.NoError(t, ctx.Err())
+		require.LessOrEqual(t, time.Since(stopped), time.Millisecond)
+		require.Zero(t, engine.nextRequestID.Load())
+		require.Empty(t, engine.proposeCh)
+	})
+}
+
 func TestProposeAfterStorageAdmissionCanceledWhilePaused(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		engine := newPipelineAdmissionFixture(t)
@@ -437,8 +460,11 @@ func TestProposeAfterStorageAdmissionStopsAfterHandoff(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		reserveBudget bool
+		firstRetry    bool
 		reply         proposalResult
 	}{
+		{name: "first bulk retry", firstRetry: true, reply: proposalResult{result: &raftengine.ProposalResult{CommitIndex: 11}}},
+		{name: "first budget retry", firstRetry: true, reserveBudget: true, reply: proposalResult{result: &raftengine.ProposalResult{CommitIndex: 12}}},
 		{name: "budget exhausted", reserveBudget: true, reply: proposalResult{result: &raftengine.ProposalResult{CommitIndex: 12}}},
 		{name: "leadership lost", reply: proposalResult{err: errors.WithStack(raftengine.ErrLeadershipLost)}},
 		{name: "not leader", reply: proposalResult{err: errors.WithStack(errNotLeader)}},
@@ -459,8 +485,11 @@ func TestProposeAfterStorageAdmissionStopsAfterHandoff(t *testing.T) {
 				payload := []byte("single handoff")
 				done := startAdmissionProposal(ctx, engine, payload)
 
-				// Keep the gate closed across several retry intervals.
-				time.Sleep(3500 * time.Microsecond)
+				// Exercise the first retry as well as a later tick. A long
+				// timer can accidentally line up with a single release time.
+				if !tc.firstRetry {
+					time.Sleep(3500 * time.Microsecond)
+				}
 				synctest.Wait()
 				require.Empty(t, done)
 				require.Empty(t, engine.proposeCh)
