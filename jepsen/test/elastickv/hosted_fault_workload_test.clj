@@ -318,7 +318,16 @@
     (is (= (set (for [n nodes k [59 60]] [n k 2513]))
            (set (map (juxt :node :key :write-index) (:examples witness)))))
     (is (true? (:valid? (check (repeat good)))))
-    (is (= 2 (get-in (check [good lost good]) [:recovery-witness :disagreements])))))
+    (is (= 2 (get-in (check [good lost good]) [:recovery-witness :disagreements])))
+    (testing "nonadjacent EXEC slots retain their original position"
+      (let [misplaced [(first good) (into b [32 34 35])]
+            result (check [good misplaced good])
+            witness (:recovery-witness result)]
+        (is (false? (:valid? result)))
+        (is (= 1 (:disagreements witness)))
+        (is (= [{:node "n2" :key 60 :write-index 2513 :slot 3 :reason :wrong-position}]
+               (mapv #(select-keys % [:node :key :write-index :slot :reason])
+                     (:examples witness))))))))
 
 (defn- raw-write [process index token]
   (let [op {:type :invoke :process process :f :write :index index
