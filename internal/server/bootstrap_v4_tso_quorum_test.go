@@ -149,6 +149,16 @@ func activateV4DedicatedPhaseD(t *testing.T, ctx context.Context, peers []v4Dedi
 	require.NoError(t, owner.wiring.RuntimeController.ApplyMode(kv.TSOModeShadow))
 	require.NoError(t, owner.wiring.RuntimeController.ApplyMode(kv.TSOModeCutover))
 	reserveV4DedicatedTimestamp(t, ctx, peers[1], owner, false)
+	// Phase D probes every member. A cutover reply only guarantees that
+	// the owner applied the marker, not that the followers can attest to it.
+	require.Eventually(t, func() bool {
+		for _, peer := range peers {
+			if !peer.state.CutoverActive() {
+				return false
+			}
+		}
+		return true
+	}, enablementE2EWait, 20*time.Millisecond, "all TSO peers must apply cutover before Phase D")
 	require.NoError(t, owner.wiring.RuntimeController.ApplyMode(kv.TSOModePhaseD))
 	floor := reserveV4DedicatedTimestamp(t, ctx, peers[1], owner, true)
 	require.Positive(t, floor)
@@ -158,19 +168,29 @@ func activateV4DedicatedPhaseD(t *testing.T, ctx context.Context, peers []v4Dedi
 
 func reserveV4DedicatedTimestamp(t *testing.T, ctx context.Context, caller, leader v4DedicatedTSOPeer, phaseD bool) uint64 {
 	t.Helper()
+	// Phase D performs several sequential quorum writes. Leave room for
+	// multiple attempts without canceling a healthy but slow fanout.
+	const attemptTimeout = 10 * time.Second
+	const reservationTimeout = 3 * attemptTimeout
+	window, stop := context.WithTimeout(ctx, reservationTimeout)
+	defer stop()
 	var floor uint64
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		attempt, cancel := context.WithTimeout(window, attemptTimeout)
+		defer cancel()
+		started := time.Now()
 		response := &pb.GetTimestampResponse{}
-		handled, err := caller.network.Startup(ctx, noderuntime.DedicatedTSORaftGroupID, leader.identity.address,
+		handled, err := caller.network.Startup(attempt, noderuntime.DedicatedTSORaftGroupID, leader.identity.address,
 			pb.Distribution_GetTimestamp_FullMethodName, &pb.GetTimestampRequest{Count: 1, ActivateCutover: true, ActivatePhaseD: phaseD}, response)
-		require.True(collect, handled)
-		require.NoError(collect, err)
+		require.True(collect, handled, "TSO request not handled, phaseD=%t", phaseD)
+		require.NoError(collect, err, "TSO attempt %s -> %s phaseD=%t elapsed=%s leaderState=%v",
+			caller.identity.id, leader.identity.id, phaseD, time.Since(started), leader.runtime.Engine.State())
 		require.Positive(collect, response.GetTimestamp())
 		require.True(collect, response.GetCommittedByDedicatedTso())
 		require.True(collect, response.GetCutoverActive())
 		require.Equal(collect, phaseD, response.GetPhaseDActive())
 		floor = response.GetPhaseDFloor()
-	}, enablementE2EWait, 100*time.Millisecond)
+	}, reservationTimeout, 100*time.Millisecond)
 	return floor
 }
 

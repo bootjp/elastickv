@@ -1021,7 +1021,9 @@ func enableV4HistoryQuorum(t *testing.T, rt *clusterbootstrap.GroupRuntime, iden
 	conf, _, ready := testutil.RequireType[scopedMigrationNativeConfiguration](t, rt.Engine).NativeConfigurationSnapshot()
 	require.True(t, ready)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		// Both ordered fence proposals must commit in one attempt. Share
+		// the existing convergence budget across at least three attempts.
+		ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait/4)
 		defer cancel()
 		enableV4HistoryFences(c, ctx, rt)
 	}, enablementE2EWait, 35*time.Millisecond)
