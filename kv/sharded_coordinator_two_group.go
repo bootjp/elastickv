@@ -278,16 +278,9 @@ func (c *ShardedCoordinator) localTwoGroupProposer(ctx context.Context, gid uint
 	if err != nil {
 		return nil, 0, err
 	}
-	if g.Engine == nil || g.Engine.State() != raftengine.StateLeader {
-		return nil, 0, errors.WithStack(raftengine.ErrNotLeader)
-	}
-	reader, ok := g.Engine.(raftengine.StatusReader)
-	if !ok {
-		return nil, 0, errors.WithStack(raftengine.ErrStaleAdmissionTerm)
-	}
-	term := reader.Status().Term
-	if term == 0 {
-		return nil, 0, errors.WithStack(raftengine.ErrStaleAdmissionTerm)
+	term, err := localTwoGroupLeaderTerm(g.Engine)
+	if err != nil {
+		return nil, 0, err
 	}
 	if err := g.Engine.VerifyLeader(ctx); err != nil {
 		return nil, 0, errors.Wrap(err, "verify two-group leader")
