@@ -13,7 +13,9 @@ if [[ ${NONMONOTONIC:-} == yes && $node == 1 ]]; then
 else
   echo "commit_index: $((50 + node))"
 fi
-echo "last_snapshot_index: ${SNAPSHOT:-75}"
+snapshot=${SNAPSHOT:-75}
+if [[ ${STALE_NODE:-} == "$node" ]]; then snapshot=53; fi
+echo "last_snapshot_index: $snapshot"
 if [[ ${FAULT:-} == status && $node == 2 ]]; then exit 7; fi
 ADMIN
 cat > "$work/curl" <<'HTTP'
@@ -64,6 +66,9 @@ for mode in off on; do
   check start
   FAULT=status reject capture
   SNAPSHOT=53 reject capture
+  for stale_node in 1 2 3; do
+    STALE_NODE="$stale_node" reject capture
+  done
   NONMONOTONIC=yes check start
   SNAPSHOT=55 reject capture
   SNAPSHOT=60 reject capture
