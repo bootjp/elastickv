@@ -63,6 +63,11 @@ for mode in off on; do
   fi
   reject capture
   FAULT=status reject start
+  reject capture
+  : > "$directory/dynamodb-seal-start-indexes.txt"
+  reject capture
+  printf '51\n52\n' > "$directory/dynamodb-seal-start-indexes.txt"
+  reject capture
   check start
   FAULT=status reject capture
   SNAPSHOT=53 reject capture
