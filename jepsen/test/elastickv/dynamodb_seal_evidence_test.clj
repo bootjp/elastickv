@@ -101,8 +101,7 @@
 
 (deftest verifies-the-archived-layout
   (let [dir (.toFile (Files/createTempDirectory "seal-evidence" (make-array FileAttribute 0)))
-        result-file (io/file dir "results.edn")
-        last-scan (io/file dir "dynamodb-seal-after-n3.jsonl")]
+        result-file (io/file dir "results.edn")]
     (try
       (spit (io/file dir "history.edn") (apply str (map prn-str history)))
       (spit result-file (prn-str verdict))
@@ -114,8 +113,12 @@
       (spit result-file (prn-str verdict) :append true)
       (is (thrown? clojure.lang.ExceptionInfo (evidence/verify-directory dir dir)))
       (spit result-file (prn-str verdict))
-      (io/delete-file last-scan)
-      (is (thrown? java.io.FileNotFoundException (evidence/verify-directory dir dir)))
+      (doseq [phase ["before" "after"] n [1 2 3]]
+        (let [file (io/file dir (str "dynamodb-seal-" phase "-n" n ".jsonl"))
+              contents (slurp file)]
+          (io/delete-file file)
+          (is (thrown? java.io.FileNotFoundException (evidence/verify-directory dir dir)))
+          (spit file contents)))
       (finally
         (doseq [file (reverse (file-seq dir))] (io/delete-file file))))))
 

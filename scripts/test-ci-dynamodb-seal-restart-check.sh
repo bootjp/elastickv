@@ -8,7 +8,11 @@ cat > "$work/raftadmin" <<'ADMIN'
 set -eu
 node=${1: -1}
 [[ $2 == status ]]
-echo "commit_index: $((50 + node))"
+if [[ ${NONMONOTONIC:-} == yes && $node == 1 ]]; then
+  echo "commit_index: 60"
+else
+  echo "commit_index: $((50 + node))"
+fi
 echo "last_snapshot_index: ${SNAPSHOT:-75}"
 if [[ ${FAULT:-} == status && $node == 2 ]]; then exit 7; fi
 ADMIN
@@ -60,6 +64,11 @@ for mode in off on; do
   check start
   FAULT=status reject capture
   SNAPSHOT=53 reject capture
+  NONMONOTONIC=yes check start
+  SNAPSHOT=55 reject capture
+  SNAPSHOT=60 reject capture
+  SNAPSHOT=61 check capture
+  check start
   for fault in unavailable late invalid empty stalled cursor mismatch; do
     FAULT="$fault" reject capture
   done
