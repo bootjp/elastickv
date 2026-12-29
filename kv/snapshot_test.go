@@ -158,25 +158,57 @@ func TestFSMSnapshotPreservesCeiling(t *testing.T) {
 type legacySnapshotReceiver struct {
 	store3.MVCCStore
 	payload []byte
+	reject  error
 }
 
 func (s *legacySnapshotReceiver) Restore(r io.Reader) error {
-	var err error
-	s.payload, err = io.ReadAll(r)
-	return err
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	s.payload = data
+	return s.reject
+}
+
+// The last short read carries ErrUnexpectedEOF. Subsequent reads reach EOF.
+type shortLegacyReader []byte
+
+func (r *shortLegacyReader) Read(p []byte) (int, error) {
+	if len(*r) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, *r)
+	*r = (*r)[n:]
+	if len(*r) == 0 {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, nil
 }
 
 func TestFSMSnapshotRestoreSmallLegacy(t *testing.T) {
 	t.Parallel()
-	st := &legacySnapshotReceiver{MVCCStore: newSnapshotTestStore(t)}
-	hlc := NewHLC()
-	fsm := NewKvFSMWithHLC(st, hlc)
-
 	// Seven bytes match both header prefixes but cannot identify either.
-	payload := []byte("EKVTHLC")
-	require.NoError(t, fsm.Restore(bytes.NewReader(payload)))
-	require.Equal(t, payload, st.payload)
-	require.Zero(t, hlc.PhysicalCeiling())
+	const payload = "EKVTHLC"
+	rejected := errors.New("store rejected short snapshot")
+	short := shortLegacyReader(payload)
+	for _, tc := range []struct {
+		name   string
+		input  io.Reader
+		reject error
+	}{
+		{"EOF", bytes.NewReader([]byte(payload)), nil},
+		{"unexpected EOF", &short, nil},
+		{"rejected", bytes.NewReader([]byte(payload)), rejected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := &legacySnapshotReceiver{MVCCStore: newSnapshotTestStore(t), reject: tc.reject}
+			hlc := NewHLC()
+			err := NewKvFSMWithHLC(st, hlc).Restore(tc.input)
+			require.ErrorIs(t, err, tc.reject)
+			require.Equal(t, []byte(payload), st.payload)
+			require.Zero(t, hlc.PhysicalCeiling())
+		})
+	}
 }
 
 func TestFSMSnapshotRestoreEmptyLegacy(t *testing.T) {

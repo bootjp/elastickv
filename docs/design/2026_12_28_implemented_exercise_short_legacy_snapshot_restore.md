@@ -54,3 +54,10 @@ restore and reporting only the body length also passed the old tests
 and failed the new ones. The length probe reported 81 for 97 emitted
 bytes. The focused checks and the kv package passed with race
 detection.
+
+## Additional regression coverage
+
+The seven-byte handoff now covers both forms of EOF specified in
+Stage 8a. One reader returns the final bytes and ErrUnexpectedEOF
+together. A store that declines the payload after consuming it must
+also be able to return its rejection through the public Restore call.
