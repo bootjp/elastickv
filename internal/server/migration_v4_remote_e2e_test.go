@@ -1057,7 +1057,6 @@ func waitV4HistoryFences(parent context.Context, rt *clusterbootstrap.GroupRunti
 		// Begin also reports ErrClosed while a catalog is still loading.
 		// RotationStatus exposes permanent closure and its latched cause.
 		if _, closed := rt.BootstrapDomain.Admission.RotationStatus(); closed != nil {
-			last = errors.Join(last, closed)
 			break
 		}
 		select {
@@ -1071,7 +1070,10 @@ func waitV4HistoryFences(parent context.Context, rt *clusterbootstrap.GroupRunti
 	if ended == nil && !time.Now().Before(deadline) {
 		ended = context.DeadlineExceeded
 	}
-	return errors.Join(ended, last)
+	// Check again after the wait. The arbiter can latch a failure
+	// during backoff or alongside a non-retryable cancellation.
+	_, closed := rt.BootstrapDomain.Admission.RotationStatus()
+	return errors.Join(ended, last, closed)
 }
 
 func enableV4HistoryFences(ctx context.Context, rt *clusterbootstrap.GroupRuntime) error {
