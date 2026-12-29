@@ -172,7 +172,9 @@ func reserveV4DedicatedTimestamp(t *testing.T, ctx context.Context, caller, lead
 	// Phase D performs several sequential quorum writes. Keep the original
 	// convergence window for each fanout, including after a stalled RPC.
 	const attemptTimeout = enablementE2EWait
-	const reservationTimeout = 3 * attemptTimeout
+	const retryInterval = 100 * time.Millisecond
+	// Include the initial tick and inter-attempt delays in the outer budget.
+	const reservationTimeout = 3*(attemptTimeout+retryInterval) + time.Second
 	window, stop := context.WithTimeout(ctx, reservationTimeout)
 	defer stop()
 	var floor uint64
@@ -191,7 +193,7 @@ func reserveV4DedicatedTimestamp(t *testing.T, ctx context.Context, caller, lead
 		require.True(collect, response.GetCutoverActive())
 		require.Equal(collect, phaseD, response.GetPhaseDActive())
 		floor = response.GetPhaseDFloor()
-	}, reservationTimeout, 100*time.Millisecond)
+	}, reservationTimeout, retryInterval)
 	return floor
 }
 
@@ -200,7 +202,9 @@ func TestV4DedicatedReservationBudget(t *testing.T) {
 		name   string
 		stalls int
 	}{
-		{"slow success", 0}, {"stall then slow success", 1},
+		{"slow success", 0},
+		{"stall then slow success", 1},
+		{"two stalls then slow success", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -209,10 +213,11 @@ func TestV4DedicatedReservationBudget(t *testing.T) {
 					runtime:  &clusterbootstrap.GroupRuntime{GroupRuntime: &noderuntime.GroupRuntime{Engine: &mainTSOEngine{state: raftengine.StateLeader}}},
 				}
 				caller := v4DedicatedTSOPeer{identity: &multiEnablementIdentity{id: "caller"}, network: &clusterbootstrap.BootstrapNetwork{}}
-				attempts := 0
+				var budgets []time.Duration
 				caller.network.Startup = func(ctx context.Context, _ uint64, _, _ string, _, reply any) (bool, error) {
-					attempts++
-					if attempts <= tc.stalls {
+					deadline, _ := ctx.Deadline()
+					budgets = append(budgets, time.Until(deadline))
+					if len(budgets) <= tc.stalls {
 						<-ctx.Done()
 						return true, ctx.Err()
 					}
@@ -235,7 +240,10 @@ func TestV4DedicatedReservationBudget(t *testing.T) {
 				}
 				start := time.Now()
 				require.Equal(t, uint64(41), reserveV4DedicatedTimestamp(t, t.Context(), caller, owner, true))
-				require.Equal(t, tc.stalls+1, attempts)
+				require.Len(t, budgets, tc.stalls+1)
+				for _, budget := range budgets {
+					require.Equal(t, 15*time.Second, budget)
+				}
 				require.Less(t, time.Since(start), time.Duration(tc.stalls+1)*enablementE2EWait)
 			})
 		})
