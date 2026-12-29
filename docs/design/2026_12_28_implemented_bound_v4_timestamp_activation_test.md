@@ -80,11 +80,11 @@ or malformed success stops immediately. Validate a zero floor before
 Phase D and a positive floor after activation.
 
 The controlled bootstrap route uses the split fixture's reservation
-entry point to check the actual request and record
-the same absolute deadline across two refusals and a successful third
-call. Phase D succeeds at virtual second 16 after two five-second
-inspection timeouts. The other cases cover cutover and a shorter parent
-deadline without wall-clock tolerances.
+entry point to check the actual request and the shared deadline during
+each call. Phase D succeeds at virtual second 16 after either two or
+three five-second inspection timeouts. With three timeouts the fourth
+call must start after second 15. Other cases cover cutover and a shorter
+parent deadline without wall-clock tolerances.
 The tests also exercise wrapped local admission errors and verify
 that a later success cannot hide the first invalid reply. An omitted
 count, a declined call without an error and an otherwise successful
@@ -133,3 +133,11 @@ Capability checks embed peer errors in a protocol error. Distinguish a
 temporary probe refusal from a peer that actually lacks the protocol.
 During floor discovery a wrong-group or unfenced watermark reports both
 an unavailable floor and a protocol violation. Stop on that violation.
+When a watermark read fails, check the embedded peer refusal before
+retrying an unavailable floor. Malformed requests stay terminal.
+
+Membership inspection can be canceled on the receiver while the caller
+still has time. Retry that Phase D inspection and transient admission
+refusals from remote evidence peers. An empty membership with no error
+is terminal. A reservation refused before issuance because its local
+clock lease expired may retry while the split fixture renews the lease.

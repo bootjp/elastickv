@@ -307,9 +307,16 @@ func retryableV4Unavailable(message string, phaseD bool) bool {
 		return false
 	}
 	if detail, unsupported := strings.CutSuffix(cause, ": "+kv.ErrTSOProtocolUnsupported.Error()); unsupported {
-		return phaseD && retryableV4CapabilityProbe(detail)
+		return phaseD && retryableV4ProtocolCheck(detail)
 	}
 	primary, _, _ := strings.Cut(cause, "\n")
+	// A remote watermark read wraps even malformed responses as an
+	// unavailable floor. Keep the actual peer refusal authoritative.
+	if detail, floor := strings.CutSuffix(primary, ": "+kv.ErrTSOCommitFloorUnavailable.Error()); floor {
+		if _, peer, read := strings.Cut(detail, " watermark: "); read {
+			return retryableV4PeerProbe(peer)
+		}
+	}
 	return transientV4AllocatorCause(primary)
 }
 
@@ -326,7 +333,7 @@ func transientV4AllocatorCause(primary string) bool {
 		return true
 	}
 	for _, err := range []error{
-		kv.ErrTSOCommitFloorUnavailable, raftadmission.ErrClosed, raftadmission.ErrStale,
+		kv.ErrTSOCommitFloorUnavailable, kv.ErrCeilingExpired, raftadmission.ErrClosed, raftadmission.ErrStale,
 		raftengine.ErrLeadershipLost, raftengine.ErrNotLeader, raftengine.ErrStaleAdmissionTerm,
 	} {
 		if primary == err.Error() || strings.HasSuffix(primary, ": "+err.Error()) {
@@ -336,13 +343,17 @@ func transientV4AllocatorCause(primary string) bool {
 	return false
 }
 
-// The capability probe embeds its error text under ErrTSOProtocolUnsupported.
+// Membership and capability checks annotate ErrTSOProtocolUnsupported.
 // A genuine negative capability reply has no embedded refusal.
-func retryableV4CapabilityProbe(detail string) bool {
+func retryableV4ProtocolCheck(detail string) bool {
 	_, reason, ok := strings.Cut(detail, " lacks prepare evidence protocol: ")
 	if !ok {
-		return false
+		_, reason, ok = strings.Cut(detail, " membership unavailable: ")
 	}
+	return ok && retryableV4PeerProbe(reason)
+}
+
+func retryableV4PeerProbe(reason string) bool {
 	for _, code := range []codes.Code{codes.DeadlineExceeded, codes.Canceled, codes.Unavailable, codes.ResourceExhausted, codes.Aborted} {
 		if strings.HasPrefix(reason, "rpc error: code = "+code.String()+" desc = ") {
 			return true
@@ -420,6 +431,25 @@ func TestV4ReservationCapabilityProbe(t *testing.T) {
 	}
 }
 
+func TestV4ReservationMembershipProbe(t *testing.T) {
+	const prefix = "reserve dedicated TSO window: check phase-D protocol: group 1 membership unavailable: "
+	for _, tc := range []struct {
+		cause string
+		retry bool
+	}{
+		{context.Canceled.Error(), true},
+		{context.DeadlineExceeded.Error(), true},
+		{"<nil>", false}, // An empty configuration with no inspection error.
+		{"invalid peer configuration", false},
+	} {
+		t.Run(tc.cause, func(t *testing.T) {
+			refusal := status.Error(codes.Unavailable, prefix+tc.cause+": "+kv.ErrTSOProtocolUnsupported.Error())
+			checkV4ReservationRefusal(t, refusal, false, false)
+			checkV4ReservationRefusal(t, refusal, true, tc.retry)
+		})
+	}
+}
+
 func TestV4ReservationRemoteRefusals(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -434,6 +464,13 @@ func TestV4ReservationRemoteRefusals(t *testing.T) {
 		{"leader revalidation", codes.FailedPrecondition, "reserve dedicated TSO window: check active phase-D protocol: leader not found", true},
 		{"TSO election", codes.FailedPrecondition, "reserve dedicated TSO window: tso: not leader", true},
 		{"transport unavailable", codes.Unavailable, "transport is closing", true},
+		{"typed watermark violation", codes.Unavailable, "reserve dedicated TSO window: tso initialize leader term commit floor: tso commit floor: group 1: read data group 1 leader 127.0.0.1:9001 watermark: rpc error: code = InvalidArgument desc = invalid peer session record: " + kv.ErrTSOCommitFloorUnavailable.Error(), false},
+		{"public watermark violation", codes.Unavailable, "reserve dedicated TSO window: tso initialize leader term commit floor: read data group 1 leader peer watermark: rpc error: code = FailedPrecondition desc = group watermark requires a group-aware store: " + kv.ErrTSOCommitFloorUnavailable.Error(), false},
+		{"watermark election", codes.Unavailable, "reserve dedicated TSO window: tso initialize leader term commit floor: read data group 1 leader peer watermark: rpc error: code = Unavailable desc = group watermark unavailable: " + kv.ErrTSOCommitFloorUnavailable.Error(), true},
+		{"renewal", codes.Unavailable, "reserve dedicated TSO window: tso reserve local batch: " + kv.ErrCeilingExpired.Error(), true},
+		{"Phase D renewal", codes.Unavailable, "reserve dedicated TSO window: tso reserve phase-D window: " + kv.ErrCeilingExpired.Error(), true},
+		{"closed inspection", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: inspect prepare evidence group 2: rpc error: code = Unknown desc = " + raftadmission.ErrClosed.Error(), true},
+		{"stale inspection", codes.Unavailable, "reserve dedicated TSO window: check active phase-D protocol: inspect prepare evidence group 1: rpc error: code = Unknown desc = " + raftadmission.ErrStale.Error(), true},
 		{"bad watermark", codes.Unavailable, "reserve dedicated TSO window: tso initialize leader term commit floor: tso commit floor: group 1: data group 1 leader 127.0.0.1:9001 returned unfenced watermark for group 2: " + kv.ErrTSOCommitFloorUnavailable.Error() + "\n" + kv.ErrTSOProtocolUnsupported.Error(), false},
 		{"prepare marker", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: inspect prepare evidence group 1: invalid prepare evidence marker: txn meta invalid", false},
 		{"admission fence", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: inspect prepare evidence group 2: invalid prepare admission fence: txn meta invalid", false},
@@ -585,14 +622,16 @@ func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
 		budget     time.Duration
 		transient  error
 		inspection time.Duration
+		refusals   int
 		successAt  time.Duration
 	}{
-		{"cutover", false, time.Minute, 15 * time.Second, raftadmission.ErrClosed, time.Second, 4 * time.Second},
-		{"peer session canceled", false, time.Minute, 15 * time.Second, status.Error(codes.Canceled, "leadership changed"), time.Second, 4 * time.Second},
-		{"local session canceled", true, time.Minute, 30 * time.Second, context.Canceled, time.Second, 4 * time.Second},
-		{"phase D", true, time.Minute, 30 * time.Second, status.Error(codes.DeadlineExceeded, "inspect prepare evidence"), 5 * time.Second, 16 * time.Second},
-		{"earlier parent", true, 3 * time.Second, 3 * time.Second, raftadmission.ErrStale, 500 * time.Millisecond, 2 * time.Second},
-		{"earlier cutover parent", false, 3 * time.Second, 3 * time.Second, raftadmission.ErrClosed, 500 * time.Millisecond, 2 * time.Second},
+		{"cutover", false, time.Minute, 15 * time.Second, raftadmission.ErrClosed, time.Second, 2, 4 * time.Second},
+		{"peer session canceled", false, time.Minute, 15 * time.Second, status.Error(codes.Canceled, "leadership changed"), time.Second, 2, 4 * time.Second},
+		{"local session canceled", true, time.Minute, 30 * time.Second, context.Canceled, time.Second, 2, 4 * time.Second},
+		{"phase D", true, time.Minute, 30 * time.Second, status.Error(codes.DeadlineExceeded, "inspect prepare evidence"), 5 * time.Second, 2, 16 * time.Second},
+		{"phase D retry after 15 seconds", true, time.Minute, 30 * time.Second, status.Error(codes.DeadlineExceeded, "inspect prepare evidence"), 5 * time.Second, 3, 16 * time.Second},
+		{"earlier parent", true, 3 * time.Second, 3 * time.Second, raftadmission.ErrStale, 500 * time.Millisecond, 2, 2 * time.Second},
+		{"earlier cutover parent", false, 3 * time.Second, 3 * time.Second, raftadmission.ErrClosed, 500 * time.Millisecond, 2, 2 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -608,7 +647,10 @@ func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
 					require.True(t, ok)
 					require.Equal(t, want, end)
 					attempts = append(attempts, ctx)
-					if len(attempts) <= 2 {
+					if len(attempts) > 1 {
+						require.Equal(t, attempts[0].Done(), ctx.Done())
+					}
+					if len(attempts) <= tc.refusals {
 						time.Sleep(tc.inspection)
 						return true, errors.WithStack(tc.transient)
 					}
@@ -618,9 +660,7 @@ func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
 				})
 				floor := reserveV4DedicatedTimestamp(t, parent, caller, leader, tc.phaseD)
 				require.Equal(t, tc.successAt, time.Since(start))
-				require.Len(t, attempts, 3)
-				require.Equal(t, attempts[0].Done(), attempts[1].Done())
-				require.Equal(t, attempts[0].Done(), attempts[2].Done())
+				require.Len(t, attempts, tc.refusals+1)
 				require.ErrorIs(t, attempts[0].Err(), context.Canceled)
 				require.NoError(t, parent.Err())
 				if tc.phaseD {
