@@ -9,6 +9,7 @@ import (
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
@@ -197,6 +198,32 @@ func checkRawReceiptRPC(t *testing.T, ctx context.Context, server *GRPCServer, o
 	}
 	require.Equal(t, want != 0, response.GetSuccess())
 	require.Equal(t, want, response.GetCommitIndex())
+}
+
+func TestRawHandoffRequiresProofBeforeReplay(t *testing.T) {
+	t.Parallel()
+	proof := handoffNonadmissionProof(t)
+	runRawReceiptStores(t, func(t *testing.T, st store.MVCCStore, refusals []error) {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{"unknown", kv.ErrTransactionOutcomeUnknown},
+			{"route fenced without proof", kv.ErrRouteWriteFenced},
+			{"cutover pending without proof", kv.ErrRouteCutoverPending},
+			{"mixed result", errors.Join(proof, kv.ErrTransactionOutcomeUnknown)},
+			{"canceled", context.Canceled},
+			{"deadline", context.DeadlineExceeded},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				for _, op := range []kv.OP{kv.Put, kv.Del} {
+					c := &rawReceiptCoordinator{t: t, op: op, refusals: refusals, dispatchErr: tc.err}
+					checkRawReceiptRPC(t, t.Context(), NewGRPCServer(st, c), op, 0)
+					require.Equal(t, len(refusals)+1, c.dispatches)
+				}
+			})
+		}
+	})
 }
 
 func TestRawHandoffCancellationDuringDispatch(t *testing.T) {

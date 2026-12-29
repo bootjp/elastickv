@@ -69,6 +69,9 @@ high-bit-set indexes, up to the full unsigned range. Return each
 receipt immediately and after one or two proven nonadmissions.
 Only those prior refusals authorize another dispatch. A later success
 cannot replace a missing receipt, even during an active migration.
+With a live caller, an explicit unknown result, a bare route refusal
+or a refusal mixed with an unknown result must also stop immediately.
+Check both the first submission and submissions after proven refusals.
 
 Bound all six RPCs in the live deletion test with one 30-second context
 derived from the test context. A client waiting for a usable connection
