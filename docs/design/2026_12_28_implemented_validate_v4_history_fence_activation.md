@@ -89,4 +89,6 @@ the parent is canceled during a proposal or during the retry delay.
 
 Exercise the same quorum entry point as the protected split. A delivered
 rejection at either step must stop before the first route activation
-read, even when the proposer would accept another attempt.
+read, even when the proposer would accept another attempt. Use a virtual
+clock to run each proposal past one second and verify both deadlines
+are the same 15 seconds from entry.

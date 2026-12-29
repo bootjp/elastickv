@@ -145,29 +145,38 @@ func TestV4HistoryFencesGateRoutePublication(t *testing.T) {
 	require.NoError(t, err)
 	for reject, stage := range []string{"success", "commit timestamp fence", "migration version identity"} {
 		t.Run(stage, func(t *testing.T) {
-			calls := 0
-			engine := &raftenginetest.StubEngine{ProposeFunc: func(context.Context, []byte) (*raftengine.ProposalResult, error) {
-				calls++
-				result := &raftengine.ProposalResult{CommitIndex: uint64(calls)}
-				// A second attempt would succeed and hide the first rejection.
-				if calls == reject {
-					result.Response = kv.ErrVersionCASUnavailable
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				deadline := time.Now().Add(15 * time.Second)
+				engine := &raftenginetest.StubEngine{ProposeFunc: func(ctx context.Context, _ []byte) (*raftengine.ProposalResult, error) {
+					calls++
+					// Each proposal outlasts the old one-second caller timeout.
+					until, ok := ctx.Deadline()
+					require.True(t, ok)
+					require.Equal(t, deadline, until)
+					time.Sleep(1100 * time.Millisecond)
+					require.NoError(t, ctx.Err())
+					result := &raftengine.ProposalResult{CommitIndex: uint64(calls)}
+					// A second attempt would succeed and hide the first rejection.
+					if calls == reject {
+						result.Response = kv.ErrVersionCASUnavailable
+					}
+					return result, nil
+				}}
+				rt := newV4HistoryTarget(t, engine)
+				probe := &v4HistoryRouteProbe{record: raw}
+				rt.Engine, rt.Store = v4HistoryQuorumEngine{engine}, probe
+				err := enableV4HistoryQuorum(t, rt, nil, mvccActivationTrust{})
+				if reject == 0 {
+					require.NoError(t, err)
+					require.Equal(t, 2, calls)
+					require.Equal(t, 1, probe.reads)
+					return
 				}
-				return result, nil
-			}}
-			rt := newV4HistoryTarget(t, engine)
-			probe := &v4HistoryRouteProbe{record: raw}
-			rt.Engine, rt.Store = v4HistoryQuorumEngine{engine}, probe
-			err := enableV4HistoryQuorum(t, rt, nil, mvccActivationTrust{})
-			if reject == 0 {
-				require.NoError(t, err)
-				require.Equal(t, 2, calls)
-				require.Equal(t, 1, probe.reads)
-				return
-			}
-			require.ErrorContains(t, err, stage+": rejected on apply")
-			require.Equal(t, reject, calls)
-			require.Zero(t, probe.reads)
+				require.ErrorContains(t, err, stage+": rejected on apply")
+				require.Equal(t, reject, calls)
+				require.Zero(t, probe.reads)
+			})
 		})
 	}
 }
