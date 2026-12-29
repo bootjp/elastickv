@@ -118,6 +118,7 @@ type rejectingClaimStore struct {
 	rejectKey        string
 	rejectErr        error
 	payloadKey       string
+	payloadDigest    string
 	payloadClaimHeld bool
 	cancelOnReject   context.CancelFunc
 	operations       []string
@@ -136,7 +137,11 @@ func (c *recordedPublicationClaim) Release(ctx context.Context) error {
 
 func (s *rejectingClaimStore) HeadObject(ctx context.Context, key string) (ObjectInfo, bool, error) {
 	s.operations = append(s.operations, "head "+key)
-	return s.PublishStore.HeadObject(ctx, key)
+	info, found, err := s.PublishStore.HeadObject(ctx, key)
+	if found && key == s.payloadKey && s.payloadDigest != "" {
+		info.SHA256 = s.payloadDigest
+	}
+	return info, found, err
 }
 
 func (s *rejectingClaimStore) GetObject(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
@@ -185,6 +190,12 @@ func publicationObjectBytes(t *testing.T, store ObjectStore, key string) []byte 
 	return data
 }
 
+func rejectedManifestOps(payload, manifest string, transfer ...string) []string {
+	ops := []string{"claim " + payload, "head " + payload}
+	ops = append(ops, transfer...)
+	return append(ops, "claim "+manifest, "release "+payload)
+}
+
 func TestPublishStopsOnClaimFailure(t *testing.T) {
 	t.Parallel()
 	const prefix = "cluster-a"
@@ -198,15 +209,36 @@ func TestPublishStopsOnClaimFailure(t *testing.T) {
 		name                 string
 		rejectKey            string
 		existing             bool
+		headDigest           bool
 		cancelOnReject       bool
 		wantPayloadClaimHeld bool
 		wantPayloadStored    bool
+		wantOps              []string
 	}{
-		{name: "payload", rejectKey: payloadObject},
-		{name: "manifest", rejectKey: manifestObject, wantPayloadClaimHeld: true, wantPayloadStored: true},
-		{name: "canceled manifest", rejectKey: manifestObject, cancelOnReject: true, wantPayloadClaimHeld: true, wantPayloadStored: true},
-		{name: "existing payload", rejectKey: payloadObject, existing: true, wantPayloadStored: true},
-		{name: "existing manifest", rejectKey: manifestObject, existing: true, wantPayloadClaimHeld: true, wantPayloadStored: true},
+		{name: "payload", rejectKey: payloadObject, wantOps: []string{"claim " + payloadObject}},
+		{
+			name: "manifest", rejectKey: manifestObject, wantPayloadClaimHeld: true, wantPayloadStored: true,
+			wantOps: rejectedManifestOps(payloadObject, manifestObject, "put "+payloadObject),
+		},
+		{
+			name: "canceled manifest", rejectKey: manifestObject, cancelOnReject: true,
+			wantPayloadClaimHeld: true, wantPayloadStored: true,
+			wantOps: rejectedManifestOps(payloadObject, manifestObject, "put "+payloadObject),
+		},
+		{
+			name: "existing payload", rejectKey: payloadObject, existing: true, wantPayloadStored: true,
+			wantOps: []string{"claim " + payloadObject},
+		},
+		{
+			name: "existing manifest", rejectKey: manifestObject, existing: true,
+			wantPayloadClaimHeld: true, wantPayloadStored: true,
+			wantOps: rejectedManifestOps(payloadObject, manifestObject, "get "+payloadObject),
+		},
+		{
+			name: "matching HEAD digest", rejectKey: manifestObject, existing: true, headDigest: true,
+			wantPayloadClaimHeld: true, wantPayloadStored: true,
+			wantOps: rejectedManifestOps(payloadObject, manifestObject),
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -229,6 +261,9 @@ func TestPublishStopsOnClaimFailure(t *testing.T) {
 				require.Equal(t, payload, publicationObjectBytes(t, local, payloadObject))
 			}
 
+			if tc.headDigest {
+				store.payloadDigest = hexSHA256Bytes(payload)
+			}
 			opts.Store = store
 			publishCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
@@ -241,18 +276,7 @@ func TestPublishStopsOnClaimFailure(t *testing.T) {
 			}
 			require.ErrorIs(t, err, store.rejectErr)
 			require.NotErrorIs(t, err, ErrObjectClaimed)
-			wantOps := []string{"claim " + payloadObject}
-			if tc.rejectKey == manifestObject {
-				wantOps = append(wantOps, "head "+payloadObject)
-				if tc.existing {
-					// The local store has no checksum metadata, so reuse reads the payload.
-					wantOps = append(wantOps, "get "+payloadObject)
-				} else {
-					wantOps = append(wantOps, "put "+payloadObject)
-				}
-				wantOps = append(wantOps, "claim "+manifestObject, "release "+payloadObject)
-			}
-			require.Equal(t, wantOps, store.operations)
+			require.Equal(t, tc.wantOps, store.operations)
 			require.Nil(t, result)
 			require.Equal(t, tc.wantPayloadClaimHeld, store.payloadClaimHeld)
 
@@ -290,11 +314,14 @@ func TestPublishRejectsExistingPayloadMismatchBeforeManifest(t *testing.T) {
 	corrupt := bytes.Clone(payload)
 	corrupt[len(corrupt)-1] ^= 1
 	for _, tc := range []struct {
-		name string
-		bad  []byte
+		name       string
+		bad        []byte
+		headDigest bool
+		wantGet    bool
 	}{
-		{"different size", []byte("different-payload")},
-		{"wrong checksum", corrupt},
+		{name: "different size", bad: []byte("different-payload")},
+		{name: "wrong checksum", bad: corrupt, wantGet: true},
+		{name: "wrong HEAD digest", bad: corrupt, headDigest: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -307,13 +334,21 @@ func TestPublishRejectsExistingPayloadMismatchBeforeManifest(t *testing.T) {
 				PublishStore: local, rejectKey: manifestObject,
 				rejectErr: errors.New("unexpected manifest claim"), payloadKey: payloadObject,
 			}
+			if tc.headDigest {
+				store.payloadDigest = hexSHA256Bytes(tc.bad)
+			}
 			result, err := PublishPersistedSnapshot(ctx, PublishOptions{
 				Store: store, DataDir: seedPhysicalSnapshot(t, root, payload, 11, 4, singlePeer()),
 				Prefix: prefix, GroupID: 1, SourceCluster: prefix,
 			})
 			require.ErrorIs(t, err, ErrIntegrity)
 			require.Nil(t, result)
-			require.NotContains(t, store.operations, "claim "+manifestObject)
+			wantOps := []string{"claim " + payloadObject, "head " + payloadObject}
+			if tc.wantGet {
+				wantOps = append(wantOps, "get "+payloadObject)
+			}
+			wantOps = append(wantOps, "release "+payloadObject)
+			require.Equal(t, wantOps, store.operations)
 			require.Equal(t, tc.bad, publicationObjectBytes(t, local, payloadObject))
 			_, exists, err := local.HeadObject(ctx, manifestObject)
 			require.NoError(t, err)

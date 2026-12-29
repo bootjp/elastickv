@@ -56,4 +56,6 @@ upload. Reuse must be verified under the payload claim. Canceling
 the publisher as the manifest claim fails must still release the
 payload for a new caller. Both a size mismatch and a single changed
 byte at the original length must fail before manifest acquisition,
-preserve the stored bytes and leave the claim available.
+preserve the stored bytes and leave the claim available. Verify the
+checksum supplied by HEAD when available. Only a matching size with
+no digest needs a body read. A known conflict must never start a PUT.
