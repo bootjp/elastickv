@@ -210,7 +210,15 @@ func TestConfigurationPeerPipeReportsDisconnectedWrite(t *testing.T) {
 
 type peerPipeCloseFailure struct {
 	bytes.Buffer
-	closes int
+	writeErr error
+	closes   int
+}
+
+func (w *peerPipeCloseFailure) Write(p []byte) (int, error) {
+	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
+	return w.Buffer.Write(p)
 }
 
 func (w *peerPipeCloseFailure) Close() error {
@@ -227,6 +235,14 @@ func TestConfigurationPeerPipeReportsCloseFailure(t *testing.T) {
 		require.Equal(t, 1, writer.closes)
 		require.Equal(t, payload, writer.String())
 	}
+}
+
+func TestConfigurationPeerPipePreservesWriteFailureOnClose(t *testing.T) {
+	writer := &peerPipeCloseFailure{writeErr: unix.EPIPE}
+	err := runConfigurationPeerWriter(t, writer, "unsaved metadata")
+	require.ErrorIs(t, err, unix.EPIPE)
+	require.Equal(t, 1, writer.closes)
+	require.Zero(t, writer.Len())
 }
 
 func TestConfigurationPeerPipeClosesConnectedWriter(t *testing.T) {

@@ -68,3 +68,5 @@ close exactly once and report the failure. The engine cases retain
 the named FIFO and the real peer-file reader. All writer cases check
 the result received over the completion channel. After sending the
 metadata, the engine fixture requires successful completion.
+If a failed write is followed by a close failure, the completion
+must retain the original write error and close the writer once.
