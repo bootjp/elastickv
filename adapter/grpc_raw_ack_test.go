@@ -34,15 +34,18 @@ func TestRawPutDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	key := []byte("jepsen-grpc/raw/79")
 	require.NoError(t, st.PutAt(ctx, key, []byte("10"), 10, 0))
-	server := NewGRPCServer(st, &rawReceiptCoordinator{})
+	for _, ts := range []uint64{0, 1002} {
+		server := NewGRPCServer(st, &rawReceiptCoordinator{receipt: kv.CoordinateResponse{CommitTS: ts}})
 
-	put, err := server.RawPut(ctx, &pb.RawPutRequest{Key: key, Value: []byte("11")})
-	require.Error(t, err, "a write without an applied-index receipt must not be acknowledged")
-	require.False(t, put.GetSuccess())
+		put, err := server.RawPut(ctx, &pb.RawPutRequest{Key: key, Value: []byte("11")})
+		require.Error(t, err, "a write without an applied-index receipt must not be acknowledged")
+		require.False(t, put.GetSuccess())
 
-	read, err := server.RawGet(ctx, &pb.RawGetRequest{Key: key})
-	require.NoError(t, err)
-	require.Equal(t, []byte("10"), read.GetValue())
+		read, err := server.RawGet(ctx, &pb.RawGetRequest{Key: key})
+		require.NoError(t, err)
+		require.True(t, read.GetExists())
+		require.Equal(t, []byte("10"), read.GetValue())
+	}
 }
 
 func TestRawDeleteDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T) {
@@ -52,15 +55,18 @@ func TestRawDeleteDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	key := []byte("jepsen-grpc/raw/79")
 	require.NoError(t, st.PutAt(ctx, key, []byte("10"), 10, 0))
-	server := NewGRPCServer(st, &rawReceiptCoordinator{})
+	for _, ts := range []uint64{0, 1002} {
+		server := NewGRPCServer(st, &rawReceiptCoordinator{receipt: kv.CoordinateResponse{CommitTS: ts}})
 
-	deleted, err := server.RawDelete(ctx, &pb.RawDeleteRequest{Key: key})
-	require.Error(t, err, "a delete without an applied-index receipt must not be acknowledged")
-	require.False(t, deleted.GetSuccess())
+		deleted, err := server.RawDelete(ctx, &pb.RawDeleteRequest{Key: key})
+		require.Error(t, err, "a delete without an applied-index receipt must not be acknowledged")
+		require.False(t, deleted.GetSuccess())
 
-	read, err := server.RawGet(ctx, &pb.RawGetRequest{Key: key})
-	require.NoError(t, err)
-	require.Equal(t, []byte("10"), read.GetValue())
+		read, err := server.RawGet(ctx, &pb.RawGetRequest{Key: key})
+		require.NoError(t, err)
+		require.True(t, read.GetExists())
+		require.Equal(t, []byte("10"), read.GetValue())
+	}
 }
 
 func TestRawMutationsReturnAppliedIndex(t *testing.T) {
@@ -70,15 +76,15 @@ func TestRawMutationsReturnAppliedIndex(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	key := []byte("jepsen-grpc/raw/79")
 
-	// The Raft index and HLC timestamp are distinct fields on each receipt.
-	putReceipt := kv.CoordinateResponse{CommitIndex: 17, CommitTS: 1001}
+	// Use indexes with low bits that would be lost by narrowing or float conversion.
+	putReceipt := kv.CoordinateResponse{CommitIndex: 1<<53 + 17, CommitTS: 1001}
 	putServer := NewGRPCServer(st, &rawReceiptCoordinator{receipt: putReceipt})
 	put, err := putServer.RawPut(ctx, &pb.RawPutRequest{Key: key, Value: []byte("11")})
 	require.NoError(t, err)
 	require.True(t, put.GetSuccess())
 	require.Equal(t, putReceipt.CommitIndex, put.GetCommitIndex())
 
-	deleteReceipt := kv.CoordinateResponse{CommitIndex: 23, CommitTS: 1002}
+	deleteReceipt := kv.CoordinateResponse{CommitIndex: 1<<53 + 23, CommitTS: 1002}
 	deleteServer := NewGRPCServer(st, &rawReceiptCoordinator{receipt: deleteReceipt})
 	deleted, err := deleteServer.RawDelete(ctx, &pb.RawDeleteRequest{Key: key})
 	require.NoError(t, err)

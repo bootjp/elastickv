@@ -58,4 +58,6 @@ can intervene, so the test allows gaps.
 
 A timestamp also satisfies this ordering in some cases. Supply distinct
 index and HLC values to the two handlers and check the exact index
-returned by each RPC. The zero-value fixture still checks rejection.
+returned by each RPC. The indexes also check for lossy conversions.
+Without an applied index the RPC must fail, even if the coordinator
+supplies a nonzero timestamp.
