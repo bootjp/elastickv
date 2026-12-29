@@ -401,16 +401,18 @@ func transientV4AllocatorCause(primary string) bool {
 	if _, remote, ok := strings.Cut(primary, "rpc error: code = Unknown desc = "); ok {
 		primary = remote
 	}
-	// gRPC preserves the native engine message but loses its not-leader mark.
-	const follower = "etcd raft engine is not leader"
-	if primary == follower || strings.HasSuffix(primary, ": "+follower) || primary == adapter.ErrNotLeader.Error() {
+	// gRPC loses the native engine marks and the snapshot generation
+	// check's activation-pending identity. Only match complete causes.
+	if primary == adapter.ErrNotLeader.Error() {
 		return true
 	}
-	for _, err := range []error{
-		kv.ErrTSOCommitFloorUnavailable, kv.ErrCeilingExpired, raftadmission.ErrClosed, raftadmission.ErrStale,
-		raftengine.ErrLeadershipLost, raftengine.ErrNotLeader, raftengine.ErrStaleAdmissionTerm,
+	for _, cause := range []string{
+		"etcd raft engine is not leader", "etcd raft leadership transfer is in progress",
+		kv.ErrTSOCommitFloorUnavailable.Error(), kv.ErrCeilingExpired.Error(), kv.ErrTSOPhaseDActivationPending.Error(),
+		raftadmission.ErrClosed.Error(), raftadmission.ErrStale.Error(), raftengine.ErrLeadershipLost.Error(),
+		raftengine.ErrNotLeader.Error(), raftengine.ErrLeadershipTransferInProgress.Error(), raftengine.ErrStaleAdmissionTerm.Error(),
 	} {
-		if primary == err.Error() || strings.HasSuffix(primary, ": "+err.Error()) {
+		if primary == cause || strings.HasSuffix(primary, ": "+cause) {
 			return true
 		}
 	}
@@ -738,6 +740,11 @@ func TestV4ReservationRemoteRefusals(t *testing.T) {
 		{"unknown allocator failure", codes.Unavailable, "reserve dedicated TSO window: unexpected state", false},
 		{"peer connection", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: inspect prepare evidence group 1: rpc error: code = Unavailable desc = transport is closing", true},
 		{"native election", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: etcd raft engine is not leader", true},
+		{"local transfer", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: etcd raft leadership transfer is in progress", true},
+		{"peer transfer", codes.Unavailable, "reserve dedicated TSO window: check active phase-D protocol: inspect prepare evidence group 2: rpc error: code = Unknown desc = etcd raft leadership transfer is in progress", true},
+		{"peer pending", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: inspect prepare evidence group 1: rpc error: code = Unknown desc = " + kv.ErrTSOPhaseDActivationPending.Error(), true},
+		{"peer restored", codes.Unavailable, "reserve dedicated TSO window: prepare data groups for phase D: inspect prepare evidence group 1: rpc error: code = Unknown desc = prepare evidence store restored during inspection: " + kv.ErrTSOPhaseDActivationPending.Error(), true},
+		{"invalid pending", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: inspect prepare evidence group 1: rpc error: code = Unknown desc = invalid pending marker", false},
 		{"remote corrupt marker", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: inspect prepare evidence group 1: rpc error: code = Unknown desc = invalid prepare evidence marker: txn meta invalid", false},
 		{"peer election", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: inspect prepare evidence group 1: rpc error: code = Unknown desc = not leader", true},
 		{"floor election", codes.Unavailable, "reserve dedicated TSO window: tso initialize leader term commit floor: " + kv.ErrTSOCommitFloorUnavailable.Error(), true},
