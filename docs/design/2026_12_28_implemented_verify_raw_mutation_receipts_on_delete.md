@@ -61,4 +61,5 @@ index and HLC values in both orders and check the exact index returned
 by each handler. The indexes also check for lossy conversions. A missing
 receipt or a zero index leaves the outcome indeterminate, even when the
 coordinator supplies a nonzero timestamp. Check the public error detail
-used by callers to decide when to reconcile.
+used by callers to decide when to reconcile. Pin the public domain
+and reason independently and assert one dispatch per call.

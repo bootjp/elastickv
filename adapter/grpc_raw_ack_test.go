@@ -8,15 +8,20 @@ import (
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // A missing receipt or a zero index cannot prove application.
 type rawReceiptCoordinator struct {
 	kv.Coordinator
-	receipt *kv.CoordinateResponse
+	receipt    *kv.CoordinateResponse
+	dispatches int
 }
 
 func (c *rawReceiptCoordinator) Dispatch(context.Context, *kv.OperationGroup[kv.OP]) (*kv.CoordinateResponse, error) {
+	c.dispatches++
 	return c.receipt, nil
 }
 
@@ -26,6 +31,22 @@ func (*rawReceiptCoordinator) Clock() *kv.HLC { return kv.NewHLC() }
 
 func (*rawReceiptCoordinator) IsLeaderForKey([]byte) bool { return true }
 
+func requireMissingRawReceipt(t *testing.T, err error, coordinator *rawReceiptCoordinator) {
+	t.Helper()
+	require.Equal(t, 1, coordinator.dispatches, "a missing receipt does not authorize a replay")
+	st, ok := status.FromError(err)
+	require.True(t, ok)
+	require.Equal(t, codes.Unknown, st.Code())
+	require.Equal(t, "Operation outcome unknown", st.Message())
+	details := st.Details()
+	require.Len(t, details, 1)
+	info, ok := details[0].(*errdetails.ErrorInfo)
+	require.True(t, ok)
+	// Pin the client-visible contract independently of the emitter.
+	require.Equal(t, "elastickv.public.grpc", info.GetDomain())
+	require.Equal(t, "INDETERMINATE", info.GetReason())
+}
+
 func TestRawPutDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -34,10 +55,11 @@ func TestRawPutDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T) {
 	key := []byte("jepsen-grpc/raw/79")
 	require.NoError(t, st.PutAt(ctx, key, []byte("10"), 10, 0))
 	for _, receipt := range []*kv.CoordinateResponse{nil, {}, {CommitTS: 1002}} {
-		server := NewGRPCServer(st, &rawReceiptCoordinator{receipt: receipt})
+		coordinator := &rawReceiptCoordinator{receipt: receipt}
+		server := NewGRPCServer(st, coordinator)
 
 		put, err := server.RawPut(ctx, &pb.RawPutRequest{Key: key, Value: []byte("11")})
-		require.True(t, isIndeterminateGRPCMutation(err), "missing index with receipt %v returned %v", receipt, err)
+		requireMissingRawReceipt(t, err, coordinator)
 		require.False(t, put.GetSuccess())
 		require.Zero(t, put.GetCommitIndex())
 
@@ -56,10 +78,11 @@ func TestRawDeleteDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T) {
 	key := []byte("jepsen-grpc/raw/79")
 	require.NoError(t, st.PutAt(ctx, key, []byte("10"), 10, 0))
 	for _, receipt := range []*kv.CoordinateResponse{nil, {}, {CommitTS: 1002}} {
-		server := NewGRPCServer(st, &rawReceiptCoordinator{receipt: receipt})
+		coordinator := &rawReceiptCoordinator{receipt: receipt}
+		server := NewGRPCServer(st, coordinator)
 
 		deleted, err := server.RawDelete(ctx, &pb.RawDeleteRequest{Key: key})
-		require.True(t, isIndeterminateGRPCMutation(err), "missing index with receipt %v returned %v", receipt, err)
+		requireMissingRawReceipt(t, err, coordinator)
 		require.False(t, deleted.GetSuccess())
 		require.Zero(t, deleted.GetCommitIndex())
 
@@ -84,16 +107,19 @@ func TestRawMutationsReturnAppliedIndex(t *testing.T) {
 		{CommitIndex: 1<<53 + 23, CommitTS: 1002},
 		{CommitIndex: 1, CommitTS: 0},
 	} {
-		server := NewGRPCServer(st, &rawReceiptCoordinator{receipt: &receipt})
+		coordinator := &rawReceiptCoordinator{receipt: &receipt}
+		server := NewGRPCServer(st, coordinator)
 		want := receipt.CommitIndex
 		put, err := server.RawPut(ctx, &pb.RawPutRequest{Key: key, Value: []byte("11")})
 		require.NoError(t, err)
 		require.True(t, put.GetSuccess())
 		require.Equal(t, want, put.GetCommitIndex())
+		require.Equal(t, 1, coordinator.dispatches)
 
 		deleted, err := server.RawDelete(ctx, &pb.RawDeleteRequest{Key: key})
 		require.NoError(t, err)
 		require.True(t, deleted.GetSuccess())
 		require.Equal(t, want, deleted.GetCommitIndex())
+		require.Equal(t, 2, coordinator.dispatches)
 	}
 }
