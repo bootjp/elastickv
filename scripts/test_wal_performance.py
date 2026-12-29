@@ -28,6 +28,18 @@ def sample(ns=100, size=0, allocations=0):
 
 
 class RegressionTest(unittest.TestCase):
+    def test_median_budget_with_four_slow_pairs(self):
+        for field, floor, relative in (("ns", 10, 1350), ("size", 64, 1250), ("allocations", 2, 1250)):
+            for baseline, limit in ((3, 3 + floor), (1000, relative)):
+                for delta in (-1, 0, 1):
+                    with self.subTest(metric=field, baseline=baseline, delta=delta):
+                        base = [sample(**{field: x}) for x in (1, 1, baseline, baseline, baseline)]
+                        # Four pairs qualify even when the median only reaches the threshold.
+                        small = 2 + floor
+                        values = (small, small, limit + delta, 2000, 2000)
+                        candidate = [sample(**{field: x}) for x in values]
+                        self.assertEqual(wal.compare(base, candidate)[0], delta > 0)
+
     def test_preserve_pairing(self):
         base = [sample(ns) for ns in (100, 100, 100, 1000, 1000)]
         candidate = [400, 400, 400, 1500, 100]

@@ -29,6 +29,24 @@ class TestLatency(unittest.TestCase):
                     self.assertIn(f"GET | p{p} |", next(row for row in report.splitlines()
                                                       if "REGRESSION" in row))
 
+    def test_median_budget_with_four_slow_pairs(self):
+        # The two small pairs and two large pairs always qualify.
+        # Only the middle candidate changes, controlling the median.
+        for p, floor in ((50, 1), (95, 1), (99, 3)):
+            for baseline, limit in ((2, 2 + floor), (100, 135)):
+                for delta in (-1, 0, 1):
+                    with self.subTest(p=p, baseline=baseline, delta=delta):
+                        base, candidate = samples(), samples()
+                        middle = limit * 1_000_000 + delta
+                        for run, ms in zip(base, [1, 1, baseline, baseline, baseline]):
+                            run["GET"] = [ms * 1_000_000] * 500
+                        small = (1 + floor) * 1_000_000 + 1
+                        for run, ns in zip(candidate, [small, small, middle, 200_000_000, 200_000_000]):
+                            run["GET"] = [ns] * 500
+                        _, report = api.compare(base, candidate)
+                        row = next(line for line in report.splitlines() if f"| GET | p{p} |" in line)
+                        self.assertIn("REGRESSION" if delta > 0 else "4/5 | ok", row)
+
     def test_preserve_pairing(self):
         def rounds(latencies):
             rows = samples()
