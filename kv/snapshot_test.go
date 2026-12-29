@@ -110,14 +110,14 @@ func TestSnapshot(t *testing.T) {
 // the ceiling must be recoverable from the snapshot alone.
 func TestFSMSnapshotPreservesCeiling(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 
 	const ceilingMs = int64(9_000_000_000_000) // year ~2255
 
 	// Source FSM with a known ceiling and one user key.
 	hlc1 := NewHLC()
 	hlc1.SetPhysicalCeiling(ceilingMs)
-	st1 := store3.NewMVCCStore()
+	st1 := newSnapshotTestStore(t)
 	fsm1 := NewKvFSMWithHLC(st1, hlc1)
 
 	req := &pb.Request{
@@ -129,23 +129,20 @@ func TestFSMSnapshotPreservesCeiling(t *testing.T) {
 	}
 	b, err := proto.Marshal(req)
 	require.NoError(t, err)
-	fsm1.Apply(b)
+	require.Nil(t, fsm1.Apply(b))
 
 	// Take snapshot and write it out.
 	snap, err := fsm1.Snapshot()
 	require.NoError(t, err)
 
-	var buf bytes.Buffer
-	_, err = snap.WriteTo(&buf)
-	require.NoError(t, err)
-	require.NoError(t, snap.Close())
+	buf := writeAndCloseSnapshot(t, snap)
 
 	// Restore into a fresh FSM with its own HLC starting at zero.
 	hlc2 := NewHLC()
 	require.Equal(t, int64(0), hlc2.PhysicalCeiling(), "fresh HLC must start at zero")
-	st2 := store3.NewMVCCStore()
+	st2 := newSnapshotTestStore(t)
 	fsm2 := NewKvFSMWithHLC(st2, hlc2)
-	require.NoError(t, fsm2.Restore(io.NopCloser(bytes.NewReader(buf.Bytes()))))
+	require.NoError(t, fsm2.Restore(buf))
 
 	// The ceiling must be restored.
 	require.Equal(t, ceilingMs, hlc2.PhysicalCeiling(),
@@ -163,9 +160,11 @@ type legacySnapshotReceiver struct {
 	store3.MVCCStore
 	payload []byte
 	reject  error
+	calls   int
 }
 
 func (s *legacySnapshotReceiver) Restore(r io.Reader) error {
+	s.calls++
 	data, err := io.ReadAll(r)
 	if err != nil {
 		return err
@@ -191,31 +190,49 @@ func (r *shortLegacyReader) Read(p []byte) (int, error) {
 
 func TestFSMSnapshotRestoreSmallLegacy(t *testing.T) {
 	t.Parallel()
-	// Seven bytes match both header prefixes but cannot identify either.
-	const payload = "EKVTHLC"
-	rejected := errors.New("store rejected short snapshot")
-	short := shortLegacyReader(payload)
 	for _, tc := range []struct {
-		name   string
-		input  io.Reader
-		reject error
+		name    string
+		payload string
 	}{
-		{"EOF", bytes.NewReader([]byte(payload)), nil},
-		{"unexpected EOF", &short, nil},
-		{"rejected", bytes.NewReader([]byte(payload)), rejected},
-		// EOF is a legacy fallback only during the header peek. A store
-		// returning either error has rejected the payload.
-		{"store EOF", bytes.NewReader([]byte(payload)), io.EOF},
-		{"store unexpected EOF", bytes.NewReader([]byte(payload)), io.ErrUnexpectedEOF},
+		{"partial magic", "EKVTHLC"},
+		{"binary", "\x00a\xffbcde"},
+		{"single byte", "x"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			st := &legacySnapshotReceiver{MVCCStore: newSnapshotTestStore(t), reject: tc.reject}
-			hlc := NewHLC()
-			err := NewKvFSMWithHLC(st, hlc).Restore(tc.input)
-			require.ErrorIs(t, err, tc.reject)
-			require.Equal(t, []byte(payload), st.payload)
-			require.Zero(t, hlc.PhysicalCeiling())
+			checkShortLegacyRestore(t, []byte(tc.payload))
 		})
+	}
+}
+
+func checkShortLegacyRestore(t *testing.T, payload []byte) {
+	t.Helper()
+	// EOF is a fallback only during the header peek. A store returning
+	// either error has rejected the payload.
+	for _, input := range []string{"EOF", "unexpected EOF"} {
+		for _, rejection := range []struct {
+			name string
+			err  error
+		}{
+			{"accepted", nil},
+			{"rejected", errors.New("store rejected short snapshot")},
+			{"store EOF", io.EOF},
+			{"store unexpected EOF", io.ErrUnexpectedEOF},
+		} {
+			t.Run(input+"/"+rejection.name, func(t *testing.T) {
+				var r io.Reader = bytes.NewReader(bytes.Clone(payload))
+				if input == "unexpected EOF" {
+					short := shortLegacyReader(bytes.Clone(payload))
+					r = &short
+				}
+				st := &legacySnapshotReceiver{MVCCStore: newSnapshotTestStore(t), reject: rejection.err}
+				hlc := NewHLC()
+				err := NewKvFSMWithHLC(st, hlc).Restore(r)
+				require.ErrorIs(t, err, rejection.err)
+				require.Equal(t, 1, st.calls)
+				require.Equal(t, payload, st.payload)
+				require.Zero(t, hlc.PhysicalCeiling())
+			})
+		}
 	}
 }
 

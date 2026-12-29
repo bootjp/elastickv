@@ -65,4 +65,7 @@ This includes EOF and ErrUnexpectedEOF from the store itself.
 
 The ordinary snapshot must include the V1 magic and all eight bytes
 of the zero ceiling. Restore accepts a headerless store snapshot, so
-the round trip checks this prefix before reading back the key.
+the round trip checks this prefix before reading back the key. The
+smaller image in the ceiling test also checks the emitted byte count.
+Short-input cases vary the length and content and check a single
+store call, including binary data distinct from the shared magic.
