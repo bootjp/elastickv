@@ -80,4 +80,6 @@ through the real single-group coordinator and both handlers so a swap
 between timestamp and index cannot pass on ordering alone. Check zero
 and full-width indexes here as well. When cancellation arrives during
 a handoff redispatch, the new outcome supersedes the earlier refusal,
-including when the new submission has no receipt.
+including when the new submission has no receipt. Both a canceled
+submission and an explicit unknown outcome must leave the client with
+an indeterminate result after the new attempt starts.

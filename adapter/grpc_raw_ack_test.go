@@ -20,12 +20,13 @@ const rawReceiptKey = "jepsen-grpc/raw/79"
 // A missing receipt or a zero index cannot prove application.
 type rawReceiptCoordinator struct {
 	kv.Coordinator
-	t          *testing.T
-	op         kv.OP
-	receipt    *kv.CoordinateResponse
-	refusals   []error
-	dispatches int
-	cancel     context.CancelFunc
+	t           *testing.T
+	op          kv.OP
+	receipt     *kv.CoordinateResponse
+	dispatchErr error
+	refusals    []error
+	dispatches  int
+	cancel      context.CancelFunc
 }
 
 func (c *rawReceiptCoordinator) Dispatch(ctx context.Context, req *kv.OperationGroup[kv.OP]) (*kv.CoordinateResponse, error) {
@@ -51,7 +52,7 @@ func (c *rawReceiptCoordinator) Dispatch(ctx context.Context, req *kv.OperationG
 		c.cancel() // The new dispatch has started, so the earlier proof no longer applies.
 		require.ErrorIs(c.t, ctx.Err(), context.Canceled)
 	}
-	return c.receipt, nil
+	return c.receipt, c.dispatchErr
 }
 
 func (*rawReceiptCoordinator) LinearizableRead(context.Context) (uint64, error) { return 1, nil }
@@ -203,18 +204,30 @@ func TestRawHandoffCancellationDuringDispatch(t *testing.T) {
 	proof := handoffNonadmissionProof(t)
 	st := &handoffTestStore{MVCCStore: store.NewMVCCStore()}
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
-	for _, op := range []kv.OP{kv.Put, kv.Del} {
-		for _, receipt := range []*kv.CoordinateResponse{nil, {CommitTS: 73}, {CommitIndex: 42}} {
-			ctx, cancel := context.WithCancel(t.Context())
-			c := &rawReceiptCoordinator{t: t, op: op, refusals: []error{proof}, receipt: receipt, cancel: cancel}
-			var want uint64
-			if receipt != nil {
-				want = receipt.CommitIndex
+	for _, tc := range []struct {
+		name    string
+		receipt *kv.CoordinateResponse
+		err     error
+		want    uint64
+	}{
+		{name: "missing receipt"},
+		{name: "timestamp only", receipt: &kv.CoordinateResponse{CommitTS: 73}},
+		{name: "applied", receipt: &kv.CoordinateResponse{CommitIndex: 42}, want: 42},
+		{name: "canceled", err: context.Canceled},
+		{name: "outcome unknown", err: kv.ErrTransactionOutcomeUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, op := range []kv.OP{kv.Put, kv.Del} {
+				ctx, cancel := context.WithCancel(t.Context())
+				c := &rawReceiptCoordinator{
+					t: t, op: op, refusals: []error{proof}, cancel: cancel,
+					receipt: tc.receipt, dispatchErr: tc.err,
+				}
+				checkRawReceiptRPC(t, ctx, NewGRPCServer(st, c), op, tc.want)
+				cancel()
+				require.Equal(t, 2, c.dispatches)
 			}
-			checkRawReceiptRPC(t, ctx, NewGRPCServer(st, c), op, want)
-			cancel()
-			require.Equal(t, 2, c.dispatches)
-		}
+		})
 	}
 }
 
