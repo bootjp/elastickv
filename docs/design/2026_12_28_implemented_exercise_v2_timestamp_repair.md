@@ -44,3 +44,12 @@ A subprocess helper and an external power interruption case skipped.
 The package linter reported no issues. The original tests passed both
 temporary faults. All three updated tests caught both omitted repair and
 a repair that failed to write the corrected marker.
+
+## Additional regression coverage
+
+Compare the entire stored marker with the eight little-endian bytes
+expected by offline readers. A separate test seeds a durable point at
+50 and a stale marker at 5 in Pebble's crashable memory filesystem.
+Immediately after repair it discards unsynced writes, opens the clone
+read-only and checks the raw marker without running another repair.
+This exercises the simulated crash boundary.

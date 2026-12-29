@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"math"
 	"os"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -92,6 +94,42 @@ func TestPebbleStore_LastCommitTSPersistedAcrossRestart(t *testing.T) {
 	require.Equal(t, uint64(42), reopened.LastCommitTS())
 }
 
+func requireStoredLastCommitTS(t *testing.T, db *pebble.DB, key []byte, want uint64) {
+	t.Helper()
+	value, closer, err := db.Get(key)
+	require.NoError(t, err)
+	got := bytes.Clone(value)
+	require.NoError(t, closer.Close())
+	require.Equal(t, binary.LittleEndian.AppendUint64(nil, want), got)
+}
+
+func TestPebbleStore_LastCommitTSRepairSurvivesCrash(t *testing.T) {
+	t.Parallel()
+	fs := vfs.NewCrashableMem()
+	db, err := pebble.Open("db", &pebble.Options{FS: fs})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	s := &pebbleStore{db: db, keys: pebbleMemComparableKeys}
+	key := s.keys.meta(metaLastCommitTSBytes)
+	const want, stale = uint64(50), uint64(5)
+	value := encodeValue([]byte("v"), false, 0, 0)
+	require.NoError(t, db.Set(s.keys.point([]byte("k"), want), value, pebble.Sync))
+	require.NoError(t, writePebbleUint64(db, key, stale, pebble.Sync))
+	requireStoredLastCommitTS(t, db, key, stale)
+
+	got, err := s.findMaxCommitTS()
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+
+	// Drop unsynced writes before Close can flush them. Reopen Pebble
+	// directly so another repair cannot hide a stale persisted marker.
+	crashed := fs.CrashClone(vfs.CrashCloneCfg{})
+	recovered, err := pebble.Open("db", &pebble.Options{FS: crashed, ReadOnly: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, recovered.Close()) })
+	requireStoredLastCommitTS(t, recovered, key, want)
+}
+
 // Corrupt the tagged v2 marker the open path actually reads. Check its stored
 // value before and after recovery so an in-memory repair alone cannot pass.
 func reopenWithStaleLastCommitTS(t *testing.T, s *pebbleStore) *pebbleStore {
@@ -100,20 +138,13 @@ func reopenWithStaleLastCommitTS(t *testing.T, s *pebbleStore) *pebbleStore {
 	want := s.LastCommitTS()
 	require.Greater(t, want, stale)
 	key := s.keys.meta(metaLastCommitTSBytes)
-	checkStored := func(db *pebble.DB, expected uint64) {
-		t.Helper()
-		got, present, err := readPebbleUint64Present(db, key)
-		require.NoError(t, err)
-		require.True(t, present)
-		require.Equal(t, expected, got)
-	}
-	checkStored(s.db, want)
+	requireStoredLastCommitTS(t, s.db, key, want)
 	require.NoError(t, writePebbleUint64(s.db, key, stale, pebble.Sync))
-	checkStored(s.db, stale)
+	requireStoredLastCommitTS(t, s.db, key, stale)
 	require.NoError(t, s.Close())
 
 	reopened := openSSTSnapshotTestStore(t, s.dir)
-	checkStored(reopened.db, want)
+	requireStoredLastCommitTS(t, reopened.db, key, want)
 	require.Equal(t, want, reopened.LastCommitTS())
 	return reopened
 }
