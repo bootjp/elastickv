@@ -145,6 +145,8 @@ func TestRawApplyTraceIdentifiesBatchPositions(t *testing.T) {
 func TestListApplyTraceSyntheticOnly(t *testing.T) {
 	for _, tc := range []struct{ name, trace, fingerprints string }{
 		{"trace only", "1", "0"},
+		{"empty fingerprint flag", "1", ""},
+		{"unexpected fingerprint flag", "1", "true"},
 		{"fingerprints only", "0", "1"},
 		{"synthetic workload", "1", "1"},
 	} {
@@ -182,7 +184,7 @@ func TestListApplyTraceSyntheticOnly(t *testing.T) {
 				require.Equal(t, float64(9), event["group_id"])
 				require.Equal(t, float64(15), event["sequence"])
 				require.Equal(t, req.Mutations[i+1].Op.String(), event["op"])
-				if tc.fingerprints == "0" {
+				if tc.fingerprints != "1" {
 					require.NotContains(t, event, "key_fp")
 					require.NotContains(t, event, "value_fp")
 					continue
