@@ -61,3 +61,7 @@ revocation after the final acknowledgement and cancellation with a live
 parent at either stage. A pre-append version CAS refusal restarts both
 steps with a fresh term and configuration proof. All four calls retain
 one 15-second deadline when the parent has none.
+
+The readiness loop also runs through a real admission revocation and
+recovery of the same domain. A boolean response is rejected at either
+step even though it does not implement the error interface.

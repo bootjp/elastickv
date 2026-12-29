@@ -34,6 +34,7 @@ func TestV4HistoryFencesRejectInvalidAcknowledgement(t *testing.T) {
 			{"missing commit index", &raftengine.ProposalResult{}},
 			// An apply rejection is final even if the same error can occur before append.
 			{"rejected on apply", &raftengine.ProposalResult{CommitIndex: 2, Response: kv.ErrVersionCASUnavailable}},
+			{"rejected on apply: false", &raftengine.ProposalResult{CommitIndex: 2, Response: false}},
 		} {
 			t.Run(name+"/"+tc.reason, func(t *testing.T) {
 				calls := 0
@@ -53,6 +54,24 @@ func TestV4HistoryFencesRejectInvalidAcknowledgement(t *testing.T) {
 }
 
 func TestV4HistoryFencesRefreshAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refusal error
+	}{
+		{"stale term", raftengine.ErrStaleAdmissionTerm},
+		{"leadership lost", raftengine.ErrLeadershipLost},
+		{"not leader", raftengine.ErrNotLeader},
+		{"temporarily closed", raftadmission.ErrClosed},
+		{"revoked", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkV4HistoryAdmissionRetry(t, tc.refusal)
+		})
+	}
+}
+
+func checkV4HistoryAdmissionRetry(t *testing.T, refusal error) {
+	t.Helper()
 	engine := &raftenginetest.StubEngine{}
 	rt := newV4HistoryTarget(t, engine)
 	parent, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -70,7 +89,15 @@ func TestV4HistoryFencesRefreshAdmission(t *testing.T) {
 			require.Equal(t, kv.EncodeCommitTSFenceActivation(), data)
 			require.False(t, attached)
 			if len(calls) == 1 {
-				return nil, raftengine.ErrStaleAdmissionTerm
+				if refusal != nil {
+					return nil, refusal
+				}
+				// The new term revokes this operation. Recover the same
+				// domain before the caller can request its next admission.
+				bootstrapIngressObserve(t, rt.BootstrapDomain.Admission, 2)
+				require.ErrorIs(t, ctx.Err(), context.Canceled)
+				bootstrapTransportRepublish(t, &clusterbootstrap.StartupPublicKVGate{Domain: rt.BootstrapDomain})
+				return nil, ctx.Err()
 			}
 			require.ErrorIs(t, calls[0].Err(), context.Canceled)
 			engine.StatusValue = raftengine.Status{Term: 7, ConfigurationIndex: 3}
