@@ -119,6 +119,7 @@ type rejectingClaimStore struct {
 	rejectErr        error
 	payloadKey       string
 	payloadClaimHeld bool
+	rejected         int
 }
 
 func (s *rejectingClaimStore) AcquireObjectClaim(ctx context.Context, key string) (ObjectClaim, error) {
@@ -130,8 +131,19 @@ func (s *rejectingClaimStore) AcquireObjectClaim(ctx context.Context, key string
 	if err != nil {
 		return nil, err
 	}
+	s.rejected++
 	s.payloadClaimHeld = held
 	return nil, s.rejectErr
+}
+
+func publicationObjectBytes(t *testing.T, store ObjectStore, key string) []byte {
+	t.Helper()
+	r, _, err := store.GetObject(t.Context(), key)
+	require.NoError(t, err)
+	data, err := io.ReadAll(r)
+	require.NoError(t, r.Close())
+	require.NoError(t, err)
+	return data
 }
 
 func TestPublishStopsOnClaimFailure(t *testing.T) {
@@ -146,11 +158,14 @@ func TestPublishStopsOnClaimFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name                 string
 		rejectKey            string
+		existing             bool
 		wantPayloadClaimHeld bool
 		wantPayloadStored    bool
 	}{
 		{name: "payload", rejectKey: payloadObject},
 		{name: "manifest", rejectKey: manifestObject, wantPayloadClaimHeld: true, wantPayloadStored: true},
+		{name: "existing payload", rejectKey: payloadObject, existing: true, wantPayloadStored: true},
+		{name: "existing manifest", rejectKey: manifestObject, existing: true, wantPayloadClaimHeld: true, wantPayloadStored: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -161,24 +176,44 @@ func TestPublishStopsOnClaimFailure(t *testing.T) {
 				PublishStore: local, rejectKey: tc.rejectKey,
 				rejectErr: errors.New("claim rejected"), payloadKey: payloadObject,
 			}
-			result, err := PublishPersistedSnapshot(ctx, PublishOptions{
-				Store: store, DataDir: seedPhysicalSnapshot(t, root, payload, 11, 4, singlePeer()),
+			opts := PublishOptions{
+				Store: local, DataDir: seedPhysicalSnapshot(t, root, payload, 11, 4, singlePeer()),
 				Prefix: prefix, GroupID: 1, SourceCluster: prefix,
-			})
+			}
+			var previousManifest []byte
+			if tc.existing {
+				_, err := PublishPersistedSnapshot(ctx, opts)
+				require.NoError(t, err)
+				previousManifest = publicationObjectBytes(t, local, manifestObject)
+				require.Equal(t, payload, publicationObjectBytes(t, local, payloadObject))
+			}
+
+			opts.Store = store
+			result, err := PublishPersistedSnapshot(ctx, opts)
 			require.ErrorIs(t, err, store.rejectErr)
+			require.NotErrorIs(t, err, ErrObjectClaimed)
+			require.Equal(t, 1, store.rejected)
 			require.Nil(t, result)
 			require.Equal(t, tc.wantPayloadClaimHeld, store.payloadClaimHeld)
 
 			_, exists, err := local.HeadObject(ctx, manifestObject)
 			require.NoError(t, err)
-			require.False(t, exists)
+			require.Equal(t, tc.existing, exists)
+			if tc.existing {
+				require.Equal(t, previousManifest, publicationObjectBytes(t, local, manifestObject))
+			}
 			_, exists, err = local.HeadObject(ctx, payloadObject)
 			require.NoError(t, err)
 			require.Equal(t, tc.wantPayloadStored, exists)
+			if exists {
+				require.Equal(t, payload, publicationObjectBytes(t, local, payloadObject))
+			}
 
-			claim, err := local.AcquireObjectClaim(ctx, payloadObject)
-			require.NoError(t, err)
-			require.NoError(t, claim.Release(ctx))
+			for _, key := range []string{payloadObject, manifestObject} {
+				claim, err := local.AcquireObjectClaim(ctx, key)
+				require.NoError(t, err)
+				require.NoError(t, claim.Release(ctx))
+			}
 		})
 	}
 }

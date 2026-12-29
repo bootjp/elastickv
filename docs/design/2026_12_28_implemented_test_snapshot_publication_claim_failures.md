@@ -19,7 +19,7 @@ test decorators. Its test still passes if publication stops claiming objects.
 - Replace the conversion test with calls to `PublishPersistedSnapshot` using
   real persisted input and a local store. Inject a non-retryable acquisition
   error separately for the exact payload and manifest keys.
-- Require the injected cause and no returned or stored manifest. A rejected
+- Require the cause and no returned or newly stored manifest. A rejected
   payload claim must prevent an upload. A rejected manifest claim may leave
   the uploaded payload, but its claim must be released for the next publisher.
 - Keep the production claim protocol, retry rules, retention, persisted
@@ -43,3 +43,10 @@ The new test passed ten consecutive race-enabled runs. The package linter
 reported no issues. Temporary overlays confirmed that the previous test
 passed with either claim bypassed. The new test detected both omissions
 and a premature payload release.
+
+## Additional regression coverage
+
+The rejection cases cover fresh uploads and republication of the same
+snapshot. Each rejected key must be tried once and return its original
+error without matching `ErrObjectClaimed`. Existing object bytes must
+survive, and both keys must be available for a later claim.
