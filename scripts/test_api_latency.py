@@ -165,6 +165,7 @@ class TestLatency(unittest.TestCase):
             server.return_value.wait.return_value = 0
             conn.return_value.getresponse.return_value.status = 200
             result = api.trial(Path("server"), Path(tmp) / "server.log")
+            self.assertEqual(server.call_args.args[0][0], str(Path("server").resolve()))
         self.assertEqual(result, {"fresh": redis[0] | dynamo[0], "populated": redis[1] | dynamo[1]})
         base = {**result, "populated": result["populated"] | {"GetItem": [2_000_000] * api.COUNT}}
         failed, report = api.compare_phases({"baseline": [base] * 5, "candidate": [result] * 5})
@@ -244,8 +245,14 @@ class TestLatency(unittest.TestCase):
 
     def test_intermediate_read(self):
         data = {}
-        with self.assertRaisesRegex(ValueError, "Incorrect readback"):
-            api.exercise(data.__setitem__, lambda k: "bad" if k == "7" else data[k], Barrier(1), "F")
+        for phase in ("F", "P"):
+            for iteration in (-57, 7, 498):
+                with self.subTest(phase=phase, iteration=iteration):
+                    def read(k):
+                        return "bad" if data[k] == phase + str(iteration) + "x" * 255 else data[k]
+
+                    with self.assertRaisesRegex(ValueError, "Incorrect readback"):
+                        api.exercise(data.__setitem__, read, Barrier(1), phase)
 
     def test_first_seed(self):
         data = {}

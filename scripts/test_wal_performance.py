@@ -90,6 +90,8 @@ class RegressionTest(unittest.TestCase):
                 self.assertEqual(Path(args[0]).name, "candidate.test")
                 stdout.write(blocked_output)
             else:
+                self.assertIn("-test.benchtime=1s", args)
+                self.assertIn("-test.benchmem", args)
                 order.append(Path(args[0]).stem)
                 slow = regression and Path(args[0]).name == "candidate.test"
                 stdout.write(benchmark_output(200 if slow else 100))
@@ -159,6 +161,8 @@ class RegressionTest(unittest.TestCase):
 
 
     def test_exact_noise_boundaries(self):
+        for count in (2, 3):
+            self.assertEqual(wal.compare([sample()]*5, [sample(allocations=count)]*5)[0], count > 2)
         for size in (64, 65):
             self.assertEqual(wal.compare([sample()]*5, [sample(size=size)]*5)[0], size > 64)
         for ns in ("20.01", "20.02"):
