@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -432,28 +433,55 @@ func TestV4HistoryFencesDoNotRetryTerminalProposal(t *testing.T) {
 
 func TestV4HistoryFencesReleaseOnInterruptedProposal(t *testing.T) {
 	for i, stage := range []string{"commit timestamp fence", "migration version identity"} {
-		t.Run(stage, func(t *testing.T) {
-			var owned context.Context
-			calls := 0
-			engine := &raftenginetest.StubEngine{ProposeFunc: func(ctx context.Context, _ []byte) (*raftengine.ProposalResult, error) {
-				calls++
-				if calls == i+1 {
-					owned = ctx
-					require.NoError(t, owned.Err())
-					panic("proposal interrupted")
-				}
-				return &raftengine.ProposalResult{CommitIndex: uint64(calls)}, nil
-			}}
-			rt := newV4HistoryTarget(t, engine)
-			require.PanicsWithValue(t, "proposal interrupted", func() {
-				_ = enableV4HistoryFences(t.Context(), rt)
-			})
-			require.Equal(t, i+1, calls)
-			require.NotNil(t, owned)
-			require.ErrorIs(t, owned.Err(), context.Canceled)
-			require.NoError(t, t.Context().Err())
-		})
+		t.Run(stage+"/panic", func(t *testing.T) { checkV4HistoryInterruption(t, i+1, false) })
+		t.Run(stage+"/FailNow", func(t *testing.T) { checkV4HistoryInterruption(t, i+1, true) })
 	}
+}
+
+func checkV4HistoryInterruption(t *testing.T, interruptAt int, exit bool) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		var owned context.Context
+		var before error
+		calls := 0
+		engine := &raftenginetest.StubEngine{ProposeFunc: func(ctx context.Context, _ []byte) (*raftengine.ProposalResult, error) {
+			calls++
+			if calls == interruptAt {
+				owned, before = ctx, ctx.Err()
+				if exit {
+					// FailNow terminates its goroutine without a recoverable panic.
+					runtime.Goexit()
+				}
+				panic("proposal interrupted")
+			}
+			return &raftengine.ProposalResult{CommitIndex: uint64(calls)}, nil
+		}}
+		rt := newV4HistoryTarget(t, engine)
+		parent := t.Context()
+		var recovered any
+		returned := false
+		done := make(chan struct{})
+		go func() {
+			defer func() {
+				recovered = recover()
+				close(done)
+			}()
+			_ = enableV4HistoryFences(parent, rt)
+			returned = true
+		}()
+		<-done
+		require.False(t, returned)
+		if exit {
+			require.Nil(t, recovered)
+		} else {
+			require.Equal(t, "proposal interrupted", recovered)
+		}
+		require.Equal(t, interruptAt, calls)
+		require.NotNil(t, owned)
+		require.NoError(t, before)
+		require.ErrorIs(t, owned.Err(), context.Canceled)
+		require.NoError(t, parent.Err())
+	})
 }
 
 func TestV4HistoryFencesFinishAdmission(t *testing.T) {

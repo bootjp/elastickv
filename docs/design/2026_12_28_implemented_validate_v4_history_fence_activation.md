@@ -57,7 +57,8 @@ race detection.
 
 An interruption at either proposal must release its admission. A deferred
 fallback cancels it on panic or FailNow, while normal returns propagate
-the result of finishing the operation. The regression cases exercise
+the result of finishing the operation. A worker exercises both panic
+and the goroutine exit used by FailNow. The tests also cover
 revocation after the final acknowledgement and cancellation with a live
 parent at either stage. A pre-append version CAS refusal restarts both
 steps with a fresh term and configuration proof. All four calls retain
