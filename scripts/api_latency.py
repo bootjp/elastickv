@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 from statistics import median
 import subprocess
@@ -162,13 +163,21 @@ def trial(binary, log):
                 finally:
                     start.abort()
         finally:
-            server.terminate()
-            try:
-                server.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                server.kill()
-                server.wait()
-                raise
+            stop_server(server, log)
+
+
+def stop_server(server, log):
+    if server.poll() is not None:
+        raise RuntimeError(f"Server exited before shutdown ({server.returncode}), inspect {log}")
+    server.terminate()
+    try:
+        code = server.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        server.kill()
+        server.wait()
+        raise
+    if code not in (0, -signal.SIGTERM):
+        raise RuntimeError(f"Server failed during shutdown ({code}), inspect {log}")
 
 
 def compare(base, candidate):

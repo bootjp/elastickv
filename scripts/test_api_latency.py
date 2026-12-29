@@ -132,9 +132,37 @@ class TestLatency(unittest.TestCase):
             steps = []
             def measure(*args):
                 steps.append("measure")
-                return {"write": [1], "read": [1]}
+                return {"write": [len(steps)], "read": [len(steps)+1]}
             exercise.side_effect = measure
             seed.side_effect = lambda *args: steps.append("seed")
-            api.redis_client(Barrier(1))
+            fresh, populated = api.redis_client(Barrier(1))
+            self.assertEqual(fresh, {"SET": [1], "GET": [2]})
+            self.assertEqual(populated, {"SET": [3], "GET": [4]})
             self.assertEqual(steps, ["measure", "seed", "measure"])
             self.assertEqual(seed.call_args.args, exercise.call_args.args[:2])
+
+    def test_p95_noise(self):
+        for delta in (1_000_000, 1_000_001):
+            runs = samples()
+            for run in runs:
+                run["GET"][-26:] = [2_000_000 + delta] * 26
+            self.assertEqual(api.compare(samples(), runs)[0], delta > 1_000_000)
+
+    def test_server_exit(self):
+        from unittest.mock import Mock
+        server = Mock()
+        server.poll.return_value = 0
+        with self.assertRaisesRegex(RuntimeError, "before shutdown"):
+            api.stop_server(server, "server.log")
+        server.terminate.assert_not_called()
+        server.poll.return_value = None
+        for code in (0, -api.signal.SIGTERM):
+            server.wait.return_value = code
+            api.stop_server(server, "server.log")
+        server.wait.return_value = 2
+        with self.assertRaisesRegex(RuntimeError, "during shutdown"):
+            api.stop_server(server, "server.log")
+        server.wait.side_effect = [api.subprocess.TimeoutExpired("server", 10), -9]
+        with self.assertRaises(api.subprocess.TimeoutExpired):
+            api.stop_server(server, "server.log")
+        server.kill.assert_called_once_with()

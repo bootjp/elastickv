@@ -45,7 +45,7 @@ class RegressionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             wal.parse("\n".join(rows[:-1]))
         with self.assertRaises(ValueError):
-            wal.parse("\n".join(rows).replace("100 ns/op", "nan ns/op 100 ns/op", 1))
+            wal.parse("\n".join(rows).replace("100 ns/op", "99 ns/op 100 ns/op", 1))
 
     def test_absolute_floor_and_median(self):
         self.assertFalse(wal.compare([sample()]*5, [sample(allocations=2)]*5)[0])
@@ -58,6 +58,8 @@ class RegressionTest(unittest.TestCase):
             base = [sample(**{field: 1000})]*5
             for value in (1250, 1251):
                 self.assertEqual(wal.compare(base, [sample(**{field: value})]*5)[0], value > 1250)
+        for value in (1350, 1351):
+            self.assertEqual(wal.compare([sample(1000)]*5, [sample(value)]*5)[0], value > 1350)
         for value in (20, 21):
             self.assertEqual(wal.compare([sample(10)]*5, [sample(value)]*5)[0], value > 20)
 
