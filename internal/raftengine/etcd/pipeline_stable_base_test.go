@@ -41,7 +41,7 @@ func TestPipelineStableBaseRange(t *testing.T) {
 		limit uint64
 		want  int
 	}{
-		{total - 1, 1}, {total, 2}, {0, 1}, {uint64(proto.Size(entries[1])), 1}, {math.MaxUint64 - 1, 2}, {math.MaxUint64, 2},
+		{total - 1, 1}, {total, 2}, {0, 1}, {uint64(proto.Size(entries[1])), 1}, {1 << 32, 2}, {math.MaxUint64 - 1, 2}, {math.MaxUint64, 2},
 	} {
 		part, err := ms.Entries(2, 4, tc.limit)
 		require.NoError(t, err)
