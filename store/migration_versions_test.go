@@ -678,7 +678,9 @@ func TestPebbleRestoreValidatesWriterRegistryRow(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
 			src, key, value := newMigrationRegistryStore(t, t.TempDir())
-			userKey := []byte("user")
+			// The versioned user row and metadata row share logical bytes.
+			// The normalized key of the user row also has an MVCC suffix.
+			userKey := bytes.Clone(key)
 			require.NoError(t, src.PutAt(ctx, userKey, []byte("incoming"), 11, 0))
 			wantRow := value
 			if tc.truncate {

@@ -56,4 +56,6 @@ The malformed restore runs with both an empty registry and a valid
 row at the same key. Check that the later destination epoch and all
 its encoded bytes survive the rejection. The offline decoder must
 also reject a truncated value under a nonlocal registry key after
-removing the storage tag.
+removing the storage tag. The restored user point has the same
+logical name as the registry key. Its timestamp suffix must keep it
+on the MVCC decoding path.
