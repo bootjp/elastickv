@@ -13,7 +13,6 @@ import (
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
-	"github.com/emirpasic/gods/maps/treemap"
 )
 
 // ExternalSnapshotRestorer rebases a snapshot without importing migration
@@ -25,7 +24,7 @@ type ExternalSnapshotRestorer interface {
 var ErrExternalSnapshotMigrationState = errors.New("external snapshot contains migration state")
 
 func (s *mvccStore) RestoreExternal(ctx context.Context, r io.Reader) error {
-	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, func(tree *treemap.Map, meta *mvccSnapshotMigrationMetadata) error {
+	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, func(tree *versionTree, meta *mvccSnapshotMigrationMetadata) error {
 		return validateExternalMVCCTree(ctx, tree, meta)
 	})
 }
@@ -36,7 +35,7 @@ func (s *mvccStore) RestoreExternalCheckedWithCandidateValidation(ctx context.Co
 	if validate == nil {
 		return errors.New("external snapshot candidate validator is required")
 	}
-	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, func(tree *treemap.Map, meta *mvccSnapshotMigrationMetadata) error {
+	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, func(tree *versionTree, meta *mvccSnapshotMigrationMetadata) error {
 		if err := validateExternalMVCCTree(ctx, tree, meta); err != nil {
 			return err
 		}
@@ -145,19 +144,18 @@ func validateRestoreTempDB(dir string, validate func(string) error) error {
 	return nil
 }
 
-func validateExternalMVCCTree(ctx context.Context, tree *treemap.Map, meta *mvccSnapshotMigrationMetadata) error {
+func validateExternalMVCCTree(ctx context.Context, tree *versionTree, meta *mvccSnapshotMigrationMetadata) error {
 	if err := stripExternalMVCCActivation(meta); err != nil {
 		return err
 	}
 	if len(meta.acks)+len(meta.floors)+len(meta.promotions)+len(meta.readiness)+len(meta.retired)+len(meta.ownership) != 0 || partitionHasEvidence(meta.partitions) {
 		return errors.WithStack(ErrExternalSnapshotMigrationState)
 	}
-	iter := tree.Iterator()
-	for iter.Next() {
+	for key := range tree.forward(nil) {
 		if err := ctx.Err(); err != nil {
 			return errors.WithStack(err)
 		}
-		key, _ := iter.Key().([]byte)
+
 		if err := validateExternalTypedMigrationKey(key); err != nil {
 			return err
 		}
@@ -165,7 +163,7 @@ func validateExternalMVCCTree(ctx context.Context, tree *treemap.Map, meta *mvcc
 	if err := ctx.Err(); err != nil {
 		return errors.WithStack(err)
 	}
-	tree.Remove(MigrationConfigurationIndexKey())
+	tree.Delete(MigrationConfigurationIndexKey())
 	return nil
 }
 

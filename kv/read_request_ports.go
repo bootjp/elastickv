@@ -50,25 +50,19 @@ func (r *ReadRequest) GetVersionWithFence(ctx context.Context, snapshot ReadSnap
 
 func (r *ReadRequest) Exists(ctx context.Context, snapshot ReadSnapshot, key []byte) (bool, error) {
 	return withReadSnapshot(r, ctx, snapshot, func() error { return r.validateKeyScope(snapshot, key) }, func(timestamp uint64) (bool, error) {
-		reader, ok := r.st.(interface {
-			ExistsAt(context.Context, []byte, uint64) (bool, error)
-		})
-		if !ok {
+		if r.st == nil {
 			return false, errors.New("snapshot store does not support ExistsAt")
 		}
-		return reader.ExistsAt(ctx, key, timestamp)
+		return r.st.ExistsAt(ctx, key, timestamp)
 	})
 }
 
 func (r *ReadRequest) ScanKeys(ctx context.Context, snapshot ReadSnapshot, start []byte, end []byte, limit int) ([][]byte, error) {
 	return withReadSnapshot(r, ctx, snapshot, func() error { return r.validateRangeScope(snapshot, start, end, 0) }, func(timestamp uint64) ([][]byte, error) {
-		reader, ok := r.st.(interface {
-			ScanKeysAt(context.Context, []byte, []byte, int, uint64) ([][]byte, error)
-		})
-		if !ok {
+		if r.st == nil {
 			return nil, errors.New("snapshot store does not support ScanKeysAt")
 		}
-		return reader.ScanKeysAt(ctx, start, end, limit, timestamp)
+		return r.st.ScanKeysAt(ctx, start, end, limit, timestamp)
 	})
 }
 
@@ -90,13 +84,10 @@ func (r *ReadRequest) ScanKeysPage(ctx context.Context, snapshot ReadSnapshot, s
 
 func (r *ReadRequest) ReverseScan(ctx context.Context, snapshot ReadSnapshot, start []byte, end []byte, limit int) ([]*store.KVPair, error) {
 	return withReadSnapshot(r, ctx, snapshot, func() error { return r.validateRangeScope(snapshot, start, end, 0) }, func(timestamp uint64) ([]*store.KVPair, error) {
-		reader, ok := r.st.(interface {
-			ReverseScanAt(context.Context, []byte, []byte, int, uint64) ([]*store.KVPair, error)
-		})
-		if !ok {
+		if r.st == nil {
 			return nil, errors.New("snapshot store does not support ReverseScanAt")
 		}
-		return reader.ReverseScanAt(ctx, start, end, limit, timestamp)
+		return r.st.ReverseScanAt(ctx, start, end, limit, timestamp)
 	})
 }
 

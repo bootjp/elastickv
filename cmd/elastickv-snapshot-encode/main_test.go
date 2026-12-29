@@ -1193,3 +1193,26 @@ func TestParseAdapterSetRejectsEmptySelection(t *testing.T) {
 		t.Errorf("--adapter s3 produced %+v, want only S3", set)
 	}
 }
+
+func TestCLIOverwrittenDynamoOverflowPreservesPriorBackup(t *testing.T) {
+	t.Parallel()
+	in, out, priorFSM, priorSidecar := setupAdapterErrorFixture(t)
+	table := filepath.Join(in, "dynamodb", "tbl")
+	schema := []byte(`{"format_version":1,"table_name":"tbl","primary_key":{"hash_key":{"name":"id","type":"S"}},"attribute_definitions":[{"name":"id","type":"S"}]}`)
+	if err := os.WriteFile(filepath.Join(table, "_schema.json"), schema, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(table, "items"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	item := []byte(`{"id":1e400,"id":{"S":"abc"}}`)
+	if err := os.WriteFile(filepath.Join(table, "items", "abc.json"), item, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, err := run([]string{"--input", in, "--output", out, "--adapter", "dynamodb", "--self-test"}, quietLogger())
+	if code != exitDataErr || !errors.Is(err, backup.ErrDDBEncodeInvalidItem) {
+		t.Errorf("expected invalid item before self-test, got exit %d, error %v", code, err)
+	}
+	assertFilePreserved(t, out, priorFSM, "prior .fsm")
+	assertFilePreserved(t, out+".encode_info.json", priorSidecar, "prior sidecar")
+}

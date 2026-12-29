@@ -160,7 +160,13 @@ func compactInternalRecordTrial(t *testing.T, st *pebbleStore) {
 	require.NoError(t, st.db.Compact(t.Context(), []byte{0}, []byte{0xff}, false))
 }
 
-func measureInternalRecordTrial(t *testing.T, dir string) internalRecordDiskBytes {
+// A single measurement can report to the test or to one polling attempt.
+type diskTrialReporter interface {
+	require.TestingT
+	Helper()
+}
+
+func measureInternalRecordTrial(t diskTrialReporter, dir string) internalRecordDiskBytes {
 	t.Helper()
 	var result internalRecordDiskBytes
 	require.NoError(t, filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {

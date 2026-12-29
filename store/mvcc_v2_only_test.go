@@ -58,18 +58,24 @@ func TestV2OnlyFreshRestartAndSnapshot(t *testing.T) {
 	st, err = NewPebbleStore(dir)
 	require.NoError(t, err)
 	defer st.Close()
+	requireLatest := func(want string, commitTS uint64) {
+		t.Helper()
+		value, err := st.GetAt(t.Context(), key, 8)
+		require.NoError(t, err)
+		require.Equal(t, want, string(value))
+		require.Equal(t, commitTS, st.LastCommitTS())
+	}
+	requireLatest("v", 7)
+	require.NoError(t, st.PutAt(t.Context(), key, []byte("newer"), 8, 0))
+	requireLatest("newer", 8)
 	for _, magic := range [][8]byte{pebbleSnapshotMagic, pebbleSSTIngestSnapshotMagic} {
 		raw := bytes.Clone(payload.Bytes())
 		copy(raw, magic[:])
 		require.ErrorContains(t, st.Restore(bytes.NewReader(raw)), "v1 Pebble snapshot")
-		val, err := st.GetAt(t.Context(), key, 7)
-		require.NoError(t, err)
-		require.Equal(t, "v", string(val))
+		requireLatest("newer", 8)
 	}
 	require.NoError(t, st.Restore(&payload))
-	val, err := st.GetAt(t.Context(), key, 7)
-	require.NoError(t, err)
-	require.Equal(t, "v", string(val))
+	requireLatest("v", 7)
 }
 
 func TestV2OnlyDoesNotReinitializeDamagedMarker(t *testing.T) {

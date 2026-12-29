@@ -143,7 +143,8 @@ func (s *LeaderRoutedStore) proxyRawLatestCommitTSWithReadFence(ctx context.Cont
 	cli := pb.NewRawKVClient(conn)
 	ctx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
 	defer cancel()
-	resp, err := cli.RawLatestCommitTS(ctx, &pb.RawLatestCommitTSRequest{Key: key, ReadRouteVersion: readRouteVersion})
+	req := &pb.RawLatestCommitTSRequest{Key: key, ReadRouteVersion: readRouteVersion}
+	resp, err := callRawRead(ctx, req, cli.RawLatestCommitTS)
 	if err != nil {
 		return 0, false, errors.WithStack(err)
 	}

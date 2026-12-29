@@ -282,7 +282,7 @@ func TestSQSServer_Throttle_SetQueueAttributesSyncsDisabledMetrics(t *testing.T)
 	defer shutdown(nodes)
 	node := sqsLeaderNode(t, nodes)
 	observer := &recordingSQSThrottleObserver{}
-	node.sqsServer.throttleObserver = observer
+	WithSQSThrottleObserver(observer)(node.sqsServer)
 
 	url := mustCreateQueue(t, node, "throttle-metric-sync")
 	mustSetQueueAttributes(t, node, url, map[string]string{
@@ -331,7 +331,7 @@ func TestSQSServer_Throttle_DeleteCreateQueueSyncsMetrics(t *testing.T) {
 	defer shutdown(nodes)
 	node := sqsLeaderNode(t, nodes)
 	observer := &recordingSQSThrottleObserver{}
-	node.sqsServer.throttleObserver = observer
+	WithSQSThrottleObserver(observer)(node.sqsServer)
 
 	queue := "throttle-metric-recreate"
 	url := mustCreateQueue(t, node, queue)

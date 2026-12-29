@@ -62,6 +62,36 @@ For a replicated deployment, choose [Kubernetes](docs/kubernetes.md) or [multipl
 
 See [Compatibility CI](docs/operations/compatibility-ci.md) for schema and upgrade checks.
 
+## Storage-only nodes
+
+Use `--storageOnly` on the production binary to serve RawKV and
+TransactionalKV over the existing gRPC port without opening Redis,
+DynamoDB, S3 or SQS listeners. For a fresh local KV node, run
+
+```bash
+./elastickv --storageOnly --raftId n1 --address 127.0.0.1:50051 \
+  --raftDataDir .cache/storage-only --raftBootstrap \
+  --healthAddress 127.0.0.1:8081 --metricsAddress=
+```
+
+Check `/readyz` as in the quick start. Omit `--raftBootstrap` on restart.
+The node port also carries internal RPCs. Keep it on a trusted network.
+Health, metrics, profiling and admin endpoints retain their existing settings.
+
+Omit the four protocol addresses, their Raft proxy maps,
+`--sqsPublicEndpoint` and `--filesystemMount`. Nonempty values conflict
+with this mode, including explicitly supplied default addresses.
+Keep any required `--sqsFifoPartitionMap` and S3 blob peer settings.
+Run [Redis compute](docs/redis_compute.md) on a separate host for RESP2
+`GET` over mutual TLS. To enable single-key `SET`, `SETNX`, `SETEX`, `DEL`,
+`GETDEL` and `INCR`, grant a dedicated writer identity
+`--computeRedisWrites` on storage and set `--enableWrites` on compute.
+Review the expiry restrictions and unknown write outcomes before enabling
+this mode. Other commands and clients that rely on leader forwarding
+still require combined nodes.
+To switch back, drain traffic and restart without `--storageOnly` using
+the original listener settings and the same node ID and data directory.
+
 ## Architecture
 
 Elastickv presents several APIs over a shared sharded KV engine.
@@ -529,6 +559,28 @@ lookup and compaction proofs. The toolchain version is pinned in
 [`lean/lean-toolchain`](lean/lean-toolchain). To benchmark historical and latest
 reads on a single key with 4,096 versions, run
 `go test ./store -run '^$' -bench BenchmarkMemoryMVCCHistory -benchmem`.
+
+### Commit messages and DCO sign-off
+
+**Sign off every commit you contribute.** Read the
+[Developer Certificate of Origin](DCO) first. Each commit needs a
+`Signed-off-by` trailer matching the author's name and email. A GPG or SSH
+signature alone does not satisfy this requirement.
+
+We recommend [Commit With Why](https://github.com/bootjp/commit-with-why)
+to record why the change matters. Use a short imperative subject such as
+`store: prevent expired keys from reappearing after restart`.
+
+Stage only the intended changes and follow the
+[commit and verification steps](CONTRIBUTING.md#commits). They cover
+`--provider=codex` and `--provider=claude` with `--signoff`, plus the
+native Git fallback. Inspect the diff and matching staged documents
+before approving a provider request. Even a preview can send entire files.
+
+Save HEAD and the staged tree before committing. Cancellation can return
+success, and hooks can change the contents or message. Verify that HEAD
+advanced and check the new commit against the saved tree, approved subject
+and required sign-off.
 
 ### Linux load ramp and Split checks
 

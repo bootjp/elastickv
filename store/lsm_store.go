@@ -12,7 +12,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -619,17 +618,6 @@ func encodeKey(key []byte, ts uint64) []byte {
 	return k
 }
 
-func appendEncodedKey(dst []byte, key []byte, ts uint64) []byte {
-	needed := encodedKeyLen(key)
-	if cap(dst) < needed {
-		dst = make([]byte, needed)
-	} else {
-		dst = dst[:needed]
-	}
-	fillEncodedKey(dst, key, ts)
-	return dst
-}
-
 func encodedKeyLen(key []byte) int {
 	return len(key) + timestampSize
 }
@@ -640,34 +628,18 @@ func fillEncodedKey(dst []byte, key []byte, ts uint64) {
 	binary.BigEndian.PutUint64(dst[len(key):], ^ts)
 }
 
-// keyUpperBound returns the smallest key that is strictly greater than all
-// encoded keys with the given userKey prefix (i.e. the next lexicographic
-// prefix after key). Returns nil when the key consists entirely of 0xFF bytes
-// (no finite upper bound exists). This is used as the UpperBound in Pebble
-// IterOptions to tightly confine iteration to a single user key.
+// keyUpperBound returns the exclusive upper bound for a prefix without
+// modifying the caller's key. An empty or all-0xff prefix has no finite bound.
 func keyUpperBound(key []byte) []byte {
-	upper := make([]byte, len(key))
-	copy(upper, key)
-	for i := len(upper) - 1; i >= 0; i-- {
-		upper[i]++
-		if upper[i] != 0 {
-			return upper[:i+1]
-		}
-	}
-	return nil // key is all 0xFF; no finite upper bound
+	return incrementPrefix(bytes.Clone(key))
 }
 
-func appendKeyUpperBound(dst []byte, key []byte) []byte {
-	if cap(dst) < len(key) {
-		dst = make([]byte, len(key))
-	} else {
-		dst = dst[:len(key)]
-	}
-	copy(dst, key)
-	for i := len(dst) - 1; i >= 0; i-- {
-		dst[i]++
-		if dst[i] != 0 {
-			return dst[:i+1]
+// incrementPrefix consumes a writable copy of the prefix.
+func incrementPrefix(prefix []byte) []byte {
+	for i := len(prefix) - 1; i >= 0; i-- {
+		prefix[i]++
+		if prefix[i] != 0 {
+			return prefix[:i+1]
 		}
 	}
 	return nil
@@ -1323,7 +1295,7 @@ func (s *pebbleStore) getAtWithVersion(ctx context.Context, key []byte, ts uint6
 		}
 		return nil, ErrKeyNotFound
 	}
-	return s.readVisibleRecord(iter, key, seekKey, ts, version)
+	return s.readVisibleRecord(iter, key, seekKey, ts, version, ReadBudgetFromContext(ctx))
 }
 
 // readVisibleVersion examines the iterator's current entry and
@@ -1339,20 +1311,19 @@ func (s *pebbleStore) getAtWithVersion(ctx context.Context, key []byte, ts uint6
 // values, in which case the visibility checks below are operating
 // on authenticated bytes.
 func (s *pebbleStore) readVisibleVersion(iter *pebble.Iterator, key []byte, ts uint64) ([]byte, error) {
-	return s.readVisibleVersionAtSeek(iter, key, nil, ts)
+	return s.readVisibleRecord(iter, key, nil, ts, nil, nil)
 }
 
-func (s *pebbleStore) readVisibleVersionAtSeek(iter *pebble.Iterator, key, seekKey []byte, ts uint64) ([]byte, error) {
-	return s.readVisibleRecord(iter, key, seekKey, ts, nil)
-}
-
-func (s *pebbleStore) readVisibleRecord(iter *pebble.Iterator, key, seekKey []byte, ts uint64, version *VersionedValue) ([]byte, error) {
+func (s *pebbleStore) readVisibleRecord(iter *pebble.Iterator, key, seekKey []byte, ts uint64, version *VersionedValue, budget *ReadByteBudget) ([]byte, error) {
 	if !s.skipMetadataForward(iter) {
 		return nil, ErrKeyNotFound
 	}
 	k := iter.Key()
 	if !s.keys.matchesPointKey(k, key, seekKey) {
 		return nil, ErrKeyNotFound
+	}
+	if err := budget.reserveStoredValue(iter); err != nil {
+		return nil, err
 	}
 	sv, err := decodeValue(iter.Value())
 	if err != nil {
@@ -1372,7 +1343,7 @@ func (s *pebbleStore) readVisibleRecord(iter *pebble.Iterator, key, seekKey []by
 		_, version.TS = s.keys.decode(k)
 		version.ExpireAt = sv.ExpireAt
 	}
-	return finishAuthenticatedValue(plain, flag)
+	return finishValueWithinBudget(plain, flag, budget)
 }
 
 func (s *pebbleStore) GetAt(ctx context.Context, key []byte, ts uint64) ([]byte, error) {
@@ -1475,6 +1446,7 @@ func (s *pebbleStore) GetAtBatch(ctx context.Context, keys [][]byte, ts uint64) 
 }
 
 func (s *pebbleStore) getAtBatchWithIter(ctx context.Context, iter *pebble.Iterator, sortedKeys [][]byte, ts uint64) (map[string][]byte, error) {
+	budget := ReadBudgetFromContext(ctx)
 	values := make(map[string][]byte, len(sortedKeys))
 	var seekKey []byte
 	for _, key := range sortedKeys {
@@ -1491,7 +1463,7 @@ func (s *pebbleStore) getAtBatchWithIter(ctx context.Context, iter *pebble.Itera
 			}
 			continue
 		}
-		value, err := s.readVisibleVersionAtSeek(iter, key, seekKey, ts)
+		value, err := s.readVisibleRecord(iter, key, seekKey, ts, nil, budget)
 		if err != nil {
 			if errors.Is(err, ErrKeyNotFound) {
 				continue
@@ -1619,7 +1591,7 @@ func (s *pebbleStore) CommittedValueAt(ctx context.Context, key []byte, commitTS
 	return plain, true, nil
 }
 
-func (s *pebbleStore) processFoundValue(iter *pebble.Iterator, userKey []byte, ts uint64) (*KVPair, error) {
+func (s *pebbleStore) processFoundValue(iter *pebble.Iterator, userKey []byte, ts uint64, budget *ReadByteBudget) (*KVPair, error) {
 	valBytes := iter.Value()
 	sv, err := decodeValue(valBytes)
 	if err != nil {
@@ -1637,7 +1609,7 @@ func (s *pebbleStore) processFoundValue(iter *pebble.Iterator, userKey []byte, t
 		return nil, err
 	}
 	if !sv.Tombstone && (sv.ExpireAt == 0 || sv.ExpireAt > ts) {
-		value, finishErr := finishAuthenticatedValue(plain, flag)
+		value, finishErr := finishValueWithinBudget(plain, flag, budget)
 		if finishErr != nil {
 			return nil, finishErr
 		}
@@ -1672,34 +1644,6 @@ func pastScanEnd(userKey, end []byte) bool {
 
 func beforeScanStart(userKey, start []byte) bool {
 	return start != nil && bytes.Compare(userKey, start) < 0
-}
-
-// forwardScanPrefixes remembers only visited keys that can still reappear in
-// this forward scan. All physical versions of a key share its byte prefix,
-// so no version can appear after the iterator has left that prefix range.
-// Comparing against the encoded iterator key also handles extensions that
-// overlap the bytes of another key's MVCC timestamp.
-type forwardScanPrefixes struct {
-	keys [][]byte // Nested prefixes ordered by length.
-}
-
-func (s *forwardScanPrefixes) visited(physical, key []byte) bool {
-	for len(s.keys) > 0 && !bytes.HasPrefix(physical, s.keys[len(s.keys)-1]) {
-		s.keys[len(s.keys)-1] = nil
-		s.keys = s.keys[:len(s.keys)-1]
-	}
-	// The decoded key and all retained prefixes prefix physical. Among them,
-	// equal lengths identify equal keys. A shorter key can arrive late when
-	// an extension sorts between two versions of that key.
-	pos := len(s.keys)
-	for pos > 0 && len(s.keys[pos-1]) > len(key) {
-		pos--
-	}
-	if pos > 0 && len(s.keys[pos-1]) == len(key) {
-		return true
-	}
-	s.keys = slices.Insert(s.keys, pos, key)
-	return false
 }
 
 func (s *pebbleStore) ScanAt(ctx context.Context, start []byte, end []byte, limit int, ts uint64) ([]*KVPair, error) {

@@ -1,0 +1,48 @@
+syntax = "proto3";
+
+package elastickv.compute.v1;
+
+option go_package = "github.com/bootjp/elastickv/proto";
+
+// Only available on the dedicated, authenticated storage data listener.
+service ComputeRead {
+  rpc Project(ComputeReadRequest) returns (ComputeReadResponse) {}
+}
+
+// A version identifies one canonical layout. Storage verifies every probe
+// against the owner's grant before acquiring a snapshot.
+message ComputeReadRequest {
+  uint32 version = 1;
+  bytes owner = 2;
+  repeated ComputeProbe probes = 3;
+}
+
+message ComputeProbe {
+  enum Kind {
+    UNSPECIFIED = 0;
+    VALUE = 1;
+    EXISTS = 2;
+    PREFIX_EXISTS = 3;
+    PREFIX_VALUES = 4;
+  }
+  Kind kind = 1;
+  bytes key = 2;
+  bool stop_on_hit = 3;
+  // Emit an empty result without scanning if the preceding probe hit.
+  bool skip_after_hit = 4;
+}
+
+// Results follow request order through the first successful stop_on_hit.
+// The instant is for absolute expiration, never an MVCC timestamp.
+message ComputeReadResponse {
+  uint32 version = 1;
+  int64 unix_millis = 2;
+  repeated ComputeResult results = 3;
+}
+
+// Presence probes carry no values. A VALUE hit contains exactly one entry,
+// including when its bytes are empty.
+message ComputeResult {
+  bool found = 1;
+  repeated bytes values = 2;
+}

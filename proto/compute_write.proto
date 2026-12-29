@@ -1,0 +1,53 @@
+syntax = "proto3";
+
+package elastickv.compute.v1;
+
+import "compute_read.proto";
+
+option go_package = "github.com/bootjp/elastickv/proto";
+
+// An opt-in capability on the authenticated compute listener. Each stream
+// scopes one read pin, one decision, and at most one dispatch.
+service ComputeWrite {
+  rpc Mutate(stream ComputeWriteRequest) returns (stream ComputeWriteResponse) {}
+}
+
+// Send a canonical projection request followed by one decision and EOF.
+// The server derives the complete read and write sets from the first frame.
+message ComputeWriteRequest {
+  oneof frame {
+    ComputeReadRequest project = 1;
+    ComputeDecision decision = 2;
+  }
+}
+
+message ComputeDecision {
+  enum Kind {
+    UNSPECIFIED = 0;
+    KEEP = 1;
+    REPLACE = 2;
+    ERASE = 3;
+  }
+  Kind kind = 1;
+  bytes record = 2;
+  bytes expiry_index = 3;
+  // An optional upper bound on the decision in leader wall time.
+  int64 valid_before_millis = 4;
+}
+
+// A terminal receipt is conclusive only together with a clean stream end.
+// Losing the result after sending an update leaves its outcome unknown.
+message ComputeWriteResponse {
+  enum Outcome {
+    UNSPECIFIED = 0;
+    KEPT = 1;
+    COMMITTED = 2;
+    REJECTED = 3;
+    LIMIT_EXCEEDED = 4;
+    UNKNOWN = 5;
+  }
+  oneof frame {
+    ComputeReadResponse projection = 1;
+    Outcome outcome = 2;
+  }
+}

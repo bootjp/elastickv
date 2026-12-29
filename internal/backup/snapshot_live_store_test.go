@@ -12,11 +12,6 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
-// sstIngestSnapshotEnv mirrors store's sstIngestSnapshotEnv: the switch
-// that makes a live Pebble store emit the EKVSSTI1 bundle instead of the
-// EKVPBBL1 stream.
-const sstIngestSnapshotEnv = "ELASTICKV_PEBBLE_SST_INGEST_SNAPSHOT"
-
 // liveRedisStringValue wraps body in the live Redis string-value envelope
 // (magic 0xFF, version 0x01, flags 0x00 = no TTL) the adapter writes.
 func liveRedisStringValue(body string) []byte {
@@ -111,18 +106,21 @@ func decodeLiveHistory(t *testing.T, stream []byte) string {
 func TestDecodeSnapshot_LiveStoreKeepsNewestVersion(t *testing.T) {
 	t.Parallel()
 	stream := liveStoreSnapshotWithHistory(t)
-	if !bytes.HasPrefix(stream, []byte(PebbleSnapshotV2Magic)) {
-		t.Fatalf("expected the %s stream, got %q", PebbleSnapshotV2Magic, stream[:8])
-	}
+	requirePebbleV2Snapshot(t, stream)
 	assertLiveHistoryDump(t, decodeLiveHistory(t, stream))
 }
 
-func TestObsoleteSSTSettingStillWritesV2(t *testing.T) {
-	t.Setenv(sstIngestSnapshotEnv, "true")
-	stream := liveStoreSnapshotWithHistory(t)
+func requirePebbleV2Snapshot(t *testing.T, stream []byte) {
+	t.Helper()
 	if !bytes.HasPrefix(stream, []byte(PebbleSnapshotV2Magic)) {
-		t.Fatalf("expected v2 with %s=true, got %q", sstIngestSnapshotEnv, stream[:8])
+		t.Fatalf("expected %s header, got %q", PebbleSnapshotV2Magic, stream[:min(len(stream), len(PebbleSnapshotV2Magic))])
 	}
+}
+
+func TestObsoleteSSTSettingStillWritesV2(t *testing.T) {
+	t.Setenv("ELASTICKV_PEBBLE_SST_INGEST_SNAPSHOT", "true")
+	stream := liveStoreSnapshotWithHistory(t)
+	requirePebbleV2Snapshot(t, stream)
 	assertLiveHistoryDump(t, decodeLiveHistory(t, stream))
 }
 

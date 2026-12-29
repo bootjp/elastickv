@@ -4,7 +4,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -19,50 +18,28 @@ func externalAliasValues() map[string][]byte {
 	}
 }
 
-func externalAliasSource(t *testing.T, format string, encrypted bool) (MVCCStore, []PebbleStoreOption) {
-	t.Helper()
-	if encrypted {
-		fixture := newEncryptedStoreFixture(t, 7)
-
-		return fixture.mvcc, []PebbleStoreOption{WithEncryption(fixture.cipher, encryption.NewDeterministicNonceFactory(0xABCD, 2),
-			func() (uint32, bool) { return fixture.keyID, true })}
-	}
-	if format == "mvcc" {
-		return NewMVCCStore(), nil
-	}
-	source, err := NewPebbleStore(t.TempDir())
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, source.Close()) })
-	return source, nil
-}
-
 func TestExternalSnapshotOrdinaryMigrationNamesRoundTrip(t *testing.T) {
 	t.Parallel()
-	for _, format := range []string{"mvcc", "native"} {
-		for _, encrypted := range []bool{false, true} {
-			if encrypted && format == "mvcc" {
-				continue
+	for _, format := range []string{"mvcc", "native", "encrypted-native"} {
+		t.Run(format, func(t *testing.T) {
+			source, options := snapshotSourceForFormat(t, format)
+			seedExternalExistingEpoch(t, source)
+			for key, value := range externalAliasValues() {
+				require.NoError(t, source.PutAt(t.Context(), []byte(key), []byte("ordinary"), 10, 0))
+				require.NoError(t, source.PutAt(t.Context(), []byte(key), value, 20, 0))
 			}
-			t.Run(format+map[bool]string{false: "", true: "-encrypted"}[encrypted], func(t *testing.T) {
-				source, options := externalAliasSource(t, format, encrypted)
-				seedExternalExistingEpoch(t, source)
-				for key, value := range externalAliasValues() {
-					require.NoError(t, source.PutAt(t.Context(), []byte(key), []byte("ordinary"), 10, 0))
-					require.NoError(t, source.PutAt(t.Context(), []byte(key), value, 20, 0))
-				}
-				if indexed, ok := source.(interface{ SetDurableAppliedIndex(uint64) error }); ok {
-					require.NoError(t, indexed.SetDurableAppliedIndex(9001))
-				}
-				if encrypted {
-					assertExternalAliasEncrypted(t, source)
-				}
-				raw := externalTestSnapshot(t, source)
-				t.Run("pebble", func(t *testing.T) { verifyExternalAliasDestination(t, raw, false, options) })
-				if format == "mvcc" {
-					t.Run("memory", func(t *testing.T) { verifyExternalAliasDestination(t, raw, true, nil) })
-				}
-			})
-		}
+			if indexed, ok := source.(interface{ SetDurableAppliedIndex(uint64) error }); ok {
+				require.NoError(t, indexed.SetDurableAppliedIndex(9001))
+			}
+			if format == "encrypted-native" {
+				assertExternalAliasEncrypted(t, source)
+			}
+			raw := externalTestSnapshot(t, source)
+			t.Run("pebble", func(t *testing.T) { verifyExternalAliasDestination(t, raw, false, options) })
+			if format == "mvcc" {
+				t.Run("memory", func(t *testing.T) { verifyExternalAliasDestination(t, raw, true, nil) })
+			}
+		})
 	}
 }
 
@@ -121,21 +98,19 @@ func assertExternalAliasValues(t *testing.T, s MVCCStore) {
 
 func TestExternalSnapshotRawMigrationNamesRemainMetadata(t *testing.T) {
 	t.Parallel()
-	for _, format := range []string{"native"} {
-		for _, encrypted := range []bool{false, true} {
-			for key, value := range externalAliasValues() {
-				t.Run(format+map[bool]string{false: "", true: "-encrypted"}[encrypted]+"/"+key, func(t *testing.T) {
-					source, options := externalAliasSource(t, format, encrypted)
-					ps, ok := source.(*pebbleStore)
-					require.True(t, ok)
-					require.NoError(t, source.PutAt(t.Context(), []byte("ordinary"), []byte("payload"), 10, 0))
-					require.NoError(t, ps.db.Set(ps.keys.meta([]byte(key)), value, pebble.Sync))
-					raw := externalTestSnapshot(t, source)
-					verifyExternalAliasRefusal(t, raw, options, ErrExternalSnapshotMigrationState)
-					require.NoError(t, ps.db.Set(ps.keys.meta([]byte(key)), []byte("corrupt"), pebble.Sync))
-					verifyExternalAliasRefusal(t, externalTestSnapshot(t, source), options, nil)
-				})
-			}
+	for _, format := range []string{"native", "encrypted-native"} {
+		for key, value := range externalAliasValues() {
+			t.Run(format+"/"+key, func(t *testing.T) {
+				source, options := snapshotSourceForFormat(t, format)
+				ps, ok := source.(*pebbleStore)
+				require.True(t, ok)
+				require.NoError(t, source.PutAt(t.Context(), []byte("ordinary"), []byte("payload"), 10, 0))
+				require.NoError(t, ps.db.Set(ps.keys.meta([]byte(key)), value, pebble.Sync))
+				raw := externalTestSnapshot(t, source)
+				verifyExternalAliasRefusal(t, raw, options, ErrExternalSnapshotMigrationState)
+				require.NoError(t, ps.db.Set(ps.keys.meta([]byte(key)), []byte("corrupt"), pebble.Sync))
+				verifyExternalAliasRefusal(t, externalTestSnapshot(t, source), options, nil)
+			})
 		}
 	}
 }

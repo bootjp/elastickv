@@ -29,7 +29,6 @@ const (
 	rootParentInode                 uint64 = RootInode
 	randomRetryLimit                       = 16
 	randomUint64Bytes                      = 8
-	keyValuePairArity                      = 2
 	maxReadSize                            = 64 * bytesPerMiB
 	maxObservedReadKeys                    = 16
 	maxScanPageSize                        = 1024
@@ -471,9 +470,9 @@ func (s *Service) initializeRootOnce(ctx context.Context, mode uint32, uid uint3
 	}
 	home := Home{HomeSlot: meta.HomeSlot, State: HomeStateActive, Epoch: initialEpoch}
 	elems, err := putElems(
-		fskeys.InodeKey(RootInode), meta,
-		fskeys.HomeKey(RootInode), home,
-		fskeys.DirVersionKey(RootInode), unixNsecVersion(now),
+		jsonPut(fskeys.InodeKey(RootInode), meta),
+		jsonPut(fskeys.HomeKey(RootInode), home),
+		jsonPut(fskeys.DirVersionKey(RootInode), unixNsecVersion(now)),
 	)
 	if err != nil {
 		return err
@@ -2087,11 +2086,11 @@ func (s *Service) createNode(
 	home := Home{HomeSlot: homeSlot, State: HomeStateActive, Epoch: initialEpoch}
 	entry := DirEntry{Inode: inode, Type: typ}
 	elems, err := putElems(
-		fskeys.InodeKey(inode), meta,
-		fskeys.HomeKey(inode), home,
-		fskeys.DirEntryKey(parent, name), entry,
-		fskeys.InodeKey(parent), parentMeta,
-		fskeys.DirVersionKey(parent), unixNsecVersion(now),
+		jsonPut(fskeys.InodeKey(inode), meta),
+		jsonPut(fskeys.HomeKey(inode), home),
+		jsonPut(fskeys.DirEntryKey(parent, name), entry),
+		jsonPut(fskeys.InodeKey(parent), parentMeta),
+		jsonPut(fskeys.DirVersionKey(parent), unixNsecVersion(now)),
 	)
 	if err != nil {
 		return CreateResult{}, err
@@ -3126,17 +3125,19 @@ func trimChunk(chunk []byte) []byte {
 	return append([]byte(nil), chunk[:last]...)
 }
 
-func putElems(args ...any) ([]*kv.Elem[kv.OP], error) {
-	if len(args)%keyValuePairArity != 0 {
-		return nil, ErrInvalid
-	}
-	elems := make([]*kv.Elem[kv.OP], 0, len(args)/keyValuePairArity)
-	for i := 0; i+1 < len(args); i += keyValuePairArity {
-		key, ok := args[i].([]byte)
-		if !ok {
-			return nil, ErrInvalid
-		}
-		elem, err := putElem(key, args[i+1])
+type putPair struct {
+	key   []byte
+	value any
+}
+
+func jsonPut(key []byte, value any) putPair {
+	return putPair{key: key, value: value}
+}
+
+func putElems(pairs ...putPair) ([]*kv.Elem[kv.OP], error) {
+	elems := make([]*kv.Elem[kv.OP], 0, len(pairs))
+	for _, pair := range pairs {
+		elem, err := putElem(pair.key, pair.value)
 		if err != nil {
 			return nil, err
 		}

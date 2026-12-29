@@ -193,6 +193,13 @@ func (s *pebbleStore) readControlLocked(ctx context.Context, physical []byte) ([
 }
 
 func (s *pebbleStore) readControlFrom(ctx context.Context, reader pebble.Reader, physical []byte) ([]byte, error) {
+	if budget := ReadBudgetFromContext(ctx); budget != nil {
+		value, err := s.readControlWithinBudget(reader, s.keys.meta(physical), budget)
+		if err != nil && !errors.Is(err, ErrKeyNotFound) {
+			return nil, s.failControlRead(ctx, err)
+		}
+		return value, err
+	}
 	value, closer, err := reader.Get(s.keys.meta(physical))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return nil, ErrKeyNotFound
@@ -208,6 +215,34 @@ func (s *pebbleStore) readControlFrom(ctx context.Context, reader pebble.Reader,
 	return decoded, nil
 }
 
+// The V4 control namespace includes copied data rows and event pages.
+// A point Get would fetch a separated value before we can check its size.
+func (s *pebbleStore) readControlWithinBudget(reader pebble.Reader, key []byte, budget *ReadByteBudget) ([]byte, error) {
+	it, err := reader.NewIter(&pebble.IterOptions{LowerBound: key})
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	defer it.Close()
+	if !it.SeekGE(key) || !bytes.Equal(key, it.Key()) {
+		if err := it.Error(); err != nil {
+			return nil, errors.WithStack(err)
+		}
+		return nil, ErrKeyNotFound
+	}
+	return s.controlValueAt(it, budget)
+}
+
+func (s *pebbleStore) controlValueAt(it *pebble.Iterator, budget *ReadByteBudget) ([]byte, error) {
+	if err := budget.reserveStoredValue(it); err != nil {
+		return nil, err
+	}
+	value, err := it.ValueAndErr()
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return s.decodeControlWithinBudget(it.Key(), value, budget)
+}
+
 func (s *pebbleStore) failControlRead(ctx context.Context, err error) error {
 	if scope := s.raftEntryScopeFrom(ctx); scope != nil {
 		return scope.fail(err)
@@ -216,6 +251,10 @@ func (s *pebbleStore) failControlRead(ctx context.Context, err error) error {
 }
 
 func (s *pebbleStore) decodeRaftControlValue(key, value []byte) ([]byte, error) {
+	return s.decodeControlWithinBudget(key, value, nil)
+}
+
+func (s *pebbleStore) decodeControlWithinBudget(key, value []byte, budget *ReadByteBudget) ([]byte, error) {
 	sv, err := decodeValue(value)
 	if err != nil {
 		return nil, err
@@ -227,7 +266,7 @@ func (s *pebbleStore) decodeRaftControlValue(key, value []byte) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
-	plain, err = decompressAuthenticatedValue(plain, flag)
+	plain, err = decompressWithinBudget(plain, flag, budget)
 	return bytes.Clone(plain), err
 }
 

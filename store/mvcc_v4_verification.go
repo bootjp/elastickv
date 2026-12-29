@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 )
 
@@ -20,6 +21,12 @@ type generationVerificationCache struct {
 	mu       sync.Mutex
 	db       *pebble.DB
 	verified map[generationVerificationKey]struct{}
+}
+
+func (c *generationVerificationCache) invalidateOnReadError(err error) {
+	if !errors.Is(err, ErrReadBudgetExceeded) {
+		c.invalidate()
+	}
 }
 
 func (c *generationVerificationCache) invalidate() {

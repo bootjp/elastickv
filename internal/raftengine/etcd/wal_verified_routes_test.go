@@ -333,3 +333,31 @@ func TestWALVerifiedRouteRecoveryChecksCommittedMember(t *testing.T) {
 		})
 	}
 }
+
+func TestWALVerifiedRouteStorageSelection(t *testing.T) {
+	t.Parallel()
+	native := &nativeRaftStorage{}
+	e := &Engine{
+		peerMVCCAuth:             &MVCCPeerAuthentication{},
+		pendingWALVerifiedRoutes: []walVerifiedRoute{{Node: 7}},
+		pendingWALPromotions:     map[uint64]pendingWALPromotion{7: {}},
+	}
+	// A wrapper is not a native WAL, even if it embeds all of its methods.
+	e.persist = struct{ *nativeRaftStorage }{native}
+	require.NoError(t, e.configureWALVerifiedRoutes(&raftpb.HardState{}))
+	require.Nil(t, native.verifiedRouteState)
+	require.Nil(t, e.takeWALSnapshotVerifiedRoutes(nil))
+	require.Len(t, e.pendingWALVerifiedRoutes, 1)
+	require.Len(t, e.pendingWALPromotions, 1)
+	require.NoError(t, e.restoreWALVerifiedRoutes())
+
+	e.persist = native
+	require.Nil(t, e.takeWALSnapshotVerifiedRoutes(nil))
+	require.Len(t, e.pendingWALVerifiedRoutes, 1)
+	require.Len(t, e.pendingWALPromotions, 1)
+	require.NoError(t, e.configureWALVerifiedRoutes(&raftpb.HardState{}))
+	require.NotNil(t, native.verifiedRouteState)
+	require.Nil(t, e.takeWALSnapshotVerifiedRoutes(nil))
+	require.Nil(t, e.pendingWALVerifiedRoutes)
+	require.Nil(t, e.pendingWALPromotions)
+}

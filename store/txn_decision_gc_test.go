@@ -150,9 +150,11 @@ func txnDecisionGCDiskTrial(t *testing.T, reclaim bool) txnDecisionGCDiskReport 
 		compactInternalRecordTrial(t, reopenedPebble)
 	}
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		report.reopened = measureInternalRecordTrial(t, dir)
+		// An obsolete SST can disappear between WalkDir and DirEntry.Info.
+		sample := measureInternalRecordTrial(c, dir)
 		live := reopenedPebble.db.Metrics().Total().TablesSize
-		require.EqualValues(c, live, report.reopened.SST)
+		require.EqualValues(c, live, sample.SST)
+		report.reopened = sample
 	}, 5*time.Second, 25*time.Millisecond)
 	return report
 }

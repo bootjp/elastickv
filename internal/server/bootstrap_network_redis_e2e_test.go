@@ -81,14 +81,16 @@ func bootstrapNetworkPrepareRedis(t *testing.T, process *multiEnablementProcess,
 	registry := monitoring.NewRegistry("network-redis", process.runtime.Spec.Address)
 	tracker := kv.NewActiveTimestampTracker()
 	t.Cleanup(tracker.Close)
-	server, compactor, listener, err := prepareRedisServer(process.ctx, &net.ListenConfig{}, "127.0.0.1:0", process.shards,
-		clusterbootstrap.NewStartupGatedCoordinator(process.coordinate, process.gate), leaders, nil, registry, tracker, nil, 0,
-		func(ctx context.Context, _ []byte) error { return process.shard.CheckTxnAttempt(ctx) })
+	coord := clusterbootstrap.NewStartupGatedCoordinator(process.coordinate, process.gate)
+	compactor := newRedisDeltaCompactorIfEnabled(process.ctx, process.shards, coord, registry)
+	server, listener, err := prepareRedisServer(process.ctx, &net.ListenConfig{}, "127.0.0.1:0", process.shards,
+		coord, leaders, nil, registry, tracker, nil, 0,
+		func(ctx context.Context, _ []byte) error { return process.shard.CheckTxnAttempt(ctx) }, compactor)
 	require.NoError(t, err)
 	t.Cleanup(server.Stop)
 	client := redis.NewClient(&redis.Options{Addr: listener.Addr().String(), Protocol: 2, DisableIdentity: true, MaxRetries: -1, ContextTimeoutEnabled: true})
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
-	return func() { runRedisServer(process.ctx, process.eg, server, compactor) }, listener.Addr().String(), client, registry
+	return func() { runRedisServices(process.ctx, process.eg, server, compactor) }, listener.Addr().String(), client, registry
 }
 
 func TestBootstrapNetworkRedisFollowerAfterAcceptedBaseline(t *testing.T) {

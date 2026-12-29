@@ -31,7 +31,8 @@ const (
 
 func (format prototypeKeyFormat) version(dst, key []byte, ts uint64) []byte {
 	if format == prototypeLegacy {
-		return appendEncodedKey(dst, key, ts)
+		dst = slices.Grow(dst[:0], encodedKeyLen(key))
+		return binary.BigEndian.AppendUint64(append(dst, key...), ^ts)
 	}
 	return binary.BigEndian.AppendUint64(format.prefix(dst, key), ^ts)
 }
@@ -369,11 +370,11 @@ func prototypeCountHeads(format prototypeKeyFormat, iter *pebble.Iterator, upper
 			// can also seek past a contiguous group. This is not a
 			// general v1 scan for prefix-related variable-length keys.
 			last = append(last[:0], logical...)
-			upper = appendEncodedKey(upper, last, 0)
+			upper = format.version(upper, last, 0)
 			upper = append(upper, 0)
 		} else {
 			upper = append(upper[:0], raw[:len(raw)-timestampSize]...)
-			upper = appendKeyUpperBound(upper, upper)
+			upper = incrementPrefix(upper)
 		}
 		if _, err := iter.ValueAndErr(); err != nil {
 			return 0, err

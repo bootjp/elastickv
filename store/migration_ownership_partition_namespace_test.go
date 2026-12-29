@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/stretchr/testify/require"
 )
 
@@ -108,28 +107,11 @@ func TestOwnershipPartitionActivatedNamespaceCorruptionRejectsBeforeEffects(t *t
 	})
 }
 
-func activatedPartitionSnapshotSource(t *testing.T, format string) (MVCCStore, []PebbleStoreOption) {
-	t.Helper()
-	if format == "mvcc" {
-		return NewMVCCStore(), nil
-	}
-	if format == "native" || format == "sst" {
-		source, err := NewPebbleStore(t.TempDir())
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, source.Close()) })
-		return source, nil
-	}
-	fixture := newEncryptedStoreFixture(t, 7)
-
-	return fixture.mvcc, []PebbleStoreOption{WithEncryption(fixture.cipher, encryption.NewDeterministicNonceFactory(0xABCD, 2),
-		func() (uint32, bool) { return fixture.keyID, true })}
-}
-
 func TestOwnershipPartitionActivatedNamespaceSnapshotReopen(t *testing.T) {
 	t.Parallel()
 	for _, format := range []string{"mvcc", "native", "encrypted-native"} {
 		t.Run(format, func(t *testing.T) {
-			source, options := activatedPartitionSnapshotSource(t, format)
+			source, options := snapshotSourceForFormat(t, format)
 			_, tx := partitionFixture(t, source)
 			marker := applyPartitionNamespaceMarker(t, source, 3, 10)
 			require.NoError(t, partitionStore(t, source).ApplyMigrationOwnershipPartition(t.Context(), tx, 11))

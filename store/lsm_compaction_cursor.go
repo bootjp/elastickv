@@ -51,10 +51,6 @@ func (f pebbleKeyFormat) validCompactionAnchor(position, anchor []byte, minTS ui
 		bytes.Equal(anchorKey, positionKey) && anchorTS <= minTS && bytes.Compare(anchor, position) < 0
 }
 
-func readCompactionCursor(snap *pebble.Snapshot, minTS uint64) (pebbleCompactionCursor, error) {
-	return pebbleMemComparableKeys.readCompactionCursor(snap, minTS)
-}
-
 func (f pebbleKeyFormat) readCompactionCursor(snap *pebble.Snapshot, minTS uint64) (pebbleCompactionCursor, error) {
 	data, closer, err := snap.Get(f.meta(metaPendingMinRetainedTSBytes))
 	if errors.Is(err, pebble.ErrNotFound) {

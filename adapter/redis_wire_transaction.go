@@ -79,7 +79,7 @@ func (r *RedisServer) dispatchProtectedTransaction(conn redcon.Conn, name string
 }
 
 func (r *RedisServer) beginWireTransaction(conn redcon.Conn, state *connState, cmd redcon.Command) *redisWireTxn {
-	if err := r.validateCmd(cmd); err != nil {
+	if err := validateRedisArity(cmd); err != nil {
 		writeRedisError(conn, err)
 		return nil
 	}
@@ -242,7 +242,7 @@ func (t *redisWireTxn) execute(c *redisOwnedConn, name string, cmd redcon.Comman
 		t.server.observeRedisUnsupported(string(cmd.Args[0]), time.Since(start))
 		return false
 	}
-	if err := t.server.validateCmd(cmd); err != nil {
+	if err := validateRedisArity(cmd); err != nil {
 		t.queueErr = errRedisExecAbort
 		writeRedisError(c, err)
 		t.server.observeRedisError(name, time.Since(start))
