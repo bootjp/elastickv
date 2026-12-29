@@ -62,4 +62,7 @@ by each handler. The indexes also check for lossy conversions. A missing
 receipt or a zero index leaves the outcome indeterminate, even when the
 coordinator supplies a nonzero timestamp. Check the public error detail
 used by callers to decide when to reconcile. Pin the public domain
-and reason independently and assert one dispatch per call.
+and reason independently and assert one dispatch per call. Exercise
+both ordinary and active handoff stores, since an active handoff can
+retry a proven rejection. The receipt cases include even, odd and
+high-bit-set indexes, up to the full unsigned range.

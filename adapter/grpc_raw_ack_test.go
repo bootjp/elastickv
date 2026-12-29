@@ -47,11 +47,29 @@ func requireMissingRawReceipt(t *testing.T, err error, coordinator *rawReceiptCo
 	require.Equal(t, "INDETERMINATE", info.GetReason())
 }
 
+func runRawReceiptStores(t *testing.T, check func(*testing.T, store.MVCCStore)) {
+	t.Helper()
+	for _, mode := range []string{"ordinary", "active handoff"} {
+		t.Run(mode, func(t *testing.T) {
+			st := store.NewMVCCStore()
+			t.Cleanup(func() { require.NoError(t, st.Close()) })
+			if mode == "active handoff" {
+				check(t, &handoffTestStore{MVCCStore: st})
+				return
+			}
+			check(t, st)
+		})
+	}
+}
+
 func TestRawPutDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T) {
 	t.Parallel()
+	runRawReceiptStores(t, checkRawPutDoesNotAcknowledgeWithoutAppliedIndex)
+}
+
+func checkRawPutDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T, st store.MVCCStore) {
+	t.Helper()
 	ctx := t.Context()
-	st := store.NewMVCCStore()
-	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	key := []byte("jepsen-grpc/raw/79")
 	require.NoError(t, st.PutAt(ctx, key, []byte("10"), 10, 0))
 	for _, receipt := range []*kv.CoordinateResponse{nil, {}, {CommitTS: 1002}} {
@@ -72,9 +90,12 @@ func TestRawPutDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T) {
 
 func TestRawDeleteDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T) {
 	t.Parallel()
+	runRawReceiptStores(t, checkRawDeleteDoesNotAcknowledgeWithoutAppliedIndex)
+}
+
+func checkRawDeleteDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T, st store.MVCCStore) {
+	t.Helper()
 	ctx := t.Context()
-	st := store.NewMVCCStore()
-	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	key := []byte("jepsen-grpc/raw/79")
 	require.NoError(t, st.PutAt(ctx, key, []byte("10"), 10, 0))
 	for _, receipt := range []*kv.CoordinateResponse{nil, {}, {CommitTS: 1002}} {
@@ -95,15 +116,21 @@ func TestRawDeleteDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T) {
 
 func TestRawMutationsReturnAppliedIndex(t *testing.T) {
 	t.Parallel()
+	runRawReceiptStores(t, checkRawMutationsReturnAppliedIndex)
+}
+
+func checkRawMutationsReturnAppliedIndex(t *testing.T, st store.MVCCStore) {
+	t.Helper()
 	ctx := t.Context()
-	st := store.NewMVCCStore()
-	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	key := []byte("jepsen-grpc/raw/79")
 
 	// Neither field orders the other. Also exercise low bits above the
 	// exact integer range of a float64 and an index without an HLC.
 	for _, receipt := range []kv.CoordinateResponse{
 		{CommitIndex: 17, CommitTS: 1<<56 + 1},
+		{CommitIndex: 18, CommitTS: 1<<56 + 1},
+		{CommitIndex: 1<<63 + 2, CommitTS: 23},
+		{CommitIndex: ^uint64(0), CommitTS: 23},
 		{CommitIndex: 1<<53 + 23, CommitTS: 1002},
 		{CommitIndex: 1, CommitTS: 0},
 	} {
