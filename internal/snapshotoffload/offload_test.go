@@ -119,19 +119,44 @@ type rejectingClaimStore struct {
 	rejectErr        error
 	payloadKey       string
 	payloadClaimHeld bool
-	rejected         int
+	operations       []string
+}
+
+type recordedPublicationClaim struct {
+	ObjectClaim
+	store *rejectingClaimStore
+	key   string
+}
+
+func (c *recordedPublicationClaim) Release(ctx context.Context) error {
+	c.store.operations = append(c.store.operations, "release "+c.key)
+	return c.ObjectClaim.Release(ctx)
+}
+
+func (s *rejectingClaimStore) PutObject(ctx context.Context, key string, body io.Reader, opts PutOptions) (ObjectInfo, error) {
+	s.operations = append(s.operations, "put "+key)
+	return s.PublishStore.PutObject(ctx, key, body, opts)
+}
+
+func (s *rejectingClaimStore) RefreshObject(ctx context.Context, key string, body io.Reader, opts PutOptions) (ObjectInfo, error) {
+	s.operations = append(s.operations, "refresh "+key)
+	return s.PublishStore.RefreshObject(ctx, key, body, opts)
 }
 
 func (s *rejectingClaimStore) AcquireObjectClaim(ctx context.Context, key string) (ObjectClaim, error) {
+	s.operations = append(s.operations, "claim "+key)
 	if key != s.rejectKey {
-		return s.PublishStore.AcquireObjectClaim(ctx, key)
+		claim, err := s.PublishStore.AcquireObjectClaim(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		return &recordedPublicationClaim{ObjectClaim: claim, store: s, key: key}, nil
 	}
 	// A publisher must still own the payload when it tries to claim the manifest.
 	_, held, err := s.HeadObject(ctx, objectClaimKey(s.payloadKey))
 	if err != nil {
 		return nil, err
 	}
-	s.rejected++
 	s.payloadClaimHeld = held
 	return nil, s.rejectErr
 }
@@ -192,7 +217,14 @@ func TestPublishStopsOnClaimFailure(t *testing.T) {
 			result, err := PublishPersistedSnapshot(ctx, opts)
 			require.ErrorIs(t, err, store.rejectErr)
 			require.NotErrorIs(t, err, ErrObjectClaimed)
-			require.Equal(t, 1, store.rejected)
+			wantOps := []string{"claim " + payloadObject}
+			if tc.rejectKey == manifestObject {
+				if !tc.existing {
+					wantOps = append(wantOps, "put "+payloadObject)
+				}
+				wantOps = append(wantOps, "claim "+manifestObject, "release "+payloadObject)
+			}
+			require.Equal(t, wantOps, store.operations)
 			require.Nil(t, result)
 			require.Equal(t, tc.wantPayloadClaimHeld, store.payloadClaimHeld)
 
