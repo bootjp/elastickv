@@ -244,14 +244,13 @@ func retryableV4RemoteRefusal(err error) bool {
 	case s.Code() == codes.Unknown:
 		return message == raftadmission.ErrClosed.Error() || message == raftadmission.ErrStale.Error()
 	case s.Code() == codes.FailedPrecondition:
-		message = strings.TrimPrefix(message, "reserve dedicated TSO window: ")
-		switch message {
-		case kv.ErrLeaderNotFound.Error(), kv.ErrTSONotLeader.Error(),
-			"check phase-D protocol: " + kv.ErrLeaderNotFound.Error(),
-			"check active phase-D protocol: " + kv.ErrLeaderNotFound.Error(),
-			"prepare data groups for phase D: " + kv.ErrLeaderNotFound.Error(),
-			"tso leader has no active term: " + kv.ErrTSONotLeader.Error():
-			return true
+		// Preparation and revalidation annotate the same sentinel differently.
+		// A joined term error puts the underlying transport failure on a new line.
+		primary, _, _ := strings.Cut(message, "\n")
+		for _, cause := range []error{kv.ErrLeaderNotFound, kv.ErrTSONotLeader} {
+			if primary == cause.Error() || strings.HasSuffix(primary, ": "+cause.Error()) {
+				return true
+			}
 		}
 	}
 	return false
@@ -293,6 +292,9 @@ func TestV4ReservationRemoteRefusals(t *testing.T) {
 		retry   bool
 	}{
 		{"unknown data leader", codes.FailedPrecondition, "reserve dedicated TSO window: check phase-D protocol: leader not found", true},
+		{"resume active data fence", codes.FailedPrecondition, "reserve dedicated TSO window: resume active phase-D data fence: leader not found", true},
+		{"control group", codes.FailedPrecondition, "reserve dedicated TSO window: check phase-D protocol: prepare evidence control group 2: leader not found", true},
+		{"joined term", codes.FailedPrecondition, "reserve dedicated TSO window: tso fence leader term: tso: not leader\nleadership lost", true},
 		{"leader revalidation", codes.FailedPrecondition, "reserve dedicated TSO window: check active phase-D protocol: leader not found", true},
 		{"TSO election", codes.FailedPrecondition, "reserve dedicated TSO window: tso: not leader", true},
 		{"closed", codes.Unknown, "raft admission is closed", true},
@@ -301,6 +303,9 @@ func TestV4ReservationRemoteRefusals(t *testing.T) {
 		{"unrelated unknown", codes.Unknown, "unrelated: raft admission is closed", false},
 		{"wrong status", codes.Unknown, "leader not found", false},
 		{"untyped", codes.Unknown, "invalid configuration", false},
+		{"different cause", codes.FailedPrecondition, "resume: invalid leader not found", false},
+		{"unrelated suffix", codes.FailedPrecondition, "leader not found: invalid protocol", false},
+		{"secondary cause", codes.FailedPrecondition, "activation gate required\nleader not found", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -398,6 +403,27 @@ func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestV4ReservationDeadlineDuringBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const budget = 20 * time.Millisecond
+		parent, cancel := context.WithTimeout(t.Context(), budget)
+		defer cancel()
+		start := time.Now()
+		calls := 0
+		floor, err := runV4ReservationProbe(t, parent, true, func(context.Context, *pb.GetTimestampResponse) (bool, error) {
+			calls++
+			if calls == 1 {
+				return true, raftadmission.ErrStale
+			}
+			return true, nil
+		})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Zero(t, floor)
+		require.Equal(t, 1, calls)
+		require.Equal(t, budget, time.Since(start))
+	})
 }
 
 func TestV4ReservationExpiresDuringRPC(t *testing.T) {

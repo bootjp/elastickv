@@ -93,3 +93,6 @@ with a missing activation gate. Match the known admission and leader
 messages on their respective statuses, leaving unrelated refusals
 terminal. These checks are local to the split test. They depend on
 the current transport descriptions and require no wire format changes.
+For a leader failure, the cause at the end of the first line matters.
+It remains the same across active-term recovery and group-specific
+annotations. A shorter parent deadline must also interrupt backoff.
