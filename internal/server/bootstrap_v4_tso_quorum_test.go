@@ -175,14 +175,17 @@ func reserveV4DedicatedTimestamp(t *testing.T, ctx context.Context, caller, lead
 	return floor
 }
 
-func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4DedicatedTSOPeer, phaseD bool) (uint64, error) {
-	// Phase D prepares the data groups, then commits and releases the floor.
-	// The single deadline includes time spent waiting between attempts.
-	budget := enablementE2EWait
+func v4ReservationBudget(phaseD bool) time.Duration {
 	if phaseD {
-		budget += enablementE2EWait
+		// Phase D prepares the data groups, then commits and releases the floor.
+		return 2 * enablementE2EWait
 	}
-	ctx, cancel := context.WithTimeout(parent, budget)
+	return enablementE2EWait
+}
+
+func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4DedicatedTSOPeer, phaseD bool) (uint64, error) {
+	// The single deadline includes time spent waiting between attempts.
+	ctx, cancel := context.WithTimeout(parent, v4ReservationBudget(phaseD))
 	defer cancel()
 	deadline, _ := ctx.Deadline()
 	var last error
@@ -205,6 +208,12 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 		}
 		if err == nil {
 			return validateV4TimestampReservation(response, phaseD, applied, leader.state)
+		}
+		// The final term check can fail after commit with the same status
+		// as a preflight check. This fixture expects one reservation at a
+		// time. If the window advanced during the failed RPC, fail closed.
+		if end := leader.state.AllocationFloor(); end > applied {
+			return 0, errors.Wrapf(err, "allocation advanced during failed reservation (before=%d, end=%d)", applied, end)
 		}
 		if !caller.retryV4Reservation(err, phaseD, generation) {
 			return 0, errors.WithStack(err)
@@ -346,6 +355,8 @@ func retryableV4ProposalRefusal(code codes.Code, cause string) bool {
 	if code != codes.FailedPrecondition && code != codes.Unavailable {
 		return false
 	}
+	// Group zero routes proposals through the shard's dynamic wrapper.
+	cause = strings.TrimPrefix(cause, "kv: dynamic wrapped propose: ")
 	cause = strings.TrimPrefix(cause, raftengine.ErrNativeAdmissionDenied.Error()+": ")
 	switch cause {
 	case "etcd raft engine is not leader", "etcd raft leadership transfer is in progress",
@@ -494,6 +505,31 @@ func TestV4ReservationCapabilityProbe(t *testing.T) {
 	}
 }
 
+// The same leader check runs before and after committing the window.
+// The wire status alone cannot indicate which check failed.
+func TestV4ReservationLostAfterCommit(t *testing.T) {
+	const reserve = "reserve dedicated TSO window: "
+	for _, tc := range []struct {
+		name    string
+		code    codes.Code
+		message string
+	}{
+		{"canceled", codes.Canceled, reserve + "tso verify leader term: context canceled"},
+		{"deadline", codes.DeadlineExceeded, reserve + "tso verify leader term: context deadline exceeded"},
+		{"follower", codes.FailedPrecondition, reserve + kv.ErrTSONotLeader.Error()},
+		{"new term", codes.FailedPrecondition, reserve + "tso leader term changed: expected=1 current=2 state=Leader: " + kv.ErrTSONotLeader.Error()},
+		{"connection lost", codes.Unavailable, "transport is closing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := status.Error(tc.code, tc.message)
+			checkV4ReservationRefusal(t, err, false, tc.code != codes.DeadlineExceeded)
+			checkV4ReservationRefusal(t, err, true, true)
+			checkV4LostProposal(t, err)
+			checkV4LostProposal(t, errors.WithStack(status.Error(tc.code, err.Error())))
+		})
+	}
+}
+
 func TestV4ReservationLostNativeResult(t *testing.T) {
 	const reserve = "reserve dedicated TSO window: "
 	leader := kv.ErrTSONotLeader.Error() + "\n"
@@ -515,6 +551,8 @@ func TestV4ReservationLostNativeResult(t *testing.T) {
 				detail string
 			}{
 				{"revalidation", codes.FailedPrecondition, step.joined + lost},
+				{"wrapped revalidation", codes.FailedPrecondition, step.joined + "kv: dynamic wrapped propose: " + lost},
+				{"wrapped cancellation", codes.Canceled, step.stage + "kv: dynamic wrapped propose: context canceled"},
 				{"leader lost", codes.FailedPrecondition, step.joined + raftengine.ErrLeadershipLost.Error()},
 				{"canceled", codes.Canceled, step.stage + context.Canceled.Error()},
 				{"deadline", codes.DeadlineExceeded, step.stage + context.DeadlineExceeded.Error()},
@@ -523,12 +561,15 @@ func TestV4ReservationLostNativeResult(t *testing.T) {
 			} {
 				t.Run(cause.name, func(t *testing.T) {
 					refusal := status.Error(cause.code, reserve+cause.detail)
+					// The submitted entry might not be visible when the call returns.
+					checkV4ReservationRefusal(t, refusal, false, false)
+					checkV4ReservationRefusal(t, refusal, true, false)
 					checkV4LostProposal(t, refusal)
 					checkV4LostProposal(t, errors.WithStack(status.Error(cause.code, refusal.Error())))
 				})
 			}
 			// The native follower check runs before append.
-			rejected := status.Error(codes.FailedPrecondition, reserve+step.joined+"etcd raft engine is not leader")
+			rejected := status.Error(codes.FailedPrecondition, reserve+step.joined+"kv: dynamic wrapped propose: etcd raft engine is not leader")
 			checkV4ReservationRefusal(t, rejected, false, true)
 			checkV4ReservationRefusal(t, rejected, true, true)
 		})
@@ -554,9 +595,11 @@ func TestV4ReservationBeforeAppend(t *testing.T) {
 		{"invalid payload", false},
 	} {
 		t.Run(tc.cause, func(t *testing.T) {
-			err := status.Error(codes.Unavailable, prefix+tc.cause)
-			checkV4ReservationRefusal(t, err, false, tc.retry)
-			checkV4ReservationRefusal(t, err, true, tc.retry)
+			for _, wrapper := range []string{"", "kv: dynamic wrapped propose: "} {
+				err := status.Error(codes.Unavailable, prefix+wrapper+tc.cause)
+				checkV4ReservationRefusal(t, err, false, tc.retry)
+				checkV4ReservationRefusal(t, err, true, tc.retry)
+			}
 		})
 	}
 }
@@ -823,6 +866,11 @@ func newV4ReservationPeers(t *testing.T, phaseD bool, state *kv.TSOStateMachine,
 }
 
 func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
+	inspection := func(stage string) error {
+		inner := status.FromContextError(context.DeadlineExceeded).Err()
+		group := errors.Wrap(inner, "inspect prepare evidence group 1")
+		return status.Convert(errors.Wrap(errors.Wrap(group, stage), "reserve dedicated TSO window")).Err()
+	}
 	for _, tc := range []struct {
 		name       string
 		phaseD     bool
@@ -836,8 +884,8 @@ func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
 		{"cutover", false, time.Minute, 15 * time.Second, raftadmission.ErrClosed, time.Second, 2, 4 * time.Second},
 		{"peer session canceled", false, time.Minute, 15 * time.Second, status.Error(codes.Canceled, "leadership changed"), time.Second, 2, 4 * time.Second},
 		{"local session canceled", true, time.Minute, 30 * time.Second, context.Canceled, time.Second, 2, 4 * time.Second},
-		{"phase D", true, time.Minute, 30 * time.Second, status.Error(codes.DeadlineExceeded, "inspect prepare evidence"), 5 * time.Second, 2, 16 * time.Second},
-		{"phase D retry after 15 seconds", true, time.Minute, 30 * time.Second, status.Error(codes.DeadlineExceeded, "inspect prepare evidence"), 5 * time.Second, 3, 16 * time.Second},
+		{"phase D", true, time.Minute, 30 * time.Second, inspection("check phase-D protocol"), 5 * time.Second, 2, 16 * time.Second},
+		{"phase D retry after 15 seconds", true, time.Minute, 30 * time.Second, inspection("check active phase-D protocol"), 5 * time.Second, 3, 16 * time.Second},
 		{"earlier parent", true, 3 * time.Second, 3 * time.Second, raftadmission.ErrStale, 500 * time.Millisecond, 2, 2 * time.Second},
 		{"earlier cutover parent", false, 3 * time.Second, 3 * time.Second, raftadmission.ErrClosed, 500 * time.Millisecond, 2, 2 * time.Second},
 	} {

@@ -83,7 +83,9 @@ The controlled bootstrap route uses the split fixture's reservation
 entry point to check the actual request and the shared deadline during
 each call. Phase D succeeds at virtual second 16 after either two or
 three five-second inspection timeouts. With three timeouts the fourth
-call must start after second 15. Other cases cover cutover and a shorter
+call must start after second 15. The inner deadlines include group and
+allocator context at initial activation and active-term recovery.
+Other cases cover cutover and a shorter
 parent deadline without wall-clock tolerances.
 The tests also exercise wrapped local admission errors and verify
 that a later success cannot hide the first invalid reply. An omitted
@@ -112,7 +114,17 @@ change or failure of native result validation. Even a leader refusal
 on the first line can hide this loss. For all four proposal stages,
 retry only a known rejection before append. The tests apply the first
 window and offer a second valid window to detect any replay. A lost
-read barrier still permits another attempt.
+read barrier still permits another attempt. The protected group's dynamic
+proposal wrapper can also precede a native admission refusal. Match that
+prefix before testing the precise cause.
+
+The final leader check runs after the allocation commits. Its failure
+can look identical to a refusal before issuance. The split fixture issues
+one reservation at a time. If an RPC fails and the owner's allocation end
+has advanced during the call, keep the failure. Even an unrelated advance
+in that interval would make the outcome ambiguous. An allocation during
+backoff instead supplies the lower bound for the next attempt. A proposal
+with a lost receipt stays terminal even before its entry becomes visible.
 
 For an obsolete session hello, retry the local handshake only if the
 caller has published a newer generation. Sample the generation again
