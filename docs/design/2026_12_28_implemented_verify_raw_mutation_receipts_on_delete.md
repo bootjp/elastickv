@@ -24,8 +24,9 @@ rejection path when no index is available.
   and the delete. Stop on RPC failure before inspecting a response.
 - Read after deletion and check that the key is absent and that the
   response contains no stale value.
-- Limit changes to Test_value_can_be_deleted in adapter/grpc_test.go.
-  Retain the direct RawKV calls and the existing cluster fixture.
+- Retain the direct RawKV calls and the existing cluster fixture in
+  adapter/grpc_test.go. Use adapter/grpc_raw_ack_test.go to check
+  the exact index forwarded by each handler with a known receipt.
   Do not change client retries, RPC handling, wire fields or storage.
 
 ## Validation
@@ -54,3 +55,7 @@ In this single-group fixture, a later completed mutation must have a
 higher applied index. Comparing each response with the preceding one
 rejects a stale positive delete receipt as well as zero. Raft entries
 can intervene, so the test allows gaps.
+
+A timestamp also satisfies this ordering in some cases. Supply distinct
+index and HLC values to the two handlers and check the exact index
+returned by each RPC. The zero-value fixture still checks rejection.

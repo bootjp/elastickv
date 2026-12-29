@@ -10,19 +10,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A coordinator with no applied Raft index cannot prove that the mutation
-// behind a RawKV success response is visible to a later fenced read.
-type noApplyReceiptCoordinator struct{ kv.Coordinator }
-
-func (*noApplyReceiptCoordinator) Dispatch(context.Context, *kv.OperationGroup[kv.OP]) (*kv.CoordinateResponse, error) {
-	return &kv.CoordinateResponse{}, nil
+// The zero value simulates a mutation with no proof of application.
+type rawReceiptCoordinator struct {
+	kv.Coordinator
+	receipt kv.CoordinateResponse
 }
 
-func (*noApplyReceiptCoordinator) LinearizableRead(context.Context) (uint64, error) { return 1, nil }
+func (c *rawReceiptCoordinator) Dispatch(context.Context, *kv.OperationGroup[kv.OP]) (*kv.CoordinateResponse, error) {
+	receipt := c.receipt
+	return &receipt, nil
+}
 
-func (*noApplyReceiptCoordinator) Clock() *kv.HLC { return kv.NewHLC() }
+func (*rawReceiptCoordinator) LinearizableRead(context.Context) (uint64, error) { return 1, nil }
 
-func (*noApplyReceiptCoordinator) IsLeaderForKey([]byte) bool { return true }
+func (*rawReceiptCoordinator) Clock() *kv.HLC { return kv.NewHLC() }
+
+func (*rawReceiptCoordinator) IsLeaderForKey([]byte) bool { return true }
 
 func TestRawPutDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T) {
 	t.Parallel()
@@ -31,7 +34,7 @@ func TestRawPutDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	key := []byte("jepsen-grpc/raw/79")
 	require.NoError(t, st.PutAt(ctx, key, []byte("10"), 10, 0))
-	server := NewGRPCServer(st, &noApplyReceiptCoordinator{})
+	server := NewGRPCServer(st, &rawReceiptCoordinator{})
 
 	put, err := server.RawPut(ctx, &pb.RawPutRequest{Key: key, Value: []byte("11")})
 	require.Error(t, err, "a write without an applied-index receipt must not be acknowledged")
@@ -49,7 +52,7 @@ func TestRawDeleteDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	key := []byte("jepsen-grpc/raw/79")
 	require.NoError(t, st.PutAt(ctx, key, []byte("10"), 10, 0))
-	server := NewGRPCServer(st, &noApplyReceiptCoordinator{})
+	server := NewGRPCServer(st, &rawReceiptCoordinator{})
 
 	deleted, err := server.RawDelete(ctx, &pb.RawDeleteRequest{Key: key})
 	require.Error(t, err, "a delete without an applied-index receipt must not be acknowledged")
@@ -58,4 +61,27 @@ func TestRawDeleteDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T) {
 	read, err := server.RawGet(ctx, &pb.RawGetRequest{Key: key})
 	require.NoError(t, err)
 	require.Equal(t, []byte("10"), read.GetValue())
+}
+
+func TestRawMutationsReturnAppliedIndex(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	key := []byte("jepsen-grpc/raw/79")
+
+	// The Raft index and HLC timestamp are distinct fields on each receipt.
+	putReceipt := kv.CoordinateResponse{CommitIndex: 17, CommitTS: 1001}
+	putServer := NewGRPCServer(st, &rawReceiptCoordinator{receipt: putReceipt})
+	put, err := putServer.RawPut(ctx, &pb.RawPutRequest{Key: key, Value: []byte("11")})
+	require.NoError(t, err)
+	require.True(t, put.GetSuccess())
+	require.Equal(t, putReceipt.CommitIndex, put.GetCommitIndex())
+
+	deleteReceipt := kv.CoordinateResponse{CommitIndex: 23, CommitTS: 1002}
+	deleteServer := NewGRPCServer(st, &rawReceiptCoordinator{receipt: deleteReceipt})
+	deleted, err := deleteServer.RawDelete(ctx, &pb.RawDeleteRequest{Key: key})
+	require.NoError(t, err)
+	require.True(t, deleted.GetSuccess())
+	require.Equal(t, deleteReceipt.CommitIndex, deleted.GetCommitIndex())
 }
