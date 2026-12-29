@@ -1,3 +1,4 @@
+import json
 from contextlib import chdir
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -51,6 +52,13 @@ class TestLatency(unittest.TestCase):
                 api.redis_client(Barrier(1))
             self.assertIn(b"history:256", sock.sendall.call_args.args[0])
             exercise.assert_called_once()
+
+    def test_missing_rounds(self):
+        for n in (4, 6):
+            runs = (samples() * 2)[:n]
+            for pair in [(runs, samples()), (samples(), runs), (runs, runs)]:
+                with self.assertRaises(ValueError):
+                    api.compare(*pair)
 
     def test_each_api_tail_latency(self):
         for op in ("GET", "SET", "GetItem", "PutItem"):
@@ -159,12 +167,15 @@ class TestLatency(unittest.TestCase):
         dynamo = pair("PutItem", "GetItem", 5), pair("PutItem", "GetItem", 7)
         with TemporaryDirectory() as tmp, patch.object(api.subprocess, "Popen") as server, \
                 patch.object(api.http.client, "HTTPConnection") as conn, \
-                patch.object(api, "redis_client", return_value=redis), \
-                patch.object(api, "dynamo_client", return_value=dynamo):
+                patch.object(api, "redis_client", return_value=redis) as redis_call, \
+                patch.object(api, "dynamo_client", return_value=dynamo) as dynamo_call:
             server.return_value.poll.return_value = None
             server.return_value.wait.return_value = 0
             conn.return_value.getresponse.return_value.status = 200
             result = api.trial(Path("server"), Path(tmp) / "server.log")
+            barrier = redis_call.call_args.args[0]
+            self.assertIs(barrier, dynamo_call.call_args.args[0])
+            self.assertEqual(barrier.parties, 2)
             self.assertEqual(server.call_args.args[0][0], str(Path("server").resolve()))
         self.assertEqual(result, {"fresh": redis[0] | dynamo[0], "populated": redis[1] | dynamo[1]})
         base = {**result, "populated": result["populated"] | {"GetItem": [2_000_000] * api.COUNT}}
@@ -196,7 +207,7 @@ class TestLatency(unittest.TestCase):
 
             with self.subTest(regression=regression), TemporaryDirectory() as tmp, chdir(tmp), \
                     patch.dict(api.os.environ, clear=True), patch("builtins.print"), \
-                    patch.object(api.subprocess, "check_output", return_value="version"), \
+                    patch.object(api.subprocess, "check_output", side_effect=lambda args, **kw: kw.get("cwd", "go") + "-version"), \
                     patch.object(api.subprocess, "run") as build, patch.object(api, "trial", trial):
                 if regression:
                     with self.assertRaises(SystemExit) as exit:
@@ -211,6 +222,9 @@ class TestLatency(unittest.TestCase):
                     self.assertEqual(Path(args[args.index("-o") + 1]).name, side + ".server")
                 self.assertEqual(order, ["baseline", "candidate", "candidate", "baseline"] * 2
                                  + ["baseline", "candidate"])
+                versions = json.loads(Path("results/versions.json").read_text())
+                self.assertEqual(versions["baseline"], "baseline-version")
+                self.assertEqual(versions["candidate"], "candidate-version")
                 summary = Path("results/summary.md").read_text()
                 self.assertIn("### populated", summary)
                 self.assertEqual("REGRESSION" in summary, regression)

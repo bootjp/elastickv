@@ -1,3 +1,4 @@
+import json
 from contextlib import chdir
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -92,12 +93,15 @@ class RegressionTest(unittest.TestCase):
             else:
                 self.assertIn("-test.benchtime=1s", args)
                 self.assertIn("-test.benchmem", args)
+                selector, = [arg.removeprefix("-test.bench=") for arg in args if arg.startswith("-test.bench=")]
+                for workload in WORKLOADS:
+                    self.assertRegex(workload.split("/")[0], selector)
                 order.append(Path(args[0]).stem)
                 slow = regression and Path(args[0]).name == "candidate.test"
                 stdout.write(benchmark_output(200 if slow else 100))
 
         with patch.dict(wal.os.environ, clear=True), patch("builtins.print"), \
-                patch.object(wal.subprocess, "check_output", return_value="version"), \
+                patch.object(wal.subprocess, "check_output", side_effect=lambda args, **kw: kw.get("cwd", "go") + "-version"), \
                 patch.object(wal.subprocess, "run", run):
             try:
                 wal.main()
@@ -134,6 +138,9 @@ class RegressionTest(unittest.TestCase):
                     self.assertEqual(exit.exception.code, "WAL performance regression")
                 else:
                     self.run_main(passed)
+                versions = json.loads(Path("results/versions.json").read_text())
+                self.assertEqual(versions["baseline"], "baseline-version")
+                self.assertEqual(versions["candidate"], "candidate-version")
                 summary = Path("results/summary.md").read_text()
                 self.assertIn("BenchmarkAsyncWALPublishVerifiedRead", summary)
                 self.assertEqual("REGRESSION" in summary, regression)

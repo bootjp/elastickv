@@ -713,6 +713,18 @@ func benchmarkSynchronizedWALSave(b *testing.B, resume bool) {
 	}
 }
 
+// Both save variants and uncommitted verification use this fixture. Changing
+// its size requires a new benchmark name and an explicit CI baseline transition.
+func TestBenchmarkMVCCWALHistorySize(t *testing.T) {
+	history := benchmarkMVCCWALHistory()
+	require.Len(t, history, (42<<20)/4096)
+	for _, entry := range history {
+		if len(entry.Data) != 4096 {
+			t.Fatalf("benchmark history entry has %d bytes, want 4096", len(entry.Data))
+		}
+	}
+}
+
 func benchmarkMVCCWALHistory() []*raftpb.Entry {
 	const entrySize = 4 << 10
 	body := bytes.Repeat([]byte{'a'}, entrySize)
