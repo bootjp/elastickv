@@ -81,6 +81,8 @@ coincide. If the proposer delivers an apply rejection, it remains
 terminal across a term change. The native engine can also discard a
 receipt after losing leadership or admission. In that case the caller
 can only observe the error and retry the idempotent pair.
+A native denial carrying a stale handle permits a fresh admission.
+A denial alone does not.
 
 An unloaded catalog can recover. A closed arbiter or a latched fatal
 failure cannot. Stop the readiness loop when the arbiter reports

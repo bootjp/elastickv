@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -258,6 +259,7 @@ func TestV4HistoryFencesRefreshAdmission(t *testing.T) {
 		// The native engine marks a more specific error with the shared sentinel.
 		{"native follower", errors.WithStack(errors.Mark(errors.New("etcd raft engine is not leader"), raftengine.ErrNotLeader))},
 		{"temporarily closed", raftadmission.ErrClosed},
+		{"native stale handle", fmt.Errorf("%w: %w", raftengine.ErrNativeAdmissionDenied, raftadmission.ErrStale)},
 		{"revoked", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -399,6 +401,7 @@ func TestV4HistoryFencesDoNotRetryTerminalProposal(t *testing.T) {
 	}{
 		{"live cancellation", context.Canceled},
 		{"invalid payload", clusterbootstrap.ErrBootstrapAdmissionPayload},
+		{"native denial", raftengine.ErrNativeAdmissionDenied},
 		{"permanent rejection", raftengine.ErrProposalConfigurationChanged},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
