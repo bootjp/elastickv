@@ -26,32 +26,44 @@ func newV4HistoryTarget(t *testing.T, engine *raftenginetest.StubEngine) *cluste
 }
 
 func TestV4HistoryFencesWaitForCatalog(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		gate := bootstrapIngressFixture(t)
-		var proposals [][]byte
-		engine := &raftenginetest.StubEngine{ProposeFunc: func(_ context.Context, data []byte) (*raftengine.ProposalResult, error) {
-			proposals = append(proposals, data)
-			return &raftengine.ProposalResult{CommitIndex: uint64(len(proposals))}, nil
-		}}
-		rt := &clusterbootstrap.GroupRuntime{
-			GroupRuntime:    &noderuntime.GroupRuntime{Spec: noderuntime.GroupSpec{ID: 1}, Engine: engine},
-			BootstrapDomain: gate.Domain,
-		}
-		require.ErrorIs(t, enableV4HistoryFences(t.Context(), rt), raftadmission.ErrClosed)
-		require.Empty(t, proposals)
-		parent, cancel := context.WithTimeout(t.Context(), time.Second)
-		defer cancel()
-		done := make(chan error, 1)
-		start := time.Now()
-		go func() { done <- waitV4HistoryFences(parent, rt) }()
-		synctest.Wait()
-		require.Empty(t, done)
-		require.Empty(t, proposals)
-		bootstrapIngressLoadCatalog(t, gate)
-		require.NoError(t, <-done)
-		require.Equal(t, 35*time.Millisecond, time.Since(start))
-		require.Equal(t, [][]byte{kv.EncodeCommitTSFenceActivation(), kv.EncodeMigrationVersionIdentityActivation()}, proposals)
-	})
+	for _, tc := range []struct {
+		loadAt, want time.Duration
+	}{
+		{0, 35 * time.Millisecond},
+		{45 * time.Millisecond, 70 * time.Millisecond},
+		{960 * time.Millisecond, 980 * time.Millisecond},
+	} {
+		t.Run(tc.loadAt.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				gate := bootstrapIngressFixture(t)
+				var proposals [][]byte
+				engine := &raftenginetest.StubEngine{ProposeFunc: func(_ context.Context, data []byte) (*raftengine.ProposalResult, error) {
+					proposals = append(proposals, data)
+					return &raftengine.ProposalResult{CommitIndex: uint64(len(proposals))}, nil
+				}}
+				rt := &clusterbootstrap.GroupRuntime{
+					GroupRuntime:    &noderuntime.GroupRuntime{Spec: noderuntime.GroupSpec{ID: 1}, Engine: engine},
+					BootstrapDomain: gate.Domain,
+				}
+				require.ErrorIs(t, enableV4HistoryFences(t.Context(), rt), raftadmission.ErrClosed)
+				require.Empty(t, proposals)
+				parent, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				done := make(chan error, 1)
+				start := time.Now()
+				go func() { done <- waitV4HistoryFences(parent, rt) }()
+				synctest.Wait()
+				time.Sleep(tc.loadAt)
+				synctest.Wait()
+				require.Empty(t, done)
+				require.Empty(t, proposals)
+				bootstrapIngressLoadCatalog(t, gate)
+				require.NoError(t, <-done)
+				require.Equal(t, tc.want, time.Since(start))
+				require.Equal(t, [][]byte{kv.EncodeCommitTSFenceActivation(), kv.EncodeMigrationVersionIdentityActivation()}, proposals)
+			})
+		})
+	}
 }
 
 func TestV4HistoryFencesDeadlineDuringRetry(t *testing.T) {

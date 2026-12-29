@@ -67,6 +67,8 @@ The readiness loop also runs through a real admission revocation and
 recovery of the same domain. A boolean response is rejected at either
 step even though it does not implement the error interface. A recovered
 domain with an unloaded catalog must wait before its first proposal.
+The test publishes the catalog before the first retry, after a second
+refusal, and near the end of a one-second caller budget.
 A shorter caller deadline also interrupts the wait after a refusal.
 If the final response succeeds but admission expires before completion,
 repeat both steps after recovery. A permanent payload error at either
