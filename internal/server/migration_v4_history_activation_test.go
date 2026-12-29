@@ -13,6 +13,7 @@ import (
 	"github.com/bootjp/elastickv/internal/raftengine/raftenginetest"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -218,6 +219,8 @@ func TestV4HistoryFencesRefreshAdmission(t *testing.T) {
 		{"stale term", raftengine.ErrStaleAdmissionTerm},
 		{"leadership lost", raftengine.ErrLeadershipLost},
 		{"not leader", raftengine.ErrNotLeader},
+		// The native engine marks a more specific error with the shared sentinel.
+		{"native follower", errors.WithStack(errors.Mark(errors.New("etcd raft engine is not leader"), raftengine.ErrNotLeader))},
 		{"temporarily closed", raftadmission.ErrClosed},
 		{"revoked", nil},
 	} {
