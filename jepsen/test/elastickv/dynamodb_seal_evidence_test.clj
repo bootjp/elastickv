@@ -110,6 +110,13 @@
              (vec (butlast history))]]
     (is (thrown? clojure.lang.ExceptionInfo (evidence/verify h (result h) (scans [(item 0 1 2)]))))))
 
+(deftest rejects-ambiguous-identities-with-an-otherwise-valid-witness
+  ;; Omitting the indeterminate write produces a valid serial execution,
+  ;; but the shared token cannot identify which transaction became visible.
+  (let [h (events 6 (txn :info [:append 0 1]) (txn :ok [:append 0 1]))]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"^Ambiguous append identity$"
+                         (evidence/verify h (result h) (scans [(item 0 1)]))))))
+
 (deftest verifies-the-archived-layout
   (let [dir (.toFile (Files/createTempDirectory "seal-evidence" (make-array FileAttribute 0)))
         run-dir (io/file dir "run")
