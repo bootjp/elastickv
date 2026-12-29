@@ -395,6 +395,51 @@ func TestV4HistoryFencesKeepFailureOnCancellation(t *testing.T) {
 	}
 }
 
+func TestV4HistoryFencesStopOnFatalDuringProposal(t *testing.T) {
+	for i, stage := range []string{"commit timestamp fence", "migration version identity"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				engine := &raftenginetest.StubEngine{}
+				rt := newV4HistoryTarget(t, engine)
+				calls := 0
+				engine.ProposeFunc = func(ctx context.Context, _ []byte) (*raftengine.ProposalResult, error) {
+					calls++
+					if calls == i+1 {
+						rt.BootstrapDomain.Admission.LatchFatal(clusterbootstrap.ErrBootstrapAdmissionPayload)
+						require.ErrorIs(t, ctx.Err(), context.Canceled)
+						return nil, ctx.Err()
+					}
+					return &raftengine.ProposalResult{CommitIndex: uint64(calls)}, nil
+				}
+				start := time.Now()
+				err := waitV4HistoryFences(t.Context(), rt)
+				require.ErrorIs(t, err, clusterbootstrap.ErrBootstrapAdmissionPayload)
+				require.ErrorIs(t, err, context.Canceled)
+				require.ErrorContains(t, err, stage)
+				require.Equal(t, i+1, calls)
+				require.Zero(t, time.Since(start))
+			})
+		})
+	}
+}
+
+func TestV4HistoryFencesStopAfterFatal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		engine := &raftenginetest.StubEngine{ProposeFunc: func(context.Context, []byte) (*raftengine.ProposalResult, error) {
+			t.Fatal("permanently closed admission must not propose")
+			return nil, nil
+		}}
+		rt := newV4HistoryTarget(t, engine)
+		cause := clusterbootstrap.ErrBootstrapAdmissionPayload
+		rt.BootstrapDomain.Admission.LatchFatal(cause)
+		start := time.Now()
+		err := waitV4HistoryFences(t.Context(), rt)
+		require.ErrorIs(t, err, raftadmission.ErrClosed)
+		require.ErrorIs(t, err, cause, "elapsed %v", time.Since(start))
+		require.Zero(t, time.Since(start))
+	})
+}
+
 func TestV4HistoryFencesStopWhenParentCanceled(t *testing.T) {
 	parent, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -404,6 +449,9 @@ func TestV4HistoryFencesStopWhenParentCanceled(t *testing.T) {
 		cancel()
 		return nil, raftengine.ErrStaleAdmissionTerm
 	}}
-	require.ErrorIs(t, waitV4HistoryFences(parent, newV4HistoryTarget(t, engine)), context.Canceled)
+	err := waitV4HistoryFences(parent, newV4HistoryTarget(t, engine))
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, raftengine.ErrStaleAdmissionTerm)
+	require.ErrorContains(t, err, "commit timestamp fence")
 	require.Equal(t, 1, calls)
 }

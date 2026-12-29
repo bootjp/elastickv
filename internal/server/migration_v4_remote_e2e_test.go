@@ -1054,9 +1054,15 @@ func waitV4HistoryFences(parent context.Context, rt *clusterbootstrap.GroupRunti
 			raftengine.ErrLeadershipLost, raftengine.ErrNotLeader, raftengine.ErrVersionCASUnavailable) {
 			break
 		}
+		// Begin also reports ErrClosed while a catalog is still loading.
+		// RotationStatus exposes permanent closure and its latched cause.
+		if _, closed := rt.BootstrapDomain.Admission.RotationStatus(); closed != nil {
+			last = errors.Join(last, closed)
+			break
+		}
 		select {
 		case <-ctx.Done():
-		case <-time.After(35 * time.Millisecond):
+		case <-time.After(min(35*time.Millisecond, time.Until(deadline))):
 		}
 	}
 	// The retry timer may win the select just as the parent expires.

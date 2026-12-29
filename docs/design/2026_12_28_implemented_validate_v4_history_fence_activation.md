@@ -23,7 +23,7 @@ during this step. The logs do not establish the cause of that cancellation.
 - Apply the existing readiness deadline across both proposals and all
   attempts. Honor an earlier parent deadline. Retry only temporary
   admission or leader changes, with fresh admission and a bounded wait.
-  An invalid successful reply or a rejected apply is terminal. Both
+  An invalid reply or a returned apply rejection is terminal. Both
   proposals must return a non-nil result, a positive commit index and
   a nil response.
 - Keep the route publication, snapshot progress after cutover, timestamp
@@ -42,7 +42,8 @@ Run the real protected split with race detection, server tests and lint.
 Replaced the per-attempt timer with the existing 15-second readiness
 budget. Each data admission ends once, after an error or the second
 acknowledgement. A revoked admission remains distinguishable from an
-unrelated cancellation. An apply rejection cannot trigger a retry.
+unrelated cancellation. An apply rejection returned by the proposer
+cannot trigger a retry.
 
 A temporary overlay showed that the prior poll accepted an invalid
 response or a zero index at either step. The same four cases now stop
@@ -74,4 +75,11 @@ cause alongside any concurrent parent cancellation. If only the
 admission is revoked during the second proposal, a cancellation from
 that proposal must restart the pair under the same readiness deadline.
 Keep the last failed stage when cancellation and the retry timer
-coincide. An applied rejection remains terminal across a term change.
+coincide. If the proposer delivers an apply rejection, it remains
+terminal across a term change. The native engine can also discard a
+receipt after losing leadership or admission. In that case the caller
+can only observe the error and retry the idempotent pair.
+
+An unloaded catalog can recover. A closed arbiter or a latched fatal
+failure cannot. Stop the readiness loop when the arbiter reports
+permanent closure and preserve the underlying error.
