@@ -501,7 +501,7 @@ func (s *LeaderRoutedStore) AllowExactScanFallbackAfterPhysicalLimit(ctx context
 	if ok, _ := s.leaderFenceTS(ctx, start); !ok {
 		return false
 	}
-	_, ok := s.local.(physicalLimitedStore)
+	_, ok := store.AsPhysicalLimitScanner(s.local)
 	return ok
 }
 
@@ -514,16 +514,7 @@ func (s *LeaderRoutedStore) scanAtPhysicalLimit(ctx context.Context, start []byt
 	}
 	ok, fenceTS := s.leaderFenceTS(ctx, start)
 	if ok {
-		scanner, hasPhysicalLimit := s.local.(physicalLimitedStore)
-		if hasPhysicalLimit {
-			return scanPhysicalLimitLocal(ctx, scanner, start, end, visibleLimit, physicalLimit, max(ts, fenceTS), reverse)
-		}
-		if !reverse {
-			kvs, err := s.local.ScanAt(ctx, start, end, visibleLimit, max(ts, fenceTS))
-			return kvs, false, errors.WithStack(err)
-		}
-		kvs, err := s.local.ReverseScanAt(ctx, start, end, visibleLimit, max(ts, fenceTS))
-		return kvs, false, errors.WithStack(err)
+		return scanLocalPhysicalLimit(ctx, s.local, start, end, visibleLimit, physicalLimit, max(ts, fenceTS), reverse)
 	}
 	// RawScanAt cannot enforce physicalLimit, so report truncation and let
 	// callers fail closed instead of proxying an unbounded physical scan.
