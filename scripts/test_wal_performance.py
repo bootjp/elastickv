@@ -142,6 +142,10 @@ class RegressionTest(unittest.TestCase):
                     self.assertEqual(exit.exception.code, "WAL performance regression")
                 else:
                     self.run_main(passed)
+                for side in ("baseline", "candidate"):
+                    for i in range(5):
+                        raw = Path(f"results/{side}-{i}.txt").read_text()
+                        self.assertEqual(raw, benchmark_output(200 if regression and side == "candidate" else 100))
                 versions = json.loads(Path("results/versions.json").read_text())
                 self.assertEqual(versions["baseline"], "baseline-version")
                 self.assertEqual(versions["candidate"], "candidate-version")

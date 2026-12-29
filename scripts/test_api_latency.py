@@ -239,6 +239,15 @@ class TestLatency(unittest.TestCase):
                     self.assertEqual(Path(args[args.index("-o") + 1]).name, side + ".server")
                 self.assertEqual(order, ["baseline", "candidate", "candidate", "baseline"] * 2
                                  + ["baseline", "candidate"])
+                for side in ("baseline", "candidate"):
+                    for i in range(5):
+                        raw = json.loads(Path(f"results/{side}-{i}.ns.json").read_text())
+                        self.assertEqual(set(raw), {"fresh", "populated"})
+                        for phase, ops in raw.items():
+                            self.assertEqual(set(ops), {"SET", "GET", "GetItem", "PutItem"})
+                            for op, values in ops.items():
+                                slow = regression and side == "candidate" and phase == "populated" and op == "GetItem"
+                                self.assertEqual(values, [8_000_000 if slow else 2_000_000] * 500)
                 versions = json.loads(Path("results/versions.json").read_text())
                 self.assertEqual(versions["baseline"], "baseline-version")
                 self.assertEqual(versions["candidate"], "candidate-version")
