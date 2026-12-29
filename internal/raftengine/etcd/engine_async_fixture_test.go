@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
@@ -335,6 +336,57 @@ func proposeAfterStorageAdmission(ctx context.Context, engine *Engine, payload [
 			return nil, ctx.Err()
 		case <-time.After(time.Millisecond):
 		}
+	}
+}
+
+func TestProposeAfterStorageAdmissionStopsAfterHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply proposalResult
+	}{
+		{name: "leadership lost", reply: proposalResult{err: errors.WithStack(raftengine.ErrLeadershipLost)}},
+		{name: "canceled", reply: proposalResult{err: errors.WithStack(context.Canceled)}},
+		{name: "committed", reply: proposalResult{result: &raftengine.ProposalResult{CommitIndex: 11}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				engine := newPipelineAdmissionFixture(t)
+				engine.proposeCh = make(chan proposalRequest, 1)
+				engine.storagePipeline.bulkPaused.Store(true)
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				payload := []byte("single handoff")
+				done := make(chan proposalResult, 1)
+				go func() {
+					result, err := proposeAfterStorageAdmission(ctx, engine, payload)
+					done <- proposalResult{result: result, err: err}
+				}()
+
+				// Hold the real ingress gate until the caller is waiting to retry.
+				synctest.Wait()
+				require.Empty(t, done)
+				require.Empty(t, engine.proposeCh)
+				engine.storagePipeline.bulkPaused.Store(false)
+				select {
+				case req := <-engine.proposeCh:
+					require.Equal(t, payload, req.payload)
+					req.done <- tc.reply
+				case <-ctx.Done():
+					t.Fatal("proposal did not resume after admission")
+				}
+
+				// A second handoff has an unknown outcome, even after leadership loss.
+				select {
+				case got := <-done:
+					require.ErrorIs(t, got.err, tc.reply.err)
+					require.Equal(t, tc.reply.result, got.result)
+				case <-engine.proposeCh:
+					t.Fatal("retried a proposal after handoff")
+				case <-ctx.Done():
+					t.Fatal("proposal did not return its outcome")
+				}
+			})
+		})
 	}
 }
 

@@ -106,3 +106,11 @@ All 16 focused tests passed four times under the race detector. Six
 additional runs of the snapshot self-address test passed in both modes.
 The full etcd engine race suite passed 941 top-level tests and skipped
 16 power-cut or crash-child cases. Package lint reported zero issues.
+
+## Additional regression coverage
+
+The admission test holds the storage pipeline's bulk gate, waits for
+the retry and then accepts one proposal. A successful result, wrapped
+leadership loss and cancellation must each reach the caller without a
+second handoff. The route check requires distinct node IDs and a
+positive index before waiting for application on the follower.
