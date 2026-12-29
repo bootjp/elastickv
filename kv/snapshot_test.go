@@ -217,12 +217,15 @@ func TestFSMSnapshotRestoreHeaderFailure(t *testing.T) {
 			hlc := NewHLC()
 			const ceiling = int64(42)
 			hlc.SetPhysicalCeiling(ceiling)
+			before := hlc.Next()
 			readErr := errors.New("header read failed")
 			r := &flakyReader{prefix: []byte(prefix), err: readErr}
 			err := NewKvFSMWithHLC(st, hlc).Restore(r)
 			require.ErrorIs(t, err, readErr)
 			require.Zero(t, st.calls)
+			require.Equal(t, 1, r.terminalReads, "a failed peek must not be retried")
 			require.Equal(t, ceiling, hlc.PhysicalCeiling())
+			require.Equal(t, before, hlc.Current())
 		})
 	}
 }
@@ -627,13 +630,13 @@ func TestFSMSnapshotRestoreV2_PlumbsCutover(t *testing.T) {
 	require.Equal(t, []byte("vv"), val)
 }
 
-// flakyReader returns the supplied error on the first Read after returning
-// the (possibly empty) prefix. Used to drive ReadSnapshotHeader's Peek
-// down the non-EOF error path.
+// flakyReader returns the prefix, a single non-EOF error, then EOF.
+// A retry would hide the failure behind an apparent legacy snapshot.
 type flakyReader struct {
-	prefix []byte
-	err    error
-	off    int
+	prefix        []byte
+	err           error
+	off           int
+	terminalReads int
 }
 
 func (f *flakyReader) Read(p []byte) (int, error) {
@@ -642,7 +645,11 @@ func (f *flakyReader) Read(p []byte) (int, error) {
 		f.off += n
 		return n, nil
 	}
-	return 0, f.err
+	f.terminalReads++
+	if f.terminalReads == 1 {
+		return 0, f.err
+	}
+	return 0, io.EOF
 }
 
 // TestReadSnapshotHeader_NonEOFPeekErrorPropagates pins design §3.2 step 0

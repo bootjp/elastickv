@@ -72,3 +72,5 @@ store call, including binary data distinct from the shared magic.
 All prefix lengths from zero through seven reach the store. A read
 failure other than EOF, before any data or after a partial prefix,
 must instead reach the caller without a store call or clock change.
+The reader fails only once, then returns EOF. Verify there is no retry
+and that both the issued timestamp and the physical ceiling survive.
