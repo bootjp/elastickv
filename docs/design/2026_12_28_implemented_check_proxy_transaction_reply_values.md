@@ -35,7 +35,7 @@ reply must fail both tests with a real primary. Run all proxy tests
 with race detection and temporary loopback Redis instances. Check
 that the parsed reply test also runs without Redis and run lint.
 
-## Result
+## Initial results before the read-before-write cases
 
 The parsed test now checks both a status-like value and distinct
 data. The live test validates the SET status and GET value from EXEC
@@ -54,4 +54,10 @@ instances were stopped. Lint passed.
 Both original sequences end in GET. An implementation that takes the last
 EXEC result for every GET still passes them. The parsed cases now also
 read before writing and read on both sides of a write. The first value
-must remain the old bulk string. The live Redis sequence stays unchanged.
+must remain the old bulk string. A SET, GET, SET, GET case checks the
+intermediate read independently of the first and last elements. The
+live Redis sequence stays unchanged.
+
+The three parsed transaction tests, detached-session test and live Redis
+transaction passed with race detection. Forcing all GETs or just the
+noninitial GETs to read the final result failed the order check.

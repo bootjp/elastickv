@@ -126,6 +126,12 @@ func TestParsedProxyTransactionReadBeforeWrite(t *testing.T) {
 	w = &mockRespWriter{}
 	writeTxnResponse(w, [][][]byte{get, set, get}, []any{"old", "OK", "new"}, nil)
 	require.Equal(t, []any{3, "BULKSTR:old", "STR:OK", "BULKSTR:new"}, w.writes)
+
+	// A middle GET also has its own reply, independent of both ends.
+	first := [][]byte{[]byte("SET"), []byte("k"), []byte("old")}
+	w = &mockRespWriter{}
+	writeTxnResponse(w, [][][]byte{first, get, set, get}, []any{"OK", "old", "OK", "new"}, nil)
+	require.Equal(t, []any{4, "STR:OK", "BULKSTR:old", "STR:OK", "BULKSTR:new"}, w.writes)
 }
 
 func TestParsedProxyTransactionPingTypes(t *testing.T) {
