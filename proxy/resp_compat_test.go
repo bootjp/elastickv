@@ -132,6 +132,13 @@ func TestParsedProxyTransactionReadBeforeWrite(t *testing.T) {
 	w = &mockRespWriter{}
 	writeTxnResponse(w, [][][]byte{first, get, set, get}, []any{"OK", "old", "OK", "new"}, nil)
 	require.Equal(t, []any{4, "STR:OK", "BULKSTR:old", "STR:OK", "BULKSTR:new"}, w.writes)
+
+	// NX leaves the existing value untouched. The second SET has a
+	// null reply of its own, even though the first one succeeded.
+	nx := [][]byte{[]byte("SET"), []byte("k"), []byte("new"), []byte("NX")}
+	w = &mockRespWriter{}
+	writeTxnResponse(w, [][][]byte{first, get, nx, get}, []any{"OK", "old", nil, "old"}, nil)
+	require.Equal(t, []any{4, "STR:OK", "BULKSTR:old", nil, "BULKSTR:old"}, w.writes)
 }
 
 func TestParsedProxyTransactionPingTypes(t *testing.T) {

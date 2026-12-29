@@ -56,7 +56,9 @@ EXEC result for every GET still passes them. The parsed cases now also
 read before writing and read on both sides of a write. The first value
 must remain the old bulk string. A SET, GET, SET, GET case checks the
 intermediate read independently of the first and last elements. The
-live Redis sequence stays unchanged.
+live Redis sequence stays unchanged. With a conditional second SET,
+the existing key makes SET NX return null and the last GET must
+still return the original bytes. This distinguishes both SET slots.
 
 The three parsed transaction tests, detached-session test and live Redis
 transaction passed with race detection. Forcing all GETs or just the
