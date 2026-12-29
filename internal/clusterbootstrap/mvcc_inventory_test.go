@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"io/fs"
@@ -337,4 +338,42 @@ func TestMVCCInventoryLegacyImportPending(t *testing.T) {
 	require.NotNil(t, report.FSM)
 	require.True(t, report.FSM.History.UnfinishedMigration)
 	require.Contains(t, report.Blockers, "history_or_export_pending")
+}
+
+func TestMVCCInventoryOnlineControlResidue(t *testing.T) {
+	for _, kind := range []string{"empty", "frame", "receipt"} {
+		t.Run(kind, func(t *testing.T) {
+			applied := uint64(1)
+			if kind == "empty" {
+				applied = 2
+			}
+			dir := inventoryFixture(t, applied, "")
+			st, err := store.NewPebbleStore(filepath.Join(dir, BootstrapOfflineDataPath))
+			require.NoError(t, err)
+			control := testutil.RequireType[store.RaftControlMetadataStore](t, st)
+			applier := testutil.RequireType[store.RaftEntryApplier](t, st)
+			require.NoError(t, applier.ApplyRaftEntry(t.Context(), 2, func(ctx context.Context) error {
+				if kind == "empty" {
+					return nil
+				}
+				// Encode the durable online-split key, then publish through
+				// the synced Raft control API; no legacy import receipt exists.
+				key := []byte(store.RaftControlReceiptKeyPrefix + "online-split/v1/" + kind + "/")
+				key = binary.BigEndian.AppendUint64(key, 7)
+				key = binary.BigEndian.AppendUint64(key, 1)
+				return control.StageRaftControlMetadata(ctx, key, []byte(inventorySecret))
+			}))
+			require.NoError(t, st.Close())
+			report := inspectInventoryCopy(t, dir)
+			require.NotNil(t, report.FSM)
+			require.NotNil(t, report.FSM.History)
+			require.Equal(t, uint64(2), report.FSM.AppliedIndex)
+			require.Equal(t, kind != "empty", report.FSM.History.UnfinishedMigration)
+			if kind == "empty" {
+				require.Empty(t, report.Blockers)
+			} else {
+				require.Equal(t, []string{"history_or_export_pending"}, report.Blockers)
+			}
+		})
+	}
 }

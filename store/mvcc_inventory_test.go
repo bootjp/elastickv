@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"testing"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -147,6 +148,31 @@ func TestMVCCInventoryLegacyImportReceipts(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, mode == "pending", result.History.UnfinishedMigration)
+		})
+	}
+}
+
+func TestMVCCInventoryOnlineControlResidue(t *testing.T) {
+	for _, kind := range []string{"empty", "frame", "receipt"} {
+		t.Run(kind, func(t *testing.T) {
+			st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+			require.NoError(t, st.SetDurableAppliedIndex(4))
+			if kind != "empty" {
+				// A transfer row alone is pending, even after its manifest and
+				// legacy import acknowledgments have disappeared.
+				key := onlineMigrationKey(kind, 7, 1)
+				require.NoError(t, st.ApplyRaftEntry(t.Context(), 5, func(ctx context.Context) error {
+					return st.StageRaftControlMetadata(ctx, key, []byte("private transfer residue"))
+				}))
+				_, err := st.ReadRaftControlMetadata(t.Context(), key)
+				require.NoError(t, err)
+			}
+			result, err := InspectOfflineMVCC(t.Context(), st.dir, st.db, 5)
+			require.NoError(t, err)
+			require.NotNil(t, result.History)
+			require.Equal(t, kind != "empty", result.History.UnfinishedMigration)
+			require.False(t, result.History.Held)
+			require.Zero(t, result.History.PendingReclamations)
 		})
 	}
 }
