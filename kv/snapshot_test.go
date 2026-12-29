@@ -203,6 +203,10 @@ func TestFSMSnapshotRestoreSmallLegacy(t *testing.T) {
 		{"EOF", bytes.NewReader([]byte(payload)), nil},
 		{"unexpected EOF", &short, nil},
 		{"rejected", bytes.NewReader([]byte(payload)), rejected},
+		// EOF is a legacy fallback only during the header peek. A store
+		// returning either error has rejected the payload.
+		{"store EOF", bytes.NewReader([]byte(payload)), io.EOF},
+		{"store unexpected EOF", bytes.NewReader([]byte(payload)), io.ErrUnexpectedEOF},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := &legacySnapshotReceiver{MVCCStore: newSnapshotTestStore(t), reject: tc.reject}

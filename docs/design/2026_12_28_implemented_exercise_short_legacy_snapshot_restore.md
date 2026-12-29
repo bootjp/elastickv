@@ -61,6 +61,7 @@ The seven-byte handoff now covers both forms of EOF specified in
 Stage 8a. One reader returns the final bytes and ErrUnexpectedEOF
 together. A store that declines the payload after consuming it must
 also be able to return its rejection through the public Restore call.
+This includes EOF and ErrUnexpectedEOF from the store itself.
 
 The ordinary snapshot must include the V1 magic and all eight bytes
 of the zero ceiling. Restore accepts a headerless store snapshot, so
