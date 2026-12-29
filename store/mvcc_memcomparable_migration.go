@@ -124,7 +124,7 @@ func validateCleartextMigrationRow(raw, value []byte, metadata bool) error {
 		_, err := decodeOfflineEncryptionCheckpoint(value)
 		return err
 	}
-	if isPebbleWriterRegistryKey(raw) {
+	if encryption.IsRegistryKey(raw) {
 		_, err := encryption.DecodeRegistryValue(value)
 		return errors.WithStack(err)
 	}
