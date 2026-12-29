@@ -439,21 +439,24 @@ func runV4ReservationWithState(t *testing.T, parent context.Context, phaseD bool
 
 func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		phaseD    bool
-		parent    time.Duration
-		budget    time.Duration
-		transient error
+		name       string
+		phaseD     bool
+		parent     time.Duration
+		budget     time.Duration
+		transient  error
+		inspection time.Duration
+		successAt  time.Duration
 	}{
-		{"cutover", false, time.Minute, 15 * time.Second, raftadmission.ErrClosed},
-		{"phase D", true, time.Minute, 30 * time.Second, status.Error(codes.DeadlineExceeded, "inspect prepare evidence")},
-		{"earlier parent", true, 3 * time.Second, 3 * time.Second, raftadmission.ErrStale},
+		{"cutover", false, time.Minute, 15 * time.Second, raftadmission.ErrClosed, time.Second, 4 * time.Second},
+		{"phase D", true, time.Minute, 30 * time.Second, status.Error(codes.DeadlineExceeded, "inspect prepare evidence"), 5 * time.Second, 16 * time.Second},
+		{"earlier parent", true, 3 * time.Second, 3 * time.Second, raftadmission.ErrStale, 500 * time.Millisecond, 2 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				parent, cancel := context.WithTimeout(t.Context(), tc.parent)
 				defer cancel()
-				want := time.Now().Add(tc.budget)
+				start := time.Now()
+				want := start.Add(tc.budget)
 				var attempts []context.Context
 				floor, err := runV4ReservationProbe(t, parent, tc.phaseD, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
 					require.NoError(t, ctx.Err())
@@ -461,14 +464,18 @@ func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
 					require.True(t, ok)
 					require.Equal(t, want, end)
 					attempts = append(attempts, ctx)
-					if len(attempts) == 1 {
+					if len(attempts) <= 2 {
+						time.Sleep(tc.inspection)
 						return true, errors.WithStack(tc.transient)
 					}
+					time.Sleep(time.Until(start.Add(tc.successAt)))
 					return true, nil
 				})
 				require.NoError(t, err)
-				require.Len(t, attempts, 2)
+				require.Equal(t, tc.successAt, time.Since(start))
+				require.Len(t, attempts, 3)
 				require.Equal(t, attempts[0].Done(), attempts[1].Done())
+				require.Equal(t, attempts[0].Done(), attempts[2].Done())
 				require.ErrorIs(t, attempts[0].Err(), context.Canceled)
 				require.NoError(t, parent.Err())
 				if tc.phaseD {

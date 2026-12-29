@@ -80,8 +80,10 @@ or malformed success stops immediately. Validate a zero floor before
 Phase D and a positive floor after activation.
 
 The controlled bootstrap route checks the actual request and records
-the same absolute deadline on both calls. Virtual time covers cutover,
-Phase D and a shorter parent deadline without wall-clock tolerances.
+the same absolute deadline across two refusals and a successful third
+call. Phase D succeeds at virtual second 16 after two five-second
+inspection timeouts. The other cases cover cutover and a shorter parent
+deadline without wall-clock tolerances.
 The tests also exercise wrapped local admission errors and verify
 that a later success cannot hide the first invalid reply. An omitted
 count, a declined call without an error and an otherwise successful
