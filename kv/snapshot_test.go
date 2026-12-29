@@ -211,15 +211,23 @@ func TestFSMSnapshotRestoreSmallLegacy(t *testing.T) {
 
 func TestFSMSnapshotRestoreHeaderFailure(t *testing.T) {
 	t.Parallel()
-	for _, prefix := range []string{"", "EKVTHLC"} {
-		t.Run(fmt.Sprintf("after_%d_bytes", len(prefix)), func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		prefix string
+	}{
+		{"empty", ""},
+		{"partial HLC", "EKVTHLC"},
+		{"partial MVCC", "EKVMVCC"},
+		{"binary", "\x00\xff"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			st := &legacySnapshotReceiver{MVCCStore: newSnapshotTestStore(t)}
 			hlc := NewHLC()
 			const ceiling = int64(42)
 			hlc.SetPhysicalCeiling(ceiling)
 			before := hlc.Next()
 			readErr := errors.New("header read failed")
-			r := &flakyReader{prefix: []byte(prefix), err: readErr}
+			r := &flakyReader{prefix: []byte(tc.prefix), err: readErr}
 			err := NewKvFSMWithHLC(st, hlc).Restore(r)
 			require.ErrorIs(t, err, readErr)
 			require.Zero(t, st.calls)
@@ -234,7 +242,7 @@ func checkShortLegacyRestore(t *testing.T, payload []byte) {
 	t.Helper()
 	// EOF is a fallback only during the header peek. A store returning
 	// either error has rejected the payload.
-	for _, input := range []string{"EOF", "unexpected EOF"} {
+	for _, input := range []string{"EOF", "unexpected EOF", "buffered"} {
 		for _, rejection := range []struct {
 			name string
 			err  error
@@ -246,8 +254,15 @@ func checkShortLegacyRestore(t *testing.T, payload []byte) {
 		} {
 			t.Run(input+"/"+rejection.name, func(t *testing.T) {
 				var r io.Reader = bytes.NewReader(bytes.Clone(payload))
-				if input == "unexpected EOF" {
+				switch input {
+				case "unexpected EOF":
 					r = &shortLegacyReader{payload: bytes.Clone(payload)}
+				case "buffered":
+					br := bufio.NewReader(r)
+					_, err := br.Peek(len(payload))
+					require.NoError(t, err)
+					require.Equal(t, len(payload), br.Buffered())
+					r = br
 				}
 				st := &legacySnapshotReceiver{MVCCStore: newSnapshotTestStore(t), reject: rejection.err}
 				hlc := NewHLC()

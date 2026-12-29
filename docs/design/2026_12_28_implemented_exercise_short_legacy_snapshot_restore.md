@@ -74,3 +74,6 @@ failure other than EOF, before any data or after a partial prefix,
 must instead reach the caller without a store call or clock change.
 The reader fails only once, then returns EOF. Verify there is no retry
 and that both the issued timestamp and the physical ceiling survive.
+This also applies when the bytes already suggest a legacy MVCC or
+binary payload. A caller that peeks before handing over its buffered
+reader must deliver the same unread bytes to the store exactly once.
