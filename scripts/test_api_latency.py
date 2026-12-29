@@ -444,11 +444,15 @@ class TestLatency(unittest.TestCase):
             response.read.side_effect = [b"{}", b"{}", json.dumps(wrong).encode()]
             with self.assertRaisesRegex(ValueError, "primary key"):
                 api.dynamo_client(None)
+            connect.assert_called_once_with(api.HOST, 18000, timeout=10)
             create, write, read = conn.request.call_args_list
             for call, op in zip((create, write, read), ("CreateTable", "PutItem", "GetItem")):
                 method, path, body, headers = call.args
                 self.assertEqual((method, path), ("POST", "/"))
-                self.assertEqual(headers["X-Amz-Target"], "DynamoDB_20120810." + op)
+                self.assertEqual(headers, {
+                    "Content-Type": "application/x-amz-json-1.0",
+                    "X-Amz-Target": "DynamoDB_20120810." + op,
+                })
                 self.assertEqual(json.loads(body)["TableName"], "latency")
             query = json.loads(read.args[2])
             self.assertIs(query["ConsistentRead"], True)
