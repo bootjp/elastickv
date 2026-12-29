@@ -520,6 +520,33 @@ func TestV4ReservationDeadlineDuringBackoff(t *testing.T) {
 	})
 }
 
+func TestV4ReservationCanceledDuringBackoff(t *testing.T) {
+	for _, phaseD := range []bool{false, true} {
+		for _, wantCalls := range []int{1, 2} {
+			synctest.Test(t, func(t *testing.T) {
+				parent, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				calls := 0
+				var requested time.Time
+				floor, err := runV4ReservationProbe(t, parent, phaseD, func(context.Context, *pb.GetTimestampResponse) (bool, error) {
+					calls++
+					if calls == wantCalls {
+						const delay = 20 * time.Millisecond
+						requested = time.Now().Add(delay)
+						time.AfterFunc(delay, cancel)
+					}
+					return true, raftadmission.ErrStale
+				})
+				require.ErrorIs(t, err, context.Canceled)
+				require.ErrorIs(t, err, raftadmission.ErrStale)
+				require.Zero(t, floor)
+				require.Equal(t, wantCalls, calls)
+				require.Equal(t, requested, time.Now())
+			})
+		}
+	}
+}
+
 func TestV4ReservationStopsOnLostResult(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
