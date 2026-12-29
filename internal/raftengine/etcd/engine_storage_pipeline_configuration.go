@@ -21,6 +21,7 @@ const (
 )
 
 type pipelineConfigurationEnvironment struct {
+	groupID             uint64
 	fsm                 StateMachine
 	dataDir, fsmSnapDir string
 	maxWALFiles         int
