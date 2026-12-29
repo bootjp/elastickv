@@ -388,19 +388,32 @@ func TestS3BlobWriterPinAbandonedAfterQueueing(t *testing.T) {
 }
 
 func TestS3BlobWriterPinMalformedRecord(t *testing.T) {
-	h := newS3OCCReproModeHarness(t, false, true)
-	require.Equal(t, http.StatusOK, h.do(http.MethodPut, "/"+pinTestBucket, "").Code)
-	payload := []byte("uncertain")
-	pending := startPinnedBlobPut(t, h, "object", payload)
-	key := pending.upload.writerPins[0].key
-	dispatchS3ChunkRefAccountingTest(t, h, &kv.Elem[kv.OP]{Op: kv.Put, Key: key, Value: []byte("bad")})
-	require.ErrorContains(t, h.server.ExpireChunkBlobWriterPins(t.Context()), "malformed writer pin")
-	require.ErrorContains(t, pending.publish(t), "writer pin changed")
-	ref, err := h.server.ReadOrphanReference(t.Context(), sha256.Sum256(payload))
-	require.NoError(t, err)
-	require.True(t, ref.Pinned)
-	require.False(t, ref.Found)
-	require.Len(t, blobPinRows(t, h), 1)
+	for _, tc := range []struct {
+		name  string
+		value []byte
+	}{
+		{name: "short", value: []byte("bad")},
+		{name: "zero-stamp", value: make([]byte, s3BlobPinStampBytes)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newS3OCCReproModeHarness(t, false, true)
+			require.Equal(t, http.StatusOK, h.do(http.MethodPut, "/"+pinTestBucket, "").Code)
+			payload := []byte("uncertain")
+			pending := startPinnedBlobPut(t, h, "object", payload)
+			key := pending.upload.writerPins[0].key
+			dispatchS3ChunkRefAccountingTest(t, h, &kv.Elem[kv.OP]{Op: kv.Put, Key: key, Value: tc.value})
+			require.ErrorIs(t, h.server.ExpireChunkBlobWriterPins(t.Context()), errMalformedS3BlobPin)
+			require.ErrorContains(t, pending.publish(t), "writer pin changed")
+			ref, err := h.server.ReadOrphanReference(t.Context(), sha256.Sum256(payload))
+			require.NoError(t, err)
+			require.True(t, ref.Pinned)
+			require.False(t, ref.Found)
+			rows := blobPinRows(t, h)
+			require.Len(t, rows, 1)
+			require.Equal(t, key, rows[0].Key)
+			require.Equal(t, tc.value, rows[0].Value)
+		})
+	}
 }
 
 // Exercise the read-only rollback check through the gRPC read path. A
