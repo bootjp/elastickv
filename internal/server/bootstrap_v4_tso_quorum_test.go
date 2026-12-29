@@ -180,6 +180,9 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 		if err := v4ReservationContextError(ctx); err != nil {
 			return 0, err
 		}
+		// The RPC itself can advance the leader's applied floor. Sample
+		// it first so a replay cannot validate against its own fields.
+		applied := leader.state.AllocationFloor()
 		response := &pb.GetTimestampResponse{}
 		handled, err := caller.network.Startup(ctx, noderuntime.DedicatedTSORaftGroupID, leader.identity.address,
 			pb.Distribution_GetTimestamp_FullMethodName, &pb.GetTimestampRequest{Count: 1, ActivateCutover: true, ActivatePhaseD: phaseD}, response)
@@ -190,7 +193,7 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 			return 0, errors.Errorf("dedicated timestamp RPC was not handled (error %v)", err)
 		}
 		if err == nil {
-			return validateV4TimestampReservation(response, phaseD)
+			return validateV4TimestampReservation(response, phaseD, applied)
 		}
 		if !retryableV4ReservationError(err, phaseD) {
 			return 0, errors.WithStack(err)
@@ -214,11 +217,13 @@ func v4ReservationContextError(ctx context.Context) error {
 	return nil
 }
 
-func validateV4TimestampReservation(r *pb.GetTimestampResponse, phaseD bool) (uint64, error) {
+func validateV4TimestampReservation(r *pb.GetTimestampResponse, phaseD bool, applied uint64) (uint64, error) {
 	floor := r.GetPhaseDFloor()
-	if r.GetTimestamp() <= floor || r.GetTimestamp() <= r.GetPreviousAllocationFloor() || r.GetCount() != 1 || !r.GetCommittedByDedicatedTso() ||
-		!r.GetCutoverActive() || r.GetPhaseDActive() != phaseD || (floor != 0) != phaseD {
-		return 0, errors.Errorf("invalid timestamp reservation (phase D=%t): %v", phaseD, r)
+	previous := r.GetPreviousAllocationFloor()
+	if previous < max(applied, floor) || r.GetTimestamp() <= previous ||
+		r.GetCount() != 1 || !r.GetCommittedByDedicatedTso() || !r.GetCutoverActive() ||
+		r.GetPhaseDActive() != phaseD || (floor != 0) != phaseD {
+		return 0, errors.Errorf("invalid timestamp reservation (phase D=%t, applied=%d): %v", phaseD, applied, r)
 	}
 	return floor, nil
 }
@@ -355,7 +360,14 @@ func runV4ReservationProbe(t *testing.T, parent context.Context, phaseD bool,
 	call func(context.Context, *pb.GetTimestampResponse) (bool, error),
 ) (uint64, error) {
 	t.Helper()
-	leader := v4DedicatedTSOPeer{identity: &multiEnablementIdentity{address: "owner"}}
+	return runV4ReservationWithState(t, parent, phaseD, nil, call)
+}
+
+func runV4ReservationWithState(t *testing.T, parent context.Context, phaseD bool, state *kv.TSOStateMachine,
+	call func(context.Context, *pb.GetTimestampResponse) (bool, error),
+) (uint64, error) {
+	t.Helper()
+	leader := v4DedicatedTSOPeer{identity: &multiEnablementIdentity{address: "owner"}, state: state}
 	caller := v4DedicatedTSOPeer{network: &clusterbootstrap.BootstrapNetwork{}}
 	caller.network.Startup = func(ctx context.Context, group uint64, address, method string, in, out any) (bool, error) {
 		require.Equal(t, uint64(noderuntime.DedicatedTSORaftGroupID), group)
@@ -370,7 +382,7 @@ func runV4ReservationProbe(t *testing.T, parent context.Context, phaseD bool,
 		response.Timestamp, response.Count = 10, 1
 		response.CommittedByDedicatedTso, response.CutoverActive = true, true
 		if phaseD {
-			response.PhaseDActive, response.PhaseDFloor = true, 9
+			response.PhaseDActive, response.PhaseDFloor, response.PreviousAllocationFloor = true, 9, 9
 		}
 		return call(ctx, response)
 	}
@@ -443,30 +455,54 @@ func TestV4ReservationDeadlineDuringBackoff(t *testing.T) {
 }
 
 func TestV4ReservationStopsOnLostResult(t *testing.T) {
-	for _, phaseD := range []bool{false, true} {
-		synctest.Test(t, func(t *testing.T) {
-			calls := 0
-			floor, err := runV4ReservationProbe(t, t.Context(), phaseD, func(ctx context.Context, reply *pb.GetTimestampResponse) (bool, error) {
-				calls++
-				if calls > 1 {
-					return true, nil
-				}
-				_, lost := clusterbootstrap.RunBootstrapStartupControl(ctx, nil,
-					func(context.Context, any) (any, error) { return reply, nil },
-					func(original error) error {
-						require.NoError(t, original)
-						return raftadmission.ErrStale
-					})
-				require.ErrorIs(t, lost, raftadmission.ErrStale)
-				require.ErrorIs(t, lost, kv.ErrTransactionOutcomeUnknown)
-				return true, lost
-			})
-			require.Equal(t, 1, calls)
-			require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
-			require.ErrorIs(t, err, raftadmission.ErrStale)
-			require.Zero(t, floor)
+	for _, tc := range []struct {
+		name   string
+		remote bool
+	}{
+		{"caller", false},
+		{"receiver", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, phaseD := range []bool{false, true} {
+				synctest.Test(t, func(t *testing.T) {
+					checkV4LostResult(t, phaseD, tc.remote)
+				})
+			}
 		})
 	}
+}
+
+func checkV4LostResult(t *testing.T, phaseD, remote bool) {
+	t.Helper()
+	calls := 0
+	var cause error
+	floor, err := runV4ReservationProbe(t, t.Context(), phaseD, func(ctx context.Context, reply *pb.GetTimestampResponse) (bool, error) {
+		calls++
+		if calls > 1 {
+			return true, nil
+		}
+		_, lost := clusterbootstrap.RunBootstrapStartupControl(ctx, nil,
+			func(context.Context, any) (any, error) { return reply, nil },
+			func(original error) error {
+				require.NoError(t, original)
+				return raftadmission.ErrStale
+			})
+		require.ErrorIs(t, lost, raftadmission.ErrStale)
+		require.ErrorIs(t, lost, kv.ErrTransactionOutcomeUnknown)
+		cause = lost
+		if remote {
+			// gRPC preserves the status and text, but loses the Go sentinels.
+			cause = errors.WithStack(status.Convert(lost).Err())
+			require.NotErrorIs(t, cause, kv.ErrTransactionOutcomeUnknown)
+			require.NotErrorIs(t, cause, raftadmission.ErrStale)
+			require.ErrorContains(t, cause, raftadmission.ErrStale.Error())
+		}
+		return true, cause
+	})
+	require.Equal(t, 1, calls)
+	require.ErrorIs(t, err, cause)
+	require.Equal(t, codes.Unknown, status.Code(err))
+	require.Zero(t, floor)
 }
 
 // Model an earlier parent timer whose cancellation goroutine has not
@@ -556,16 +592,55 @@ func TestV4ReservationCutoverDoesNotRetryTimeout(t *testing.T) {
 	}
 }
 
+func TestV4ReservationRejectsReplayedWindow(t *testing.T) {
+	_, state, _, _ := newActiveMainTSOCutover(t)
+	applied := state.AllocationFloor()
+	require.Greater(t, applied, uint64(1))
+	for _, tc := range []struct {
+		name                string
+		previous, timestamp uint64
+		valid               bool
+	}{
+		{"replay", applied - 1, applied, false},
+		{"older window", applied - 2, applied - 1, false},
+		{"stale previous floor", applied - 1, applied + 1, false},
+		{"fresh", applied, applied + 1, true},
+		{"intervening allocation", applied + 1, applied + 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			floor, err := runV4ReservationWithState(t, t.Context(), true, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
+				calls++
+				r.PhaseDFloor = applied - 1
+				r.PreviousAllocationFloor, r.Timestamp = tc.previous, tc.timestamp
+				if calls > 1 {
+					r.PreviousAllocationFloor, r.Timestamp = applied, applied+1
+				}
+				return true, nil
+			})
+			require.Equal(t, 1, calls)
+			if tc.valid {
+				require.NoError(t, err)
+				require.Equal(t, applied-1, floor)
+				return
+			}
+			require.ErrorContains(t, err, "invalid timestamp reservation")
+			require.Zero(t, floor)
+		})
+	}
+}
+
 func TestV4ReservationStopsOnInvalidReply(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		phaseD     bool
 		invalidate func(*pb.GetTimestampResponse)
 	}{
+		{"previous below phase D", true, func(r *pb.GetTimestampResponse) { r.PreviousAllocationFloor = r.PhaseDFloor - 1 }},
 		{"equal to floor", true, func(r *pb.GetTimestampResponse) { r.Timestamp = r.PhaseDFloor }},
 		{"below floor", true, func(r *pb.GetTimestampResponse) { r.Timestamp = r.PhaseDFloor - 1 }},
 		{"missing floor", true, func(r *pb.GetTimestampResponse) { r.PhaseDFloor = 0 }},
-		{"inactive floor", false, func(r *pb.GetTimestampResponse) { r.PhaseDFloor = 1 }},
+		{"inactive floor", false, func(r *pb.GetTimestampResponse) { r.PhaseDFloor, r.PreviousAllocationFloor = 1, 1 }},
 		{"missing count", true, func(r *pb.GetTimestampResponse) { r.Count = 0 }},
 		{"zero timestamp", false, func(r *pb.GetTimestampResponse) { r.Timestamp = 0 }},
 		{"wrong count", true, func(r *pb.GetTimestampResponse) { r.Count++ }},

@@ -100,4 +100,7 @@ Check the deadline before and after each call even if the timer has yet
 to publish cancellation. A result lost at admission revalidation has an
 unknown outcome and cannot be retried as a stale refusal. Both calls
 must confirm cutover and return timestamps above the previous allocation
-and the applicable Phase D floor.
+and the applicable Phase D floor. Sample the applied allocation floor
+before issuing each RPC. After a leader change this prevents a stale
+reply from validating itself against its own earlier window. A lost
+result remains terminal when the receiver sends only its gRPC status.
