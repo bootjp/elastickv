@@ -607,24 +607,31 @@ func TestV4ReservationBeforeAppend(t *testing.T) {
 func checkV4LostProposal(t *testing.T, refusal error) {
 	t.Helper()
 	for _, phaseD := range []bool{false, true} {
-		synctest.Test(t, func(t *testing.T) {
-			state := newV4ReservationState(t, phaseD)
-			calls := 0
-			_, err := runV4ReservationWithState(t, t.Context(), phaseD, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
-				calls++
-				if calls == 1 {
-					applyV4ReservationEnd(t, state, 10)
-					return true, refusal
+		// Include a single logical tick after an existing reservation.
+		for _, window := range []struct{ before, end uint64 }{{0, 10}, {10, 11}} {
+			synctest.Test(t, func(t *testing.T) {
+				state := newV4ReservationState(t, phaseD)
+				if window.before != 0 {
+					applyV4ReservationEnd(t, state, window.before)
 				}
-				// A new, valid window would hide the first lost result.
-				r.PreviousAllocationFloor, r.Timestamp = 10, 11
-				applyV4ReservationEnd(t, state, 11)
-				return true, nil
+				calls := 0
+				floor, err := runV4ReservationWithState(t, t.Context(), phaseD, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
+					calls++
+					if calls == 1 {
+						applyV4ReservationEnd(t, state, window.end)
+						return true, refusal
+					}
+					// A new, valid window would hide the first lost result.
+					r.PreviousAllocationFloor, r.Timestamp = window.end, window.end+1
+					applyV4ReservationEnd(t, state, window.end+1)
+					return true, nil
+				})
+				require.ErrorIs(t, err, refusal)
+				require.Zero(t, floor)
+				require.Equal(t, 1, calls)
+				require.Equal(t, window.end, state.AllocationFloor())
 			})
-			require.ErrorIs(t, err, refusal)
-			require.Equal(t, 1, calls)
-			require.Equal(t, uint64(10), state.AllocationFloor())
-		})
+		}
 	}
 }
 
