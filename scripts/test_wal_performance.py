@@ -3,7 +3,7 @@ from contextlib import chdir
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import call as invocation, patch
 
 import wal_performance as wal
 
@@ -135,13 +135,19 @@ class RegressionTest(unittest.TestCase):
 
         def run(args, *, stdout=None, **kwargs):
             self.assertTrue(kwargs["check"])
+            self.assertEqual(kwargs["env"]["GOMAXPROCS"], "2")
             if args[0] == "go":
+                self.assertEqual(args[:4], ["go", "test", "-c", "-o"])
+                self.assertEqual(args[-1], "./internal/raftengine/etcd")
                 builds.append((kwargs["cwd"], Path(args[args.index("-o") + 1]).name))
                 return
+            self.assertEqual(Path(kwargs["cwd"]), Path(args[0]).stem / Path("internal/raftengine/etcd"))
+            self.assertEqual(kwargs["stderr"], wal.subprocess.STDOUT)
             if "-test.run=^TestAsyncWALReadDuringBlockedSave$" in args:
                 self.assertEqual(Path(args[0]).name, "candidate.test")
                 stdout.write(blocked_output)
             else:
+                self.assertIn("-test.run=^$", args)
                 self.assertIn("-test.benchtime=1s", args)
                 self.assertIn("-test.benchmem", args)
                 selector, = [arg.removeprefix("-test.bench=") for arg in args if arg.startswith("-test.bench=")]
@@ -153,11 +159,16 @@ class RegressionTest(unittest.TestCase):
                 stdout.write(benchmark_output(self.times[side][i] if regression else 100))
 
         with patch.dict(wal.os.environ, clear=True), patch("builtins.print"), \
-                patch.object(wal.subprocess, "check_output", side_effect=lambda args, **kw: kw.get("cwd", "go") + "-version"), \
+                patch.object(wal.subprocess, "check_output", side_effect=lambda args, **kw: kw.get("cwd", "go") + "-version\n") as version, \
                 patch.object(wal.subprocess, "run", run):
             try:
                 wal.main()
             finally:
+                self.assertEqual(version.call_args_list, [
+                    invocation(["go", "version"], text=True),
+                    invocation(["git", "rev-parse", "HEAD"], cwd="baseline", text=True),
+                    invocation(["git", "rev-parse", "HEAD"], cwd="candidate", text=True),
+                ])
                 self.assertEqual(builds, [("baseline", "baseline.test"), ("candidate", "candidate.test")])
                 if Path("results/summary.md").exists():
                     self.assertEqual(order, ["baseline", "candidate", "candidate", "baseline"] * 2
@@ -195,9 +206,11 @@ class RegressionTest(unittest.TestCase):
                         raw = Path(f"results/{side}-{i}.txt").read_text()
                         self.assertEqual(raw, benchmark_output(self.times[side][i] if regression else 100))
                 versions = json.loads(Path("results/versions.json").read_text())
+                self.assertEqual(versions["go"], "go-version")
                 self.assertEqual(versions["baseline"], "baseline-version")
                 self.assertEqual(versions["candidate"], "candidate-version")
                 summary = Path("results/summary.md").read_text()
+                self.assertIn("Base baseline-version vs candidate candidate-version", summary)
                 self.assertIn("BenchmarkAsyncWALPublishVerifiedRead", summary)
                 self.assertEqual("REGRESSION" in summary, regression)
 

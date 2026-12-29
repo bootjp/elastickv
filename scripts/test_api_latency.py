@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, BrokenBarrierError, Event
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import call as invocation, Mock, patch
 
 import api_latency as api
 
@@ -265,6 +265,21 @@ class TestLatency(unittest.TestCase):
             server.return_value.poll.return_value = None
             server.return_value.wait.return_value = 0
             conn.return_value.getresponse.return_value.status = 200
+            roots = []
+
+            def start(args, *, cwd, **kwargs):
+                root = Path(cwd).resolve()
+                self.assertNotEqual(root, Path.cwd())
+                self.assertEqual(list(root.iterdir()), [])
+                self.assertIn("--raftDataDir=data", args)
+                self.assertIn("--raftBootstrap", args)
+                self.assertIn("--healthAddress=127.0.0.1:18081", args)
+                self.assertIn("--redisAddress=127.0.0.1:16379", args)
+                self.assertIn("--dynamoAddress=127.0.0.1:18000", args)
+                roots.append(root)
+                return server.return_value
+
+            server.side_effect = start
             result = api.trial(Path("server"), Path(tmp) / "server.log")
             conn.assert_called_once_with(api.HOST, 18081, timeout=1)
             conn.return_value.request.assert_called_once_with("GET", "/readyz")
@@ -280,6 +295,8 @@ class TestLatency(unittest.TestCase):
                 api.trial(Path("server"), Path(tmp) / "failed.log")
             server.return_value.terminate.assert_called_once()
             server.return_value.wait.assert_called_once_with(timeout=10)
+            self.assertEqual(len(set(roots)), 2)
+            self.assertFalse(any(root.exists() for root in roots))
         self.assertEqual(result, {"fresh": redis[0] | dynamo[0], "populated": redis[1] | dynamo[1]})
         base = {**result, "populated": result["populated"] | {"GetItem": [2_000_000] * api.COUNT}}
         failed, report = api.compare_phases({"baseline": [base] * 5, "candidate": [result] * 5})
@@ -306,6 +323,8 @@ class TestLatency(unittest.TestCase):
 
             def trial(binary, log):
                 i = order.count(binary.stem)
+                self.assertEqual(log, Path(f"results/{binary.stem}-{i}.log").resolve())
+                self.assertEqual(binary.name, binary.stem + ".server")
                 order.append(binary.stem)
                 fresh, populated = samples()[:2]
                 if regression:
@@ -314,7 +333,7 @@ class TestLatency(unittest.TestCase):
 
             with self.subTest(regression=regression), TemporaryDirectory() as tmp, chdir(tmp), \
                     patch.dict(api.os.environ, clear=True), patch("builtins.print"), \
-                    patch.object(api.subprocess, "check_output", side_effect=lambda args, **kw: kw.get("cwd", "go") + "-version"), \
+                    patch.object(api.subprocess, "check_output", side_effect=lambda args, **kw: kw.get("cwd", "go") + "-version\n") as version, \
                     patch.object(api.subprocess, "run") as build, patch.object(api, "trial", trial):
                 if regression:
                     with self.assertRaises(SystemExit) as exit:
@@ -322,9 +341,15 @@ class TestLatency(unittest.TestCase):
                     self.assertEqual(exit.exception.code, "API latency regression")
                 else:
                     api.main()
+                self.assertEqual(version.call_args_list, [
+                    invocation(["go", "version"], text=True),
+                    invocation(["git", "rev-parse", "HEAD"], cwd="baseline", text=True),
+                    invocation(["git", "rev-parse", "HEAD"], cwd="candidate", text=True),
+                ])
                 self.assertEqual(len(build.call_args_list), 2)
                 for call, side in zip(build.call_args_list, ("baseline", "candidate")):
                     args = call.args[0]
+                    self.assertEqual(args, ["go", "build", "-o", str(Path(side + ".server").resolve()), "."])
                     self.assertTrue(call.kwargs["check"])
                     self.assertEqual(call.kwargs["cwd"], side)
                     self.assertEqual(Path(args[args.index("-o") + 1]).name, side + ".server")
@@ -341,9 +366,11 @@ class TestLatency(unittest.TestCase):
                                 ms = times[side][i] if vary else 2
                                 self.assertEqual(values, [ms * 1_000_000] * 500)
                 versions = json.loads(Path("results/versions.json").read_text())
+                self.assertEqual(versions["go"], "go-version")
                 self.assertEqual(versions["baseline"], "baseline-version")
                 self.assertEqual(versions["candidate"], "candidate-version")
                 summary = Path("results/summary.md").read_text()
+                self.assertIn("Base baseline-version vs candidate candidate-version", summary)
                 self.assertIn("### populated", summary)
                 self.assertEqual("REGRESSION" in summary, regression)
 
