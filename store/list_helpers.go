@@ -30,10 +30,6 @@ const (
 	// (default 30 s) without sacrificing read availability on hot keys.
 	MaxDeltaScanLimit = 1024
 
-	// wideColKeyLenSize is the number of bytes used to encode the user-key
-	// length as a big-endian uint32 in wide-column storage keys.
-	wideColKeyLenSize = 4
-
 	// deltaKeyTSSize is the number of bytes used for the commit-timestamp
 	// field (uint64) in wide-column delta keys.
 	deltaKeyTSSize = 8
@@ -75,10 +71,7 @@ func UnmarshalListMetaDelta(b []byte) (ListMetaDelta, error) {
 func ListMetaDeltaKey(userKey []byte, commitTS uint64, seqInTxn uint32) []byte {
 	buf := make([]byte, 0, len(ListMetaDeltaPrefix)+wideColKeyLenSize+len(userKey)+deltaKeyTSSize+deltaKeySeqSize)
 	buf = append(buf, ListMetaDeltaPrefix...)
-	var kl [4]byte
-	binary.BigEndian.PutUint32(kl[:], uint32(len(userKey))) //nolint:gosec // len is bounded by max slice size
-	buf = append(buf, kl[:]...)
-	buf = append(buf, userKey...)
+	buf = appendCollectionKey(buf, userKey)
 	var ts [8]byte
 	binary.BigEndian.PutUint64(ts[:], commitTS)
 	buf = append(buf, ts[:]...)
@@ -119,11 +112,7 @@ func ListMetaDeltaScanPrefixes(userKey []byte) [][]byte {
 func listMetaDeltaScanPrefixFor(prefix string, userKey []byte) []byte {
 	buf := make([]byte, 0, len(prefix)+wideColKeyLenSize+len(userKey))
 	buf = append(buf, prefix...)
-	var kl [4]byte
-	binary.BigEndian.PutUint32(kl[:], uint32(len(userKey))) //nolint:gosec // len is bounded by max slice size
-	buf = append(buf, kl[:]...)
-	buf = append(buf, userKey...)
-	return buf
+	return appendCollectionKey(buf, userKey)
 }
 
 // ListClaimKey builds the claim key for a list item at the given sequence number.
@@ -132,10 +121,7 @@ func ListClaimKey(userKey []byte, seq int64) []byte {
 	encodeSortableInt64(raw[:], seq)
 	buf := make([]byte, 0, len(ListClaimPrefix)+wideColKeyLenSize+len(userKey)+sortableInt64Bytes)
 	buf = append(buf, ListClaimPrefix...)
-	var kl [4]byte
-	binary.BigEndian.PutUint32(kl[:], uint32(len(userKey))) //nolint:gosec // len is bounded by max slice size
-	buf = append(buf, kl[:]...)
-	buf = append(buf, userKey...)
+	buf = appendCollectionKey(buf, userKey)
 	buf = append(buf, raw[:]...)
 	return buf
 }
@@ -144,11 +130,7 @@ func ListClaimKey(userKey []byte, seq int64) []byte {
 func ListClaimScanPrefix(userKey []byte) []byte {
 	buf := make([]byte, 0, len(ListClaimPrefix)+wideColKeyLenSize+len(userKey))
 	buf = append(buf, ListClaimPrefix...)
-	var kl [4]byte
-	binary.BigEndian.PutUint32(kl[:], uint32(len(userKey))) //nolint:gosec // len is bounded by max slice size
-	buf = append(buf, kl[:]...)
-	buf = append(buf, userKey...)
-	return buf
+	return appendCollectionKey(buf, userKey)
 }
 
 // IsListMetaDeltaKey reports whether the key is a list metadata delta key.

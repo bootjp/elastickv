@@ -74,7 +74,7 @@ func (e *Engine) refreshMVCCSenderCutoverAfterSnapshot(ctx context.Context) erro
 	if e.mvccSenderCutover.Load() == nil {
 		return nil
 	}
-	native, ok := e.persist.(*nativeRaftStorage)
+	native, ok := nativeStorageFor(e.persist)
 	if !ok || native.mvccJournal == nil {
 		return nil
 	}

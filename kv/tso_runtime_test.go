@@ -456,3 +456,87 @@ func TestDynamicTimestampAllocatorReplacesCapabilities(t *testing.T) {
 	d.store(a)
 	require.True(t, d.PhaseDRequired())
 }
+
+type errorAfterSource struct {
+	TimestampAllocator
+}
+
+func (errorAfterSource) NextAfter(context.Context, uint64) (uint64, error) {
+	return 17, context.Canceled
+}
+
+func TestDynamicTimestampAfterSourceChanges(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	bounded := &phaseDTestAllocator{next: 4}
+	d := NewDynamicTimestampAllocator(bounded)
+	ts, err := d.NextAfter(ctx, 8)
+	require.NoError(t, err)
+	require.Equal(t, uint64(9), ts)
+
+	d.store(struct{ TimestampAllocator }{bounded})
+	for _, value := range []uint64{7, 8, 9} {
+		bounded.next = value
+		ts, err = d.NextAfter(ctx, 8)
+		if value <= 8 {
+			require.ErrorIs(t, err, ErrTxnCommitTSRequired)
+			require.Zero(t, ts)
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, value, ts)
+		}
+	}
+	require.Equal(t, uint64(4), bounded.nextCalls.Load())
+	d.store(nil)
+	_, err = d.NextAfter(ctx, 8)
+	require.ErrorIs(t, err, ErrTSOAllocatorRequired)
+	d.store(bounded)
+	ts, err = d.NextAfter(ctx, 12)
+	require.NoError(t, err)
+	require.Equal(t, uint64(13), ts)
+}
+
+func TestTimestampAfterValueOnError(t *testing.T) {
+	t.Parallel()
+	source := errorAfterSource{}
+	d := NewDynamicTimestampAllocator(source)
+	ts, err := d.NextAfter(t.Context(), 8)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, err, "dynamic tso next after")
+	require.Equal(t, uint64(17), ts)
+	ts, err = nextTimestampAfterFromAllocator(t.Context(), source, 8, "test source")
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, err, "test source")
+	require.Zero(t, ts)
+}
+
+func BenchmarkTimestampAfter(b *testing.B) {
+	allocator := &phaseDTestAllocator{next: 9}
+	for _, tc := range []struct {
+		name   string
+		source TimestampAllocator
+	}{
+		{"bounded", allocator},
+		{"ordinary", struct{ TimestampAllocator }{allocator}},
+	} {
+		b.Run(tc.name+"/single", func(b *testing.B) {
+			ctx := b.Context()
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := nextTimestampAfterFromAllocator(ctx, tc.source, 8, "single"); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(tc.name+"/dynamic", func(b *testing.B) {
+			d := NewDynamicTimestampAllocator(tc.source)
+			ctx := b.Context()
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := d.NextAfter(ctx, 8); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

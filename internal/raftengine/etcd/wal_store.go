@@ -44,6 +44,13 @@ type nativeRaftStorage struct {
 	verifiedRouteState *walVerifiedRouteState
 }
 
+// Check the selected backend at each use. Installation and optional WAL
+// features have different requirements for non-native storage.
+func nativeStorageFor(persist etcdstorage.Storage) (*nativeRaftStorage, bool) {
+	native, ok := persist.(*nativeRaftStorage)
+	return native, ok
+}
+
 func newNativeRaftStorage(logger *zap.Logger, w *wal.WAL, snapDir string) *nativeRaftStorage {
 	return &nativeRaftStorage{Storage: etcdstorage.NewStorage(logger, w, snap.New(logger, snapDir)), w: w, logger: logger, snapDir: snapDir}
 }
@@ -1255,7 +1262,7 @@ func persistReadyWithRoutes(persist etcdstorage.Storage, rd etcdraft.Ready, peer
 		}
 	}
 	if routes != nil {
-		native, ok := persist.(*nativeRaftStorage)
+		native, ok := nativeStorageFor(persist)
 		if !ok {
 			return errors.New("WAL verified routes require native storage")
 		}
@@ -1273,7 +1280,7 @@ func saveReadySnapshot(persist etcdstorage.Storage, snapshot *raftpb.Snapshot, p
 	if len(peers) == 0 {
 		return errors.WithStack(persist.SaveSnap(snapshot))
 	}
-	native, ok := persist.(*nativeRaftStorage)
+	native, ok := nativeStorageFor(persist)
 	if !ok {
 		return errors.New("WAL snapshot peer inventory requires native storage")
 	}

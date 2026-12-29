@@ -166,7 +166,7 @@ func matchesProtectedLearnerPolicy(policy raftbootstrap.PolicyRecord, scope raft
 }
 
 func (f *kvFSM) verifyLearnerBaselineManifest(ctx context.Context, identity raftbootstrap.Identity, preparation raftbootstrap.Digest) error {
-	metadata, ok := f.store.(store.RaftControlMetadataStore)
+	metadata, ok := f.raftControlMetadata()
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}

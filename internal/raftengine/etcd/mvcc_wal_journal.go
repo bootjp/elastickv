@@ -13,6 +13,7 @@ import (
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/cockroachdb/errors"
+	etcdstorage "go.etcd.io/etcd/server/v3/storage"
 	raftpb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -276,16 +277,16 @@ func (j *mvccWALJournal) confirm(p mvccWALPreparation, committed mvccWALCommitte
 	return nil
 }
 
-func hasMVCCWALJournal(persist any) bool {
-	native, ok := persist.(*nativeRaftStorage)
+func hasMVCCWALJournal(persist etcdstorage.Storage) bool {
+	native, ok := nativeStorageFor(persist)
 	return ok && native.mvccJournal != nil
 }
 
 // authorizeMVCCApply compares the whole batch before executing either an
 // application or a configuration entry. Checkpoints and new WAL commits can
 // run concurrently with the apply worker, but cannot replace committed bytes.
-func authorizeMVCCApply(persist any, applied uint64, entries []*raftpb.Entry) error {
-	native, ok := persist.(*nativeRaftStorage)
+func authorizeMVCCApply(persist etcdstorage.Storage, applied uint64, entries []*raftpb.Entry) error {
+	native, ok := nativeStorageFor(persist)
 	if !ok || native.mvccJournal == nil || len(entries) == 0 {
 		return nil
 	}

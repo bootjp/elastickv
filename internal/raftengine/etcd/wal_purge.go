@@ -10,6 +10,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/etcd/client/pkg/v3/fileutil"
+	etcdstorage "go.etcd.io/etcd/server/v3/storage"
 )
 
 // walFileExt is the file extension etcd writes for every WAL segment.
@@ -83,8 +84,8 @@ func purgeOldWALFiles(walDir string, keep int) error {
 	return purgeRetainedWALFiles(walDir, keep, "")
 }
 
-func purgeWALAfterCheckpoint(persist any, walDir string, keep int) error {
-	native, ok := persist.(*nativeRaftStorage)
+func purgeWALAfterCheckpoint(persist etcdstorage.Storage, walDir string, keep int) error {
+	native, ok := nativeStorageFor(persist)
 	if !ok || native.mvccJournal == nil {
 		return purgeOldWALFiles(walDir, keep)
 	}

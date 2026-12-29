@@ -15,7 +15,7 @@ import (
 type onlineMigrationWriteContextKey struct{}
 
 func (f *kvFSM) onlineMigrationSessions(ctx context.Context) ([]store.OnlineMigrationSession, error) {
-	reader, ok := f.store.(store.MigrationTargetReadinessReader)
+	reader, ok := f.migrationReadinessReader()
 	if !ok {
 		return nil, nil
 	}
