@@ -258,10 +258,10 @@ func retryableV4ReservationError(err error, phaseD bool) bool {
 	if code == codes.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
 		return phaseD
 	}
-	if code == codes.Unknown || code == codes.FailedPrecondition {
+	if code == codes.Unknown || code == codes.FailedPrecondition || code == codes.Unavailable {
 		return retryableV4RemoteRefusal(err)
 	}
-	return code == codes.Unavailable || code == codes.Aborted || code == codes.Canceled || code == codes.ResourceExhausted
+	return code == codes.Aborted || code == codes.Canceled || code == codes.ResourceExhausted
 }
 
 // The startup transport does not carry Go error identities. Inspect the
@@ -276,6 +276,10 @@ func retryableV4RemoteRefusal(err error) bool {
 	s := remote.GRPCStatus()
 	message := strings.TrimPrefix(s.Message(), "rpc error: code = "+s.Code().String()+" desc = ")
 	switch {
+	case s.Code() == codes.Unavailable:
+		// timestampRPCError also maps a committed proposal with a missing
+		// marker to Unavailable. Retrying could conceal that invariant failure.
+		return !strings.HasSuffix(message, " proposal committed without applied marker")
 	case s.Code() == codes.Unknown:
 		return message == raftadmission.ErrClosed.Error() || message == raftadmission.ErrStale.Error()
 	case s.Code() == codes.FailedPrecondition:
@@ -334,6 +338,13 @@ func TestV4ReservationRemoteRefusals(t *testing.T) {
 		{"joined term", codes.FailedPrecondition, "reserve dedicated TSO window: tso fence leader term: tso: not leader\nleadership lost", true},
 		{"leader revalidation", codes.FailedPrecondition, "reserve dedicated TSO window: check active phase-D protocol: leader not found", true},
 		{"TSO election", codes.FailedPrecondition, "reserve dedicated TSO window: tso: not leader", true},
+		{"transport unavailable", codes.Unavailable, "transport is closing", true},
+		{"peer canceled", codes.Canceled, "leadership changed", true},
+		{"peer aborted", codes.Aborted, "retry reservation", true},
+		{"activation pending", codes.ResourceExhausted, kv.ErrTSOPhaseDActivationPending.Error(), true},
+		{"cutover marker missing", codes.Unavailable, "reserve dedicated TSO window: tso cutover proposal committed without applied marker", false},
+		{"pending marker missing", codes.Unavailable, "reserve dedicated TSO window: pending phase-D proposal committed without applied marker", false},
+		{"phase D marker missing", codes.Unavailable, "reserve dedicated TSO window: tso phase-D proposal committed without applied marker", false},
 		{"closed", codes.Unknown, "raft admission is closed", true},
 		{"revoked", codes.Unknown, "raft admission handle is stale", true},
 		{"missing gate", codes.FailedPrecondition, "reserve dedicated TSO window: tso: phase-D activation gate is required", false},
@@ -345,34 +356,35 @@ func TestV4ReservationRemoteRefusals(t *testing.T) {
 		{"secondary cause", codes.FailedPrecondition, "activation gate required\nleader not found", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, phaseD := range []bool{false, true} {
-				synctest.Test(t, func(t *testing.T) {
-					calls := 0
-					refusal := status.Error(tc.code, tc.message)
-					require.Equal(t, tc.retry, retryableV4ReservationError(refusal, phaseD))
-					// A wrapped handler can emit the inner status as the wire message.
-					wire := errors.WithStack(status.Error(tc.code, refusal.Error()))
-					floor, err := runV4ReservationProbe(t, t.Context(), phaseD, func(context.Context, *pb.GetTimestampResponse) (bool, error) {
-						calls++
-						if calls == 1 {
-							return true, wire
+			refusal := status.Error(tc.code, tc.message)
+			// A wrapped handler can emit the inner status as the wire message.
+			wrapped := errors.WithStack(status.Error(tc.code, refusal.Error()))
+			for _, wire := range []error{refusal, wrapped} {
+				for _, phaseD := range []bool{false, true} {
+					synctest.Test(t, func(t *testing.T) {
+						calls := 0
+						floor, err := runV4ReservationProbe(t, t.Context(), phaseD, func(context.Context, *pb.GetTimestampResponse) (bool, error) {
+							calls++
+							if calls == 1 {
+								return true, wire
+							}
+							return true, nil
+						})
+						if tc.retry {
+							require.NoError(t, err)
+							require.Equal(t, 2, calls)
+							if phaseD {
+								require.Equal(t, uint64(9), floor)
+							} else {
+								require.Zero(t, floor)
+							}
+							return
 						}
-						return true, nil
+						require.ErrorIs(t, err, wire)
+						require.Zero(t, floor)
+						require.Equal(t, 1, calls)
 					})
-					if tc.retry {
-						require.NoError(t, err)
-						require.Equal(t, 2, calls)
-						if phaseD {
-							require.Equal(t, uint64(9), floor)
-						} else {
-							require.Zero(t, floor)
-						}
-						return
-					}
-					require.ErrorIs(t, err, wire)
-					require.Zero(t, floor)
-					require.Equal(t, 1, calls)
-				})
+				}
 			}
 		})
 	}
@@ -456,6 +468,8 @@ func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
 		successAt  time.Duration
 	}{
 		{"cutover", false, time.Minute, 15 * time.Second, raftadmission.ErrClosed, time.Second, 4 * time.Second},
+		{"peer session canceled", false, time.Minute, 15 * time.Second, status.Error(codes.Canceled, "leadership changed"), time.Second, 4 * time.Second},
+		{"local session canceled", true, time.Minute, 30 * time.Second, context.Canceled, time.Second, 4 * time.Second},
 		{"phase D", true, time.Minute, 30 * time.Second, status.Error(codes.DeadlineExceeded, "inspect prepare evidence"), 5 * time.Second, 16 * time.Second},
 		{"earlier parent", true, 3 * time.Second, 3 * time.Second, raftadmission.ErrStale, 500 * time.Millisecond, 2 * time.Second},
 		{"earlier cutover parent", false, 3 * time.Second, 3 * time.Second, raftadmission.ErrClosed, 500 * time.Millisecond, 2 * time.Second},

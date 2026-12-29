@@ -118,3 +118,8 @@ Explicit parent cancellation also interrupts the first or a later wait,
 even when the parent has no deadline.
 Both activation steps use the ordinary version-zero window. Reject any
 physical-band metadata in their replies.
+
+Treat a committed proposal with a missing applied marker as terminal.
+The RPC layer reports this invariant failure as Unavailable for cutover,
+pending Phase D and Phase D itself. A second reservation could hide the
+missing marker. Keep ordinary transport interruptions retryable.
