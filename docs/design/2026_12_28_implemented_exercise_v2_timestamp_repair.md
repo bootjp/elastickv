@@ -61,3 +61,6 @@ A prefix deletion with no matching keys exercises the opposite order.
 The tagged marker then exceeds all remaining points and must survive.
 The full timestamps and their lower words disagree about which value
 is newer in both cases, detecting a truncated comparison.
+Check stale writes on both sides of the low-word rollover and allow
+a write starting at the latest commit. Repair must also survive the
+simulated crash in both sync and nosync Raft apply modes.

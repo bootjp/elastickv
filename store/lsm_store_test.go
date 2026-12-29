@@ -128,11 +128,18 @@ func requireStoredLastCommitTS(t *testing.T, db *pebble.DB, key []byte, want uin
 
 func TestPebbleStore_LastCommitTSRepairSurvivesCrash(t *testing.T) {
 	t.Parallel()
+	// The recovery write must be durable regardless of the Raft apply mode.
+	t.Run("sync", func(t *testing.T) { checkRepairAfterCrash(t, pebble.Sync) })
+	t.Run("nosync", func(t *testing.T) { checkRepairAfterCrash(t, pebble.NoSync) })
+}
+
+func checkRepairAfterCrash(t *testing.T, raftOpts *pebble.WriteOptions) {
+	t.Helper()
 	fs := vfs.NewCrashableMem()
 	db, err := pebble.Open("db", &pebble.Options{FS: fs})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
-	s := &pebbleStore{db: db, keys: pebbleMemComparableKeys}
+	s := &pebbleStore{db: db, keys: pebbleMemComparableKeys, fsmApplyWriteOpts: raftOpts}
 	key := s.keys.meta(metaLastCommitTSBytes)
 	// A repaired HLC must retain both the high physical bits and the logical counter.
 	const want, stale = uint64(1_700_000_000_000<<16 | 0x1235), uint64(5)
@@ -210,14 +217,20 @@ func TestPebbleStore_RebuildsStaleLastCommitTSOnOpen(t *testing.T) {
 	require.Equal(t, latest, ps.LastCommitTS())
 	reopened := reopenWithStaleLastCommitTS(t, ps)
 
-	err := reopened.ApplyMutations(ctx, []*KVPairMutation{
-		{Op: OpTypePut, Key: []byte("k"), Value: []byte("new")},
-	}, nil, latest-1, latest+1)
-	require.ErrorIs(t, err, ErrWriteConflict)
-
+	// Check an adjacent logical tick and a start before the low word wrapped.
+	mutations := []*KVPairMutation{{Op: OpTypePut, Key: []byte("k"), Value: []byte("new")}}
+	for _, start := range []uint64{latest - 1, latest - 2} {
+		err := reopened.ApplyMutations(ctx, mutations, nil, start, latest+1)
+		require.ErrorIs(t, err, ErrWriteConflict, "start=%#x", start)
+		require.Equal(t, latest, reopened.LastCommitTS())
+		val, err := reopened.GetAt(ctx, []byte("k"), latest+1)
+		require.NoError(t, err)
+		require.Equal(t, []byte("latest"), val)
+	}
+	require.NoError(t, reopened.ApplyMutations(ctx, mutations, nil, latest, latest+1))
 	val, err := reopened.GetAt(ctx, []byte("k"), latest+1)
 	require.NoError(t, err)
-	require.Equal(t, []byte("latest"), val)
+	require.Equal(t, []byte("new"), val)
 }
 
 func TestPebbleStore_RebuildLastCommitTSIgnoresWriterRegistryRows(t *testing.T) {
