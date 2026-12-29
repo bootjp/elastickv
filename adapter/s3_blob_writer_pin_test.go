@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -606,5 +607,65 @@ func BenchmarkS3BlobWriterPin(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// Fail only ticket retirement, leaving registration and queue work available.
+type rejectBlobPinExpiry struct {
+	*s3OCCReproCoordinator
+	err      error
+	attempts int
+}
+
+func (c *rejectBlobPinExpiry) Dispatch(ctx context.Context, req *kv.OperationGroup[kv.OP]) (*kv.CoordinateResponse, error) {
+	for _, elem := range req.Elems {
+		if elem.Op == kv.Del && s3keys.ValidChunkBlobPinKey(elem.Key) {
+			c.attempts++
+			return nil, c.err
+		}
+	}
+	return c.s3OCCReproCoordinator.Dispatch(ctx, req)
+}
+
+func TestS3BlobWriterPinExpiryDispatchFailure(t *testing.T) {
+	operationalErr := errors.New("pin retirement unavailable")
+	for _, tc := range []struct {
+		name        string
+		dispatchErr error
+		wantErr     error
+	}{
+		{name: "operational", dispatchErr: operationalErr, wantErr: operationalErr},
+		{name: "write-conflict", dispatchErr: store.ErrWriteConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newS3OCCReproModeHarness(t, false, true)
+			_, err := h.server.registerS3BlobWriter(t.Context(), sha256.Sum256([]byte("abandoned")))
+			require.NoError(t, err)
+			before := blobPinRows(t, h)
+			require.Len(t, before, 1)
+			h.server.clock().SetPhysicalCeiling(time.Now().Add(2 * s3keys.DefaultChunkBlobGCGracePeriod).UnixMilli())
+			local, err := store.NewChunkBlobLocalStore(h.st)
+			require.NoError(t, err)
+			sweepers, _, err := h.server.buildBlobGCWorkers([]store.ChunkBlobLocalStore{local}, h.server.clock().Next)
+			require.NoError(t, err)
+			rejected := &rejectBlobPinExpiry{s3OCCReproCoordinator: h.coord, err: tc.dispatchErr}
+			h.server.coordinator = rejected
+			for _, run := range []func(context.Context) error{h.server.ExpireChunkBlobWriterPins, sweepers[0].SweepOnce} {
+				err := run(t.Context())
+				if tc.wantErr != nil {
+					require.ErrorIs(t, err, tc.wantErr)
+				} else {
+					require.NoError(t, err, "a write conflict is retried on a later pass")
+				}
+				after := blobPinRows(t, h)
+				require.Len(t, after, 1)
+				require.Equal(t, before[0].Key, after[0].Key)
+				require.Equal(t, before[0].Value, after[0].Value)
+			}
+			require.Equal(t, 2, rejected.attempts)
+			h.server.coordinator = h.coord
+			require.NoError(t, sweepers[0].SweepOnce(t.Context()))
+			require.Empty(t, blobPinRows(t, h), "a later successful pass must retire the retained ticket")
+		})
 	}
 }
