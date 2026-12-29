@@ -53,6 +53,14 @@ class TestLatency(unittest.TestCase):
             self.assertIn(b"history:256", sock.sendall.call_args.args[0])
             exercise.assert_called_once()
 
+    def test_unsorted_baseline(self):
+        base, candidate = samples(), samples()
+        for a, b in zip(base, candidate):
+            a["GET"][:6] = [8_000_000] * 6
+            b["GET"] = [8_000_000] * 500
+        _, report = api.compare(base, candidate)
+        self.assertIn("GET | p99 | 8.000 | 8.000 | 0/5 | ok", report)
+
     def test_missing_rounds(self):
         for n in (4, 6):
             runs = (samples() * 2)[:n]
@@ -173,10 +181,18 @@ class TestLatency(unittest.TestCase):
             server.return_value.wait.return_value = 0
             conn.return_value.getresponse.return_value.status = 200
             result = api.trial(Path("server"), Path(tmp) / "server.log")
+            server.return_value.terminate.assert_called_once()
+            server.return_value.wait.assert_called_once_with(timeout=10)
             barrier = redis_call.call_args.args[0]
             self.assertIs(barrier, dynamo_call.call_args.args[0])
             self.assertEqual(barrier.parties, 2)
             self.assertEqual(server.call_args.args[0][0], str(Path("server").resolve()))
+            server.return_value.reset_mock()
+            redis_call.side_effect = ValueError("read failed")
+            with self.assertRaisesRegex(ValueError, "read failed"):
+                api.trial(Path("server"), Path(tmp) / "failed.log")
+            server.return_value.terminate.assert_called_once()
+            server.return_value.wait.assert_called_once_with(timeout=10)
         self.assertEqual(result, {"fresh": redis[0] | dynamo[0], "populated": redis[1] | dynamo[1]})
         base = {**result, "populated": result["populated"] | {"GetItem": [2_000_000] * api.COUNT}}
         failed, report = api.compare_phases({"baseline": [base] * 5, "candidate": [result] * 5})
@@ -218,6 +234,7 @@ class TestLatency(unittest.TestCase):
                 self.assertEqual(len(build.call_args_list), 2)
                 for call, side in zip(build.call_args_list, ("baseline", "candidate")):
                     args = call.args[0]
+                    self.assertTrue(call.kwargs["check"])
                     self.assertEqual(call.kwargs["cwd"], side)
                     self.assertEqual(Path(args[args.index("-o") + 1]).name, side + ".server")
                 self.assertEqual(order, ["baseline", "candidate", "candidate", "baseline"] * 2

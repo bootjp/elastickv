@@ -84,6 +84,7 @@ class RegressionTest(unittest.TestCase):
         builds = []
 
         def run(args, *, stdout=None, **kwargs):
+            self.assertTrue(kwargs["check"])
             if args[0] == "go":
                 builds.append((kwargs["cwd"], Path(args[args.index("-o") + 1]).name))
                 return
