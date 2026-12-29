@@ -77,10 +77,11 @@ type pipelineTask struct {
 // atomic-Ready debt contract, nor a bound on durable MemoryStorage or FSM memory.
 // Only the owner accesses the ledger, deferred queues and lifecycle counters.
 type engineStoragePipeline struct {
-	persist etcdstorage.Storage
-	disk    *storageWorker
-	apply   *storageWorker
-	ledger  *asyncUnstableLedger
+	observeApply func(float64)
+	persist      etcdstorage.Storage
+	disk         *storageWorker
+	apply        *storageWorker
+	ledger       *asyncUnstableLedger
 	// The owner advances this after publishing a native configuration image.
 	// Queued apply inputs compare it without reading RawNode from the actor.
 	configurationEpoch atomic.Uint64
@@ -645,7 +646,11 @@ func (p *engineStoragePipeline) applyPipelineNormalEntry(task *pipelineTask, inp
 	if err := p.refreshPipelineNormalConfiguration(task, input, refreshed); err != nil {
 		return err
 	}
+	started := time.Now()
 	receipt := executeNormalApply(*input)
+	if p.observeApply != nil {
+		p.observeApply(time.Since(started).Seconds())
+	}
 	if receipt.err != nil {
 		return receipt.err
 	}

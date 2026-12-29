@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/cockroachdb/errors"
@@ -38,14 +39,15 @@ type mvccWALPreparation struct {
 }
 
 type mvccWALJournal struct {
-	dir          string
-	certificate  mvccStartupCertificate
-	current      mvccWALRecoveryReceipt
-	log          []*raftpb.Entry
-	committed    mvccWALCommittedHash
-	pending      bool
-	introduction *mvccWALIntroduction
-	received     *mvccSnapshotGeneration
+	observeReadback func(float64)
+	dir             string
+	certificate     mvccStartupCertificate
+	current         mvccWALRecoveryReceipt
+	log             []*raftpb.Entry
+	committed       mvccWALCommittedHash
+	pending         bool
+	introduction    *mvccWALIntroduction
+	received        *mvccSnapshotGeneration
 }
 
 func (j *mvccWALJournal) tagPreparation(p mvccWALPreparation) ([32]byte, error) {
@@ -224,7 +226,11 @@ func (j *mvccWALJournal) applyPreparation(ctx context.Context, p mvccWALPreparat
 	if err := syncDir(walDir); err != nil {
 		return err
 	}
+	started := time.Now()
 	observed, retained, err := j.readSynchronizedPreparation(ctx, walDir, p)
+	if j.observeReadback != nil {
+		j.observeReadback(time.Since(started).Seconds())
+	}
 	if err != nil {
 		return err
 	}

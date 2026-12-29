@@ -1,5 +1,7 @@
 package etcd
 
+import "github.com/bootjp/elastickv/internal/monoclock"
+
 const maxReadIndexBatch = 32
 
 // A batch's first ID identifies the one Raft read context. Each member
@@ -96,6 +98,11 @@ func (e *Engine) recordReadIndexLocked(id, index uint64) {
 	if !ok || req.target != 0 {
 		return
 	}
+	now := monoclock.Now()
+	if observe := e.phases.ReadIndex; observe != nil && !req.phaseStart.IsZero() {
+		observe(now.Sub(req.phaseStart).Seconds())
+	}
+	req.phaseStart = now
 	if req.waitApplied {
 		req.target = index
 		req.batch = nil
