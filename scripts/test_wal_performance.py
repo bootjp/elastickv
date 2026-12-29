@@ -56,12 +56,15 @@ class RegressionTest(unittest.TestCase):
 
     def test_workload_isolation(self):
         for name in WORKLOADS:
-            row = sample()
-            row[name]["ns/op"] = 200
-            failed, report = wal.compare([sample()]*5, [row]*5)
-            self.assertTrue(failed)
-            self.assertEqual(report.count("REGRESSION"), 1)
-            self.assertIn(f"| {name} | ns/op | 100 | 200 | REGRESSION", report)
+            for unit in ("ns/op", "B/op", "allocs/op"):
+                with self.subTest(name=name, unit=unit):
+                    row = sample()
+                    before = row[name][unit]
+                    row[name][unit] = 200
+                    failed, report = wal.compare([sample()] * 5, [row] * 5)
+                    self.assertTrue(failed)
+                    self.assertEqual(report.count("REGRESSION"), 1)
+                    self.assertIn(f"| {name} | {unit} | {before} | 200 | REGRESSION", report)
 
     def test_required_workloads(self):
         self.assertEqual(wal.EXPECTED, WORKLOADS)

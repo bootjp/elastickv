@@ -291,12 +291,31 @@ class TestLatency(unittest.TestCase):
             api.seed_history(data.__setitem__, lambda k: "bad" if k == "history:0" else data[k])
 
     def test_dynamo_wrong_id(self):
-        def respond(conn, op, **kwargs):
-            if op == "GetItem":
-                self.assertIs(kwargs["ConsistentRead"], True)
-                return {"Item": {"id": {"S": "wrong"}, "value": {"S": "F-64" + "x"*255}}}
-        with patch.object(api, "dynamo", respond), self.assertRaisesRegex(ValueError, "primary key"):
-            api.dynamo_client(None)
+        with patch.object(api.http.client, "HTTPConnection") as connect:
+            conn = connect.return_value
+            response = conn.getresponse.return_value
+            response.status = 200
+            wrong = {"Item": {"id": {"S": "wrong"}, "value": {"S": "F-64" + "x"*255}}}
+            response.read.side_effect = [b"{}", b"{}", json.dumps(wrong).encode()]
+            with self.assertRaisesRegex(ValueError, "primary key"):
+                api.dynamo_client(None)
+            create, write, read = conn.request.call_args_list
+            for call, op in zip((create, write, read), ("CreateTable", "PutItem", "GetItem")):
+                method, path, body, headers = call.args
+                self.assertEqual((method, path), ("POST", "/"))
+                self.assertEqual(headers["X-Amz-Target"], "DynamoDB_20120810." + op)
+                self.assertEqual(json.loads(body)["TableName"], "latency")
+            query = json.loads(read.args[2])
+            self.assertIs(query["ConsistentRead"], True)
+            self.assertEqual(query["Key"]["id"], json.loads(write.args[2])["Item"]["id"])
+            conn.close.assert_called_once()
+
+    def test_dynamo_rejects_error_response(self):
+        conn = Mock()
+        conn.getresponse.return_value.status = 503
+        conn.getresponse.return_value.read.return_value = b"{}"
+        with self.assertRaises(RuntimeError):
+            api.dynamo(conn, "GetItem")
 
     def test_percentile_ranks(self):
         for p, boundary in ((50, 250), (95, 25), (99, 5)):
