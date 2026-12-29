@@ -665,12 +665,14 @@ func TestPebbleRestoreValidatesWriterRegistryRow(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		truncate  bool
+		existing  bool
 		wantErr   error
 		wantValue string
 		wantTS    uint64
 	}{
 		{name: "valid", wantValue: "incoming", wantTS: 11},
 		{name: "truncated", truncate: true, wantErr: encryption.ErrRegistryValueMalformed, wantValue: "original", wantTS: 5},
+		{name: "truncated over existing row", truncate: true, existing: true, wantErr: encryption.ErrRegistryValueMalformed, wantValue: "original", wantTS: 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -690,6 +692,20 @@ func TestPebbleRestoreValidatesWriterRegistryRow(t *testing.T) {
 
 			dst := openSSTSnapshotTestStore(t, t.TempDir())
 			require.NoError(t, dst.PutAt(ctx, userKey, []byte("original"), 5, 0))
+			if tc.existing {
+				// Use the same key but a later epoch to distinguish the
+				// destination row from both deletion and replacement.
+				registry, err := WriterRegistryFor(dst)
+				require.NoError(t, err)
+				wantRow = encryption.EncodeRegistryValue(encryption.RegistryValue{
+					FullNodeID: 2, FirstSeenLocalEpoch: 1, LastSeenLocalEpoch: 5,
+				})
+				require.NoError(t, registry.SetRegistryRow(key, wantRow))
+				before, found, err := registry.GetRegistryRow(key)
+				require.NoError(t, err)
+				require.True(t, found)
+				require.Equal(t, wantRow, before)
+			}
 			require.ErrorIs(t, dst.Restore(bytes.NewReader(raw)), tc.wantErr)
 
 			require.Equal(t, tc.wantTS, dst.LastCommitTS())

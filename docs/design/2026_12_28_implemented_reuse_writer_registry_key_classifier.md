@@ -49,3 +49,11 @@ The focused race tests passed five times. Race-enabled tests for store,
 encryption, encryptionwiring and backup passed (1,652 top-level tests and
 three skips for a subprocess helper, a power-cut test and a Windows check).
 Store lint reported zero issues.
+
+## Additional regression coverage
+
+The malformed restore runs with both an empty registry and a valid
+row at the same key. Check that the later destination epoch and all
+its encoded bytes survive the rejection. The offline decoder must
+also reject a truncated value under a nonlocal registry key after
+removing the storage tag.
