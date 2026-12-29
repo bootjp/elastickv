@@ -57,7 +57,8 @@ rejects a stale positive delete receipt as well as zero. Raft entries
 can intervene, so the test allows gaps.
 
 A timestamp also satisfies this ordering in some cases. Supply distinct
-index and HLC values to the two handlers and check the exact index
-returned by each RPC. The indexes also check for lossy conversions.
-Without an applied index the RPC must fail, even if the coordinator
-supplies a nonzero timestamp.
+index and HLC values in both orders and check the exact index returned
+by each handler. The indexes also check for lossy conversions. A missing
+receipt or a zero index leaves the outcome indeterminate, even when the
+coordinator supplies a nonzero timestamp. Check the public error detail
+used by callers to decide when to reconcile.

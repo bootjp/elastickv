@@ -10,15 +10,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The zero value simulates a mutation with no proof of application.
+// A missing receipt or a zero index cannot prove application.
 type rawReceiptCoordinator struct {
 	kv.Coordinator
-	receipt kv.CoordinateResponse
+	receipt *kv.CoordinateResponse
 }
 
 func (c *rawReceiptCoordinator) Dispatch(context.Context, *kv.OperationGroup[kv.OP]) (*kv.CoordinateResponse, error) {
-	receipt := c.receipt
-	return &receipt, nil
+	return c.receipt, nil
 }
 
 func (*rawReceiptCoordinator) LinearizableRead(context.Context) (uint64, error) { return 1, nil }
@@ -34,12 +33,13 @@ func TestRawPutDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	key := []byte("jepsen-grpc/raw/79")
 	require.NoError(t, st.PutAt(ctx, key, []byte("10"), 10, 0))
-	for _, ts := range []uint64{0, 1002} {
-		server := NewGRPCServer(st, &rawReceiptCoordinator{receipt: kv.CoordinateResponse{CommitTS: ts}})
+	for _, receipt := range []*kv.CoordinateResponse{nil, {}, {CommitTS: 1002}} {
+		server := NewGRPCServer(st, &rawReceiptCoordinator{receipt: receipt})
 
 		put, err := server.RawPut(ctx, &pb.RawPutRequest{Key: key, Value: []byte("11")})
-		require.Error(t, err, "a write without an applied-index receipt must not be acknowledged")
+		require.True(t, isIndeterminateGRPCMutation(err), "missing index with receipt %v returned %v", receipt, err)
 		require.False(t, put.GetSuccess())
+		require.Zero(t, put.GetCommitIndex())
 
 		read, err := server.RawGet(ctx, &pb.RawGetRequest{Key: key})
 		require.NoError(t, err)
@@ -55,12 +55,13 @@ func TestRawDeleteDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	key := []byte("jepsen-grpc/raw/79")
 	require.NoError(t, st.PutAt(ctx, key, []byte("10"), 10, 0))
-	for _, ts := range []uint64{0, 1002} {
-		server := NewGRPCServer(st, &rawReceiptCoordinator{receipt: kv.CoordinateResponse{CommitTS: ts}})
+	for _, receipt := range []*kv.CoordinateResponse{nil, {}, {CommitTS: 1002}} {
+		server := NewGRPCServer(st, &rawReceiptCoordinator{receipt: receipt})
 
 		deleted, err := server.RawDelete(ctx, &pb.RawDeleteRequest{Key: key})
-		require.Error(t, err, "a delete without an applied-index receipt must not be acknowledged")
+		require.True(t, isIndeterminateGRPCMutation(err), "missing index with receipt %v returned %v", receipt, err)
 		require.False(t, deleted.GetSuccess())
+		require.Zero(t, deleted.GetCommitIndex())
 
 		read, err := server.RawGet(ctx, &pb.RawGetRequest{Key: key})
 		require.NoError(t, err)
@@ -76,18 +77,23 @@ func TestRawMutationsReturnAppliedIndex(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	key := []byte("jepsen-grpc/raw/79")
 
-	// Use indexes with low bits that would be lost by narrowing or float conversion.
-	putReceipt := kv.CoordinateResponse{CommitIndex: 1<<53 + 17, CommitTS: 1001}
-	putServer := NewGRPCServer(st, &rawReceiptCoordinator{receipt: putReceipt})
-	put, err := putServer.RawPut(ctx, &pb.RawPutRequest{Key: key, Value: []byte("11")})
-	require.NoError(t, err)
-	require.True(t, put.GetSuccess())
-	require.Equal(t, putReceipt.CommitIndex, put.GetCommitIndex())
+	// Neither field orders the other. Also exercise low bits above the
+	// exact integer range of a float64 and an index without an HLC.
+	for _, receipt := range []kv.CoordinateResponse{
+		{CommitIndex: 17, CommitTS: 1<<56 + 1},
+		{CommitIndex: 1<<53 + 23, CommitTS: 1002},
+		{CommitIndex: 1, CommitTS: 0},
+	} {
+		server := NewGRPCServer(st, &rawReceiptCoordinator{receipt: &receipt})
+		want := receipt.CommitIndex
+		put, err := server.RawPut(ctx, &pb.RawPutRequest{Key: key, Value: []byte("11")})
+		require.NoError(t, err)
+		require.True(t, put.GetSuccess())
+		require.Equal(t, want, put.GetCommitIndex())
 
-	deleteReceipt := kv.CoordinateResponse{CommitIndex: 1<<53 + 23, CommitTS: 1002}
-	deleteServer := NewGRPCServer(st, &rawReceiptCoordinator{receipt: deleteReceipt})
-	deleted, err := deleteServer.RawDelete(ctx, &pb.RawDeleteRequest{Key: key})
-	require.NoError(t, err)
-	require.True(t, deleted.GetSuccess())
-	require.Equal(t, deleteReceipt.CommitIndex, deleted.GetCommitIndex())
+		deleted, err := server.RawDelete(ctx, &pb.RawDeleteRequest{Key: key})
+		require.NoError(t, err)
+		require.True(t, deleted.GetSuccess())
+		require.Equal(t, want, deleted.GetCommitIndex())
+	}
 }
