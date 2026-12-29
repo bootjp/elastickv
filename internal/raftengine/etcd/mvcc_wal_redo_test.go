@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/kv"
@@ -578,6 +580,60 @@ func TestMVCCWALSaveReadsAfterSync(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, full, j.current.Boundary)
 			require.Equal(t, full.Committed[:], j.committed.digest.Sum(nil))
+		})
+	}
+}
+
+func TestMVCCWALReadbackDuration(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		delay          time.Duration
+		cancelReadback bool
+	}{
+		{"success", 375 * time.Millisecond, false},
+		{"verification canceled", 125 * time.Millisecond, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j, storage := openMVCCWALTestJournal(t, t.TempDir())
+			t.Cleanup(func() { require.NoError(t, storage.Close()) })
+			before := j.current
+			entries := []*raftpb.Entry{testMVCCWALEntry(before.Boundary.Commit+1, before.Boundary.Term, "verify")}
+			p, err := j.prepare(t.Context(), nil, entries)
+			require.NoError(t, err)
+
+			synctest.Test(t, func(t *testing.T) {
+				// The first context check while hashing the decoded suffix is inside readback.
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				paused := &pausedMembershipRetryContext{Context: ctx, resolved: make(chan struct{}), resume: make(chan struct{})}
+				go func() {
+					select {
+					case <-paused.resolved:
+						time.Sleep(tc.delay)
+						if tc.cancelReadback {
+							cancel()
+						}
+						close(paused.resume)
+					case <-ctx.Done():
+					}
+				}()
+				var samples []float64
+				j.observeReadback = func(s float64) { samples = append(samples, s) }
+				err := j.applyPreparation(paused, p, func() error {
+					return storage.Storage.Save(nil, entries)
+				}, func() error {
+					time.Sleep(time.Second) // Sync time must stay outside the sample.
+					return storage.Storage.Sync()
+				})
+				if tc.cancelReadback {
+					require.ErrorIs(t, err, context.Canceled)
+					require.Equal(t, before, j.current)
+					require.True(t, j.pending)
+				} else {
+					require.NoError(t, err)
+				}
+				require.Equal(t, []float64{tc.delay.Seconds()}, samples)
+			})
 		})
 	}
 }

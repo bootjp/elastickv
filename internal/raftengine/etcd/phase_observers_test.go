@@ -14,19 +14,31 @@ import (
 
 func TestReadPhaseObservers(t *testing.T) {
 	e := &Engine{pendingReads: map[uint64]readRequest{}}
-	indexes, waits := 0, 0
-	e.phases.ReadIndex = func(s float64) { require.GreaterOrEqual(t, s, 0.0); indexes++ }
+	var indexes []float64
+	waits := 0
+	e.phases.ReadIndex = func(s float64) { indexes = append(indexes, s) }
 	e.phases.AppliedWait = func(s float64) { require.GreaterOrEqual(t, s, 0.0); waits++ }
 	var requests []readRequest
+	start := monoclock.Now()
 	for id := uint64(1); id <= 3; id++ {
-		requests = append(requests, readRequest{id: id, ctx: t.Context(), phaseStart: monoclock.Now().Add(-time.Second), waitApplied: id != 2, done: make(chan readResult, 1)})
+		start = start.Add(-time.Second)
+		requests = append(requests, readRequest{
+			id: id, ctx: t.Context(), phaseStart: start,
+			waitApplied: id != 2, done: make(chan readResult, 1),
+		})
 	}
 	before := monoclock.Now()
 	first := e.storeReadIndexBatch(requests)
 	e.cancelPendingRead(first)
 	e.recordReadIndex(first, 10)
 	e.recordReadIndex(3, 10)
-	require.Equal(t, 2, indexes)
+	after := monoclock.Now()
+	require.Len(t, indexes, 2)
+	// Bound each transition by actual clock readings, without a scheduling tolerance.
+	for i, req := range requests[1:] {
+		require.GreaterOrEqual(t, indexes[i], before.Sub(req.phaseStart).Seconds())
+		require.LessOrEqual(t, indexes[i], after.Sub(req.phaseStart).Seconds())
+	}
 	require.False(t, e.pendingReads[3].phaseStart.Before(before))
 	require.Len(t, requests[1].done, 1)
 	e.applied = 9

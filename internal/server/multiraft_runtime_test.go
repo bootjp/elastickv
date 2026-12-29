@@ -13,6 +13,7 @@ import (
 	"github.com/bootjp/elastickv/internal/encryptionwiring"
 	"github.com/bootjp/elastickv/internal/noderuntime"
 	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
+	"github.com/bootjp/elastickv/internal/raftengine/raftenginetest"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/monitoring"
 	"github.com/bootjp/elastickv/store"
@@ -397,14 +398,21 @@ func TestServerRaftPhaseMetrics(t *testing.T) {
 		}
 		return counts
 	}
+	engine := runtimes[0].Engine
+	raftenginetest.WaitForLeader(t, 15*time.Second, engine)
 	before := gather()
 	require.Len(t, before, 4)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	_, err = runtimes[0].Engine.LinearizableRead(ctx)
+	require.NoError(t, engine.VerifyLeader(ctx))
+	verified := gather()
+	require.Greater(t, verified["read_index"], before["read_index"])
+	require.Equal(t, before["applied_wait"], verified["applied_wait"])
+
+	_, err = engine.LinearizableRead(ctx)
 	require.NoError(t, err)
 	after := gather()
 	for _, phase := range []string{"read_index", "applied_wait"} {
-		require.Greater(t, after[phase], before[phase])
+		require.Greater(t, after[phase], verified[phase])
 	}
 }
