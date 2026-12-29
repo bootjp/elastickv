@@ -160,3 +160,48 @@ func TestTwoGroupPeerManifestAndDecision(t *testing.T) {
 	_, err = terminal.BoundRequest(peersession.RequestBinding{Group: 1}, req)
 	require.NoError(t, err)
 }
+
+func TestTimestampLookupRequestBounds(t *testing.T) {
+	t.Parallel()
+	binding := peersession.RequestBinding{Group: 1}
+	method := lookupTimestampBindingMethod(binding.Group)
+	const maxVersion = kv.TwoGroupHomeDecisionLookupVersion
+	id := peerPrepareManifest().OperationId
+	_, err := method.BoundRequest(binding, &pb.LookupTimestampBindingRequest{OperationId: id, HomeAdmissionVersion: maxVersion})
+	require.NoError(t, err)
+	_, err = method.BoundRequest(binding, &pb.LookupTimestampBindingRequest{OperationId: id, HomeAdmissionVersion: maxVersion + 1})
+	require.ErrorIs(t, err, peersession.ErrFormat)
+	_, err = method.BoundRequest(binding, &pb.LookupTimestampBindingRequest{OperationId: id[:15], HomeAdmissionVersion: maxVersion})
+	require.ErrorIs(t, err, peersession.ErrFormat)
+}
+
+func TestTwoGroupPeerReplyProgress(t *testing.T) {
+	t.Parallel()
+	const group = 1
+	const version = kv.TwoGroupPrepareEvidenceProbeVersion
+	request := peersession.Message{Group: group}
+	for _, tc := range []struct {
+		method                    peersession.Method
+		withoutIndex, withoutTerm proto.Message
+	}{
+		{proposeTwoGroupPrepareMethod(group),
+			&pb.ProposeTwoGroupPrepareResponse{LeaderTerm: 2},
+			&pb.ProposeTwoGroupPrepareResponse{CommitIndex: 3}},
+		{verifyTwoGroupPrepareMethod(group),
+			&pb.VerifyTwoGroupPrepareResponse{LeaderTerm: 2},
+			&pb.VerifyTwoGroupPrepareResponse{AppliedIndex: 3}},
+		{proposeTwoGroupTerminalMethod(group),
+			&pb.ProposeTwoGroupTerminalResponse{LeaderTerm: 2},
+			&pb.ProposeTwoGroupTerminalResponse{CommitIndex: 3}},
+		{probeTwoGroupPrepareEvidenceMethod(group),
+			&pb.ProbeTwoGroupPrepareEvidenceResponse{Version: version, GroupId: group, LeaderTerm: 2},
+			&pb.ProbeTwoGroupPrepareEvidenceResponse{Version: version, GroupId: group, AppliedIndex: 3}},
+	} {
+		t.Run(tc.method.Name, func(t *testing.T) {
+			_, err := tc.method.Reply(request, tc.withoutIndex)
+			require.ErrorIs(t, err, peersession.ErrFormat, "missing index")
+			_, err = tc.method.Reply(request, tc.withoutTerm)
+			require.ErrorIs(t, err, peersession.ErrFormat, "missing leader term")
+		})
+	}
+}
