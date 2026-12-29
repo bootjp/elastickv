@@ -114,7 +114,11 @@ class TestLatency(unittest.TestCase):
     def test_history(self):
         data = {}
         api.seed_history(data.__setitem__, data.__getitem__)
-        self.assertEqual(len(data), 512)
+        self.assertEqual(set(data), {f"history:{i}" for i in range(512)})
+        self.assertEqual(len(set(data.values())), 512)
+        for source, target in (("history:0", "history:511"), ("history:511", "history:0")):
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "Incorrect history readback"):
+                api.seed_history(data.__setitem__, lambda k: data[target if k == source else k])
         self.assertTrue(all(len(v) == 32768 for v in data.values()))
         with self.assertRaises(ValueError):
             api.seed_history(data.__setitem__, lambda key: "wrong")
@@ -315,7 +319,7 @@ class TestLatency(unittest.TestCase):
             self.assertFalse(Path("results/versions.json").exists())
 
     def test_main_exit_and_summary(self):
-        for regression in (False, True):
+        for regression in (None, "fresh", "populated"):
             order = []
 
             # Four slow pairs in order, fewer if either side is sorted or reversed.
@@ -326,10 +330,10 @@ class TestLatency(unittest.TestCase):
                 self.assertEqual(log, Path(f"results/{binary.stem}-{i}.log").resolve())
                 self.assertEqual(binary.name, binary.stem + ".server")
                 order.append(binary.stem)
-                fresh, populated = samples()[:2]
+                raw = dict(zip(("fresh", "populated"), samples()))
                 if regression:
-                    populated["GetItem"] = [times[binary.stem][i] * 1_000_000] * api.COUNT
-                return {"fresh": fresh, "populated": populated}
+                    raw[regression]["GetItem"] = [times[binary.stem][i] * 1_000_000] * api.COUNT
+                return raw
 
             with self.subTest(regression=regression), TemporaryDirectory() as tmp, chdir(tmp), \
                     patch.dict(api.os.environ, clear=True), patch("builtins.print"), \
@@ -362,7 +366,7 @@ class TestLatency(unittest.TestCase):
                         for phase, ops in raw.items():
                             self.assertEqual(set(ops), {"SET", "GET", "GetItem", "PutItem"})
                             for op, values in ops.items():
-                                vary = regression and phase == "populated" and op == "GetItem"
+                                vary = phase == regression and op == "GetItem"
                                 ms = times[side][i] if vary else 2
                                 self.assertEqual(values, [ms * 1_000_000] * 500)
                 versions = json.loads(Path("results/versions.json").read_text())
@@ -371,8 +375,12 @@ class TestLatency(unittest.TestCase):
                 self.assertEqual(versions["candidate"], "candidate-version")
                 summary = Path("results/summary.md").read_text()
                 self.assertIn("Base baseline-version vs candidate candidate-version", summary)
-                self.assertIn("### populated", summary)
-                self.assertEqual("REGRESSION" in summary, regression)
+                fresh, populated = summary.split("### fresh")[1].split("### populated")
+                for phase, table in (("fresh", fresh), ("populated", populated)):
+                    self.assertEqual(table.count("REGRESSION"), 2 if phase == regression else 0)
+                    if phase == regression:
+                        for p in (50, 95):
+                            self.assertIn(f"GetItem | p{p} | 1.000 | 4.000 | 4/5 | REGRESSION", table)
 
     def test_last_seed(self):
         data = {}
