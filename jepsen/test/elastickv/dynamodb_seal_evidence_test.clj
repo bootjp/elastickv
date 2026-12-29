@@ -51,6 +51,17 @@
       (is (= 6 (:leader-changes summary)))
       (is (= 6 (:scans summary))))))
 
+(deftest requires-at-least-six-leadership-transfers
+  (doseq [changes [5 6 7]]
+    (testing (str changes " verified leadership transfers")
+      (let [h (events changes ok)
+            verify #(evidence/verify h (result h) (scans [(item 0 1 2)]))]
+        (if (< changes 6)
+          (is (thrown? clojure.lang.ExceptionInfo (verify)))
+          (let [summary (verify)]
+            (is (true? (:valid? summary)))
+            (is (= changes (:leader-changes summary)))))))))
+
 (deftest unchanged-scans-can-still-be-wrong
   (doseq [[why rows] [["lost acknowledged append" [(item 0 1)]]
                       ["repeated token" [(item 0 1 2 2)]]
