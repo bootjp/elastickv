@@ -26,12 +26,15 @@ func TestEnginePipelineConfigurationRealPeerMetadataIODoesNotBlockOwner(t *testi
 	require.NoError(t, os.Remove(path))
 	require.NoError(t, unix.Mkfifo(path, 0o600))
 	entered, finished, publish := holdConfigurationPeerPipe(path)
+	published := false
 	t.Cleanup(func() {
 		close(publish)
 		select {
 		case err := <-finished:
-			if !errors.Is(err, context.Canceled) {
+			if published {
 				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, context.Canceled)
 			}
 		case <-time.After(5 * time.Second):
 			t.Error("peer metadata pipe writer did not join")
@@ -47,6 +50,7 @@ func TestEnginePipelineConfigurationRealPeerMetadataIODoesNotBlockOwner(t *testi
 		require.True(t, h.engine.LastQuorumAck().IsZero())
 	})
 	publish <- previous
+	published = true
 	result := asyncStorageAwait(t, h, h.propose([]byte("after-configuration")), "tail after real peer-file I/O")
 	require.NoError(t, result.err)
 	require.Equal(t, index, h.engine.currentConfigIndex())
@@ -58,10 +62,16 @@ func TestEnginePipelineConfigurationRealPeerMetadataIODoesNotBlockOwner(t *testi
 // Send the metadata only after entered reports a connection. Closing publish
 // without sending cancels the writer, even if it has already opened the FIFO.
 func holdConfigurationPeerPipe(path string) (<-chan error, <-chan error, chan<- []byte) {
+	return startConfigurationPeerPipe(func(publish <-chan []byte) (io.WriteCloser, error) {
+		return openConfigurationPeerPipe(path, publish)
+	})
+}
+
+func startConfigurationPeerPipe(open func(<-chan []byte) (io.WriteCloser, error)) (<-chan error, <-chan error, chan<- []byte) {
 	entered, finished := make(chan error, 1), make(chan error, 1)
 	publish := make(chan []byte, 1)
 	go func() {
-		writer, err := openConfigurationPeerPipe(path, publish)
+		writer, err := open(publish)
 		entered <- err
 		if err != nil {
 			finished <- err
@@ -165,6 +175,28 @@ func TestConfigurationPeerPipeCancelsAfterReaderDisconnects(t *testing.T) {
 	require.ErrorIs(t, storageLifecycleReceive(t, finished), context.Canceled)
 }
 
+func runConfigurationPeerWriter(t *testing.T, writer io.WriteCloser, payload string) error {
+	t.Helper()
+	entered, finished, publish := startConfigurationPeerPipe(func(<-chan []byte) (io.WriteCloser, error) {
+		return writer, nil
+	})
+	cancel := sync.OnceFunc(func() { close(publish) })
+	t.Cleanup(cancel)
+	require.NoError(t, storageLifecycleReceive(t, entered))
+	if payload != "" {
+		publish <- []byte(payload)
+	}
+	cancel()
+	return storageLifecycleReceive(t, finished)
+}
+
+func TestConfigurationPeerPipeReportsOpenFailure(t *testing.T) {
+	entered, finished, publish := holdConfigurationPeerPipe(peersFilePath(t.TempDir()))
+	defer close(publish)
+	require.ErrorIs(t, storageLifecycleReceive(t, entered), os.ErrNotExist)
+	require.ErrorIs(t, storageLifecycleReceive(t, finished), os.ErrNotExist)
+}
+
 func TestConfigurationPeerPipeReportsDisconnectedWrite(t *testing.T) {
 	// A named FIFO can have incidental readers. Use a private pipe so
 	// closing this reader guarantees there is no one left to receive.
@@ -172,10 +204,7 @@ func TestConfigurationPeerPipeReportsDisconnectedWrite(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = writer.Close() })
 	require.NoError(t, reader.Close())
-	publish := make(chan []byte, 1)
-	publish <- []byte("saved metadata")
-	close(publish)
-	require.ErrorIs(t, finishConfigurationPeerPipe(writer, publish), unix.EPIPE)
+	require.ErrorIs(t, runConfigurationPeerWriter(t, writer, "saved metadata"), unix.EPIPE)
 	require.ErrorIs(t, writer.Close(), os.ErrClosed)
 }
 
@@ -192,12 +221,7 @@ func (w *peerPipeCloseFailure) Close() error {
 func TestConfigurationPeerPipeReportsCloseFailure(t *testing.T) {
 	for _, payload := range []string{"", "saved metadata"} {
 		writer := &peerPipeCloseFailure{}
-		publish := make(chan []byte, 1)
-		if payload != "" {
-			publish <- []byte(payload)
-		}
-		close(publish)
-		err := finishConfigurationPeerPipe(writer, publish)
+		err := runConfigurationPeerWriter(t, writer, payload)
 		require.ErrorIs(t, err, unix.EIO)
 		require.NotErrorIs(t, err, context.Canceled)
 		require.Equal(t, 1, writer.closes)
@@ -220,12 +244,7 @@ func TestConfigurationPeerPipeClosesConnectedWriter(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, reader.Close()) })
 			t.Cleanup(func() { _ = writer.Close() })
-			publish := make(chan []byte, 1)
-			if tc.payload != "" {
-				publish <- []byte(tc.payload)
-			}
-			close(publish)
-			require.ErrorIs(t, finishConfigurationPeerPipe(writer, publish), tc.wantErr)
+			require.ErrorIs(t, runConfigurationPeerWriter(t, writer, tc.payload), tc.wantErr)
 			// Verify closure before ReadAll so a leak cannot hang this test.
 			require.ErrorIs(t, writer.Close(), os.ErrClosed)
 			got, err := io.ReadAll(reader)

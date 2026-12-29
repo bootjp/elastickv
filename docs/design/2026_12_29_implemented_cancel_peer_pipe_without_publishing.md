@@ -65,4 +65,6 @@ exclusive control of each reader. They check descriptor closure
 before reading to EOF and exercise the same post-open function as
 the FIFO. A writer that returns EIO on close checks that both paths
 close exactly once and report the failure. The engine cases retain
-the named FIFO and the real peer-file reader.
+the named FIFO and the real peer-file reader. All writer cases check
+the result received over the completion channel. After sending the
+metadata, the engine fixture requires successful completion.
