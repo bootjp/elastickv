@@ -541,6 +541,8 @@ func TestMVCCWALSaveReadsAfterSync(t *testing.T) {
 			state := &raftpb.HardState{Term: proto.Uint64(before.Term + 1), Commit: proto.Uint64(index)}
 			syncFailure := errors.New("injected WAL sync failure")
 			writeCalled := false
+			observations := 0
+			j.observeReadback = func(float64) { observations++ }
 			err := j.save(state, nil, func(*raftpb.HardState, []*raftpb.Entry) error {
 				require.FileExists(t, filepath.Join(j.dir, mvccWALPrepareFile))
 				writeCalled = true
@@ -557,6 +559,7 @@ func TestMVCCWALSaveReadsAfterSync(t *testing.T) {
 				return storage.Storage.Sync()
 			})
 			if syncFails {
+				require.Zero(t, observations)
 				require.ErrorIs(t, err, syncFailure)
 				require.Equal(t, receipt, j.current)
 				require.FileExists(t, filepath.Join(j.dir, mvccWALPrepareFile))
@@ -567,6 +570,7 @@ func TestMVCCWALSaveReadsAfterSync(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
+			require.Equal(t, 1, observations)
 			require.Equal(t, state.GetTerm(), j.current.Boundary.Term)
 			require.NoFileExists(t, filepath.Join(j.dir, mvccWALPrepareFile))
 			require.Equal(t, committed.boundary.Committed[:], committed.digest.Sum(nil))
@@ -601,6 +605,8 @@ func TestMVCCWALSaveRejectsChangedPreviousPadding(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, storage.Close()) })
 	before := j.current
 	state := &raftpb.HardState{Term: proto.Uint64(before.Boundary.Term + 1), Commit: proto.Uint64(before.Boundary.Commit)}
+	observations := 0
+	j.observeReadback = func(float64) { observations++ }
 	err := j.save(state, nil, storage.Storage.Save, func() error {
 		path := filepath.Join(j.dir, walDirName, before.Boundary.FirstSegment)
 		file, err := os.OpenFile(path, os.O_RDWR, 0)
@@ -616,6 +622,7 @@ func TestMVCCWALSaveRejectsChangedPreviousPadding(t *testing.T) {
 		require.NoError(t, err)
 		return storage.Storage.Sync()
 	})
+	require.Equal(t, 1, observations)
 	require.ErrorContains(t, err, "previous WAL bytes differ")
 	require.Equal(t, before, j.current)
 	require.True(t, j.pending)

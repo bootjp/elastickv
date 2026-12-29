@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
@@ -13,6 +14,7 @@ import (
 	"github.com/bootjp/elastickv/internal/noderuntime"
 	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/monitoring"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
@@ -364,4 +366,45 @@ func TestBuildShardGroupsWithEtcdEngineRestartsAcrossGroups(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
+}
+
+func TestServerRaftPhaseMetrics(t *testing.T) {
+	const addr = "127.0.0.1:17001"
+	registry := monitoring.NewRegistry("n1", addr)
+	factory, err := newRaftFactory(noderuntime.RaftEngineEtcd, registry)
+	require.NoError(t, err)
+	groups := []noderuntime.GroupSpec{{ID: 1, Address: addr}}
+	runtimes, _, err := buildShardGroups("n1", t.TempDir(), groups, false, true, noderuntime.BootstrapConfig{}, factory, nil, kv.NewHLC(), nil, nil, nil, "", encryptionwiring.WriteWiring{}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { closeRaftGroupRuntimes(runtimes) })
+	gather := func() map[string]uint64 {
+		families, err := registry.Gatherer().Gather()
+		require.NoError(t, err)
+		counts := map[string]uint64{}
+		for _, family := range families {
+			if family.GetName() != "elastickv_raft_phase_duration_seconds" {
+				continue
+			}
+			for _, metric := range family.GetMetric() {
+				labels := map[string]string{}
+				for _, l := range metric.GetLabel() {
+					labels[l.GetName()] = l.GetValue()
+				}
+				require.Equal(t, "n1", labels["node_id"])
+				require.Equal(t, addr, labels["node_address"])
+				counts[labels["phase"]] = metric.GetHistogram().GetSampleCount()
+			}
+		}
+		return counts
+	}
+	before := gather()
+	require.Len(t, before, 4)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	_, err = runtimes[0].Engine.LinearizableRead(ctx)
+	require.NoError(t, err)
+	after := gather()
+	for _, phase := range []string{"read_index", "applied_wait"} {
+		require.Greater(t, after[phase], before[phase])
+	}
 }

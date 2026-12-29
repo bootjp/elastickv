@@ -491,6 +491,9 @@ func (e *Engine) handlePipelineReadStates(states []etcdraft.ReadState) {
 			// Do not reinsert a request removed by concurrent cancellation.
 			e.pending.Lock()
 			if req, found := e.pendingReads[id]; found {
+				if req.target == 0 {
+					e.observeReadIndex(&req)
+				}
 				req.target, req.waitApplied = state.Index, true
 				e.pendingReads[id] = req
 			}

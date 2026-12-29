@@ -98,11 +98,7 @@ func (e *Engine) recordReadIndexLocked(id, index uint64) {
 	if !ok || req.target != 0 {
 		return
 	}
-	now := monoclock.Now()
-	if observe := e.phases.ReadIndex; observe != nil && !req.phaseStart.IsZero() {
-		observe(now.Sub(req.phaseStart).Seconds())
-	}
-	req.phaseStart = now
+	e.observeReadIndex(&req)
 	if req.waitApplied {
 		req.target = index
 		req.batch = nil
@@ -111,4 +107,17 @@ func (e *Engine) recordReadIndexLocked(id, index uint64) {
 	}
 	delete(e.pendingReads, id)
 	req.done <- readResult{index: index}
+}
+
+func observeReadPhase(observe func(float64), start, end monoclock.Instant) {
+	if observe != nil && !start.IsZero() && !end.IsZero() && !end.Before(start) {
+		observe(end.Sub(start).Seconds())
+	}
+}
+
+// Both ordinary and pipeline reads transition at the first ReadState.
+func (e *Engine) observeReadIndex(req *readRequest) {
+	now := monoclock.Now()
+	observeReadPhase(e.phases.ReadIndex, req.phaseStart, now)
+	req.phaseStart = now
 }

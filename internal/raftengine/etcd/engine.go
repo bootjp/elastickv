@@ -4937,9 +4937,7 @@ func (e *Engine) resolveReadyReads() {
 		return
 	}
 	for _, req := range e.readyReads(e.applied) {
-		if observe := e.phases.AppliedWait; observe != nil && !req.phaseStart.IsZero() {
-			observe(monoclock.Now().Sub(req.phaseStart).Seconds())
-		}
+		observeReadPhase(e.phases.AppliedWait, req.phaseStart, monoclock.Now())
 		if e.storagePipeline != nil {
 			e.storagePipeline.publishVerifiedRead(req)
 			continue
