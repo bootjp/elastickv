@@ -13,7 +13,7 @@ import (
 )
 
 func (f *kvFSM) ProtectedLearnerPolicy(ctx context.Context, applied uint64) (raftbootstrap.PolicyRecord, error) {
-	metadata, ok := f.learnerMetadata()
+	metadata, ok := f.raftControlMetadata()
 	if !ok {
 		return raftbootstrap.PolicyRecord{}, errors.WithStack(store.ErrNotSupported)
 	}
@@ -49,7 +49,7 @@ func (f *kvFSM) VerifyProtectedLearnerReservation(ctx context.Context, applied r
 	if applied.Index != change.ID.ReserveIndex || applied.Term == 0 {
 		return errors.WithStack(ErrGuardedBootstrapReceiptConflict)
 	}
-	metadata, ok := f.learnerMetadata()
+	metadata, ok := f.raftControlMetadata()
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}
@@ -76,7 +76,7 @@ func (f *kvFSM) VerifyProtectedLearnerSnapshotReservation(ctx context.Context, s
 	if change.ID.ReserveIndex == 0 || change.ID.ReserveIndex > snapshotIndex {
 		return errors.WithStack(ErrGuardedBootstrapReceiptConflict)
 	}
-	metadata, ok := f.learnerMetadata()
+	metadata, ok := f.raftControlMetadata()
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}
@@ -107,7 +107,7 @@ func matchesProtectedLearnerReservationReceipt(receipt raftbootstrap.GuardedRece
 }
 
 func (f *kvFSM) stageProtectedLearnerPolicy(ctx context.Context, policy raftbootstrap.PolicyRecord) error {
-	metadata, ok := f.learnerMetadata()
+	metadata, ok := f.raftControlMetadata()
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}
@@ -133,7 +133,7 @@ func protectedLearnerMemberKey(member uint64) []byte {
 
 func (f *kvFSM) ReadProtectedLearnerAddForMember(ctx context.Context, member uint64) (raftengine.ProtectedLearnerAdd, bool, error) {
 	var zero raftengine.ProtectedLearnerAdd
-	metadata, ok := f.learnerMetadata()
+	metadata, ok := f.raftControlMetadata()
 	if !ok {
 		return zero, false, errors.WithStack(store.ErrNotSupported)
 	}
@@ -152,7 +152,7 @@ func (f *kvFSM) ReadProtectedLearnerAddForMember(ctx context.Context, member uin
 }
 
 func (f *kvFSM) ReadProtectedLearnerAdd(ctx context.Context, index uint64) (raftengine.ProtectedLearnerAdd, bool, error) {
-	metadata, ok := f.learnerMetadata()
+	metadata, ok := f.raftControlMetadata()
 	if !ok {
 		return raftengine.ProtectedLearnerAdd{}, false, errors.WithStack(store.ErrNotSupported)
 	}

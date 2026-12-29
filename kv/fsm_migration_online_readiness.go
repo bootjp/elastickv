@@ -196,7 +196,7 @@ func (f *kvFSM) checkOnlineMigrationLocks(ctx context.Context, lockConflict erro
 // Read the same replicated manifests after snapshot installation and when
 // authorizing prospective apply members. Both roles have an armed guard.
 func (f *kvFSM) hasActiveOnlineMigration(ctx context.Context) (bool, error) {
-	if _, ok := f.store.(store.RaftControlMetadataStore); !ok {
+	if _, ok := f.raftControlMetadata(); !ok {
 		return false, nil
 	}
 	r, ok := f.migrationReadinessReader()

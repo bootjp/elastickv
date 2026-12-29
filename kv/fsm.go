@@ -235,6 +235,13 @@ func (f *kvFSM) ClearApplyEntryIdentity() {
 	f.ClearApplyNativeConfiguration()
 }
 
+// Resolve metadata on the current store. Optional queries, guarded
+// operations and atomic learner applies have different requirements.
+func (f *kvFSM) raftControlMetadata() (store.RaftControlMetadataStore, bool) {
+	metadata, ok := f.store.(store.RaftControlMetadataStore)
+	return metadata, ok
+}
+
 // LastAppliedIndex implements raftengine.AppliedIndexReader by
 // forwarding to the underlying store when it supports the reader
 // seam (pebbleStore does; the in-memory mvccStore does not).
