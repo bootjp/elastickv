@@ -199,7 +199,7 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 		// it first so a replay cannot validate against its own fields.
 		generation := caller.sessionGeneration()
 		applied := leader.state.AllocationFloor()
-		if err := v4LateReservationError(last, failedAt, applied); err != nil {
+		if err := v4ReservationDispatchError(ctx, last, failedAt, applied); err != nil {
 			return 0, err
 		}
 		response := &pb.GetTimestampResponse{}
@@ -241,7 +241,12 @@ func v4ReservationDeliveryError(ctx context.Context, handled bool, err error) er
 // A disconnect can return before a submitted entry applies. Compare the
 // last attempt's baseline with the sample used for the next request.
 // A definite admission refusal leaves the later allocation independent.
-func v4LateReservationError(last error, before, current uint64) error {
+func v4ReservationDispatchError(ctx context.Context, last error, before, current uint64) error {
+	// Reading the session generation takes the owner lock. The caller's
+	// deadline can expire there even before cancellation is delivered.
+	if err := v4ReservationContextError(ctx); err != nil {
+		return errors.Join(err, last)
+	}
 	if last == nil || current <= before || !v4ReservationInterrupted(last) {
 		return nil
 	}
@@ -1125,6 +1130,44 @@ type v4PendingDeadline struct {
 
 func (p v4PendingDeadline) Deadline() (time.Time, bool) { return p.at, true }
 
+func TestV4ReservationDeadlineDuringGenerationLookup(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		until     time.Duration
+		wantCalls int
+	}{
+		{"initial", 20 * time.Millisecond, 0},
+		{"retry", 120 * time.Millisecond, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, phaseD := range []bool{false, true} {
+				synctest.Test(t, func(t *testing.T) {
+					parent := v4PendingDeadline{Context: t.Context(), at: time.Now().Add(tc.until)}
+					calls := 0
+					caller, leader := newV4ReservationPeers(t, phaseD, newV4ReservationState(t, phaseD), func(context.Context, *pb.GetTimestampResponse) (bool, error) {
+						calls++
+						return true, raftadmission.ErrStale
+					})
+					caller.sessionGeneration = func() uint64 {
+						if calls == tc.wantCalls {
+							time.Sleep(time.Until(parent.at))
+						}
+						return 1
+					}
+					floor, err := requestV4DedicatedTimestamp(parent, caller, leader, phaseD)
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.Equal(t, tc.wantCalls, calls)
+					require.Zero(t, floor)
+					require.Equal(t, parent.at, time.Now())
+					if tc.wantCalls != 0 {
+						require.ErrorIs(t, err, raftadmission.ErrStale)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestV4ReservationDeadlineBeforeNotification(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -1262,9 +1305,40 @@ func TestV4ReservationLateApplyAfterDisconnect(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					checkV4LateApply(t, phaseD, tc.refusal)
 				})
+				synctest.Test(t, func(t *testing.T) {
+					checkV4UnchangedAfterDisconnect(t, phaseD, tc.refusal)
+				})
 			}
 		})
 	}
+}
+
+func checkV4UnchangedAfterDisconnect(t *testing.T, phaseD bool, refusal error) {
+	t.Helper()
+	state := newV4ReservationState(t, phaseD)
+	// The real quorum starts with a legacy allocation at 42.
+	applyV4ReservationEnd(t, state, 42)
+	parent, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	want, _ := parent.Deadline()
+	calls := 0
+	floor, err := runV4ReservationWithState(t, parent, phaseD, state, func(ctx context.Context, r *pb.GetTimestampResponse) (bool, error) {
+		calls++
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok)
+		require.Equal(t, want, deadline)
+		require.Equal(t, uint64(42), state.AllocationFloor())
+		if calls == 1 {
+			return true, refusal
+		}
+		r.PreviousAllocationFloor, r.Timestamp = 42, 43
+		applyV4ReservationEnd(t, state, 43)
+		return true, nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, calls)
+	require.Equal(t, state.PhaseDFloor(), floor)
+	require.Equal(t, uint64(43), state.AllocationFloor())
 }
 
 func checkV4LateApply(t *testing.T, phaseD bool, refusal error) {

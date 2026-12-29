@@ -135,7 +135,10 @@ terminal even before its entry becomes visible.
 
 For an obsolete session hello, retry the local handshake only if the
 caller has published a newer generation. Sample the generation again
-on each attempt. A stable local denial, a wire permission error and an
+on each attempt. Recheck the deadline after sampling because reading the
+session generation can wait for the owner lock. An interrupted call with
+an unchanged legacy allocation can still retry under the same deadline.
+A stable local denial, a wire permission error and an
 unknown outcome all remain terminal, even after a successful rotation.
 
 Check each successful reply against the leader's applied allocation end
