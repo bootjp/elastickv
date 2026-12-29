@@ -1069,6 +1069,14 @@ func enableV4HistoryFences(ctx context.Context, rt *clusterbootstrap.GroupRuntim
 	if err != nil {
 		return errors.Wrap(err, "admit history activation")
 	}
+	// A recording proposer can call FailNow. Release the admission even
+	// when the goroutine exits before either proposal returns.
+	completed := false
+	defer func() {
+		if !completed {
+			_ = finish(context.Canceled)
+		}
+	}()
 	err = proposeV4HistoryFence(owned, rt.Engine, "commit timestamp fence", kv.EncodeCommitTSFenceActivation())
 	if err == nil {
 		state := rt.Engine.Status()
@@ -1081,6 +1089,7 @@ func enableV4HistoryFences(ctx context.Context, rt *clusterbootstrap.GroupRuntim
 	if errors.Is(err, context.Canceled) && owned.Err() != nil && ctx.Err() == nil {
 		err = errors.Join(raftadmission.ErrStale, err)
 	}
+	completed = true
 	return finish(err)
 }
 

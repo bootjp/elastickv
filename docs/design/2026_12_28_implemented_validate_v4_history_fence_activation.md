@@ -51,3 +51,13 @@ without a restart. Focused tests cover both missing results, stale
 admission, the CAS proof, caller cancellation and the lifetime of each
 operation. The protected split and the full server suite passed with
 race detection.
+
+## Additional regression coverage
+
+An interrupted proposer must also release its admission. A deferred
+fallback cancels it on panic or FailNow, while normal returns propagate
+the result of finishing the operation. The regression cases exercise
+revocation after the final acknowledgement and cancellation with a live
+parent at either stage. A pre-append version CAS refusal restarts both
+steps with a fresh term and configuration proof. All four calls retain
+one 15-second deadline when the parent has none.
