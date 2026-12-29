@@ -259,7 +259,7 @@ func retryableV4ReservationError(err error, phaseD bool) bool {
 		return phaseD
 	}
 	if code == codes.Unknown || code == codes.FailedPrecondition || code == codes.Unavailable {
-		return retryableV4RemoteRefusal(err)
+		return retryableV4RemoteRefusal(err, phaseD)
 	}
 	return code == codes.Aborted || code == codes.Canceled || code == codes.ResourceExhausted
 }
@@ -268,7 +268,7 @@ func retryableV4ReservationError(err error, phaseD bool) bool {
 // original gRPC status, including the nested status text emitted by a
 // wrapped handler. A missing activation gate uses the same status code
 // as a temporarily missing leader and must remain terminal.
-func retryableV4RemoteRefusal(err error) bool {
+func retryableV4RemoteRefusal(err error, phaseD bool) bool {
 	var remote interface{ GRPCStatus() *status.Status }
 	if !errors.As(err, &remote) || remote.GRPCStatus() == nil {
 		return false
@@ -277,7 +277,7 @@ func retryableV4RemoteRefusal(err error) bool {
 	message := strings.TrimPrefix(s.Message(), "rpc error: code = "+s.Code().String()+" desc = ")
 	switch {
 	case s.Code() == codes.Unavailable:
-		return retryableV4Unavailable(message)
+		return retryableV4Unavailable(message, phaseD)
 	case s.Code() == codes.Unknown:
 		return message == raftadmission.ErrClosed.Error() || message == raftadmission.ErrStale.Error()
 	case s.Code() == codes.FailedPrecondition:
@@ -296,12 +296,24 @@ func retryableV4RemoteRefusal(err error) bool {
 // timestampRPCError also maps untyped allocator failures to Unavailable.
 // A failed validation or a missing receipt must survive the first attempt.
 // Only retry a wrapped allocator error for a known transient cause.
-func retryableV4Unavailable(message string) bool {
+func retryableV4Unavailable(message string, phaseD bool) bool {
 	cause, allocator := strings.CutPrefix(message, "reserve dedicated TSO window: ")
 	if !allocator {
 		return true // The transport itself can be unavailable.
 	}
+	// A malformed watermark joins the protocol error to the unavailable
+	// floor. Check both causes before considering a temporary election.
+	if strings.Contains(cause, "\n"+kv.ErrTSOProtocolUnsupported.Error()) {
+		return false
+	}
+	if detail, unsupported := strings.CutSuffix(cause, ": "+kv.ErrTSOProtocolUnsupported.Error()); unsupported {
+		return phaseD && retryableV4CapabilityProbe(detail)
+	}
 	primary, _, _ := strings.Cut(cause, "\n")
+	return transientV4AllocatorCause(primary)
+}
+
+func transientV4AllocatorCause(primary string) bool {
 	if strings.Contains(primary, ": rpc error: code = Unavailable desc = ") {
 		return true
 	}
@@ -320,6 +332,26 @@ func retryableV4Unavailable(message string) bool {
 		if primary == err.Error() || strings.HasSuffix(primary, ": "+err.Error()) {
 			return true
 		}
+	}
+	return false
+}
+
+// The capability probe embeds its error text under ErrTSOProtocolUnsupported.
+// A genuine negative capability reply has no embedded refusal.
+func retryableV4CapabilityProbe(detail string) bool {
+	_, reason, ok := strings.Cut(detail, " lacks prepare evidence protocol: ")
+	if !ok {
+		return false
+	}
+	for _, code := range []codes.Code{codes.DeadlineExceeded, codes.Canceled, codes.Unavailable, codes.ResourceExhausted, codes.Aborted} {
+		if strings.HasPrefix(reason, "rpc error: code = "+code.String()+" desc = ") {
+			return true
+		}
+	}
+	reason = strings.TrimPrefix(reason, "rpc error: code = Unknown desc = ")
+	switch reason {
+	case context.DeadlineExceeded.Error(), context.Canceled.Error(), raftadmission.ErrClosed.Error(), raftadmission.ErrStale.Error():
+		return true
 	}
 	return false
 }
@@ -354,6 +386,40 @@ func TestV4ReservationRetryPolicy(t *testing.T) {
 	}
 }
 
+const v4CapabilityPrefix = "reserve dedicated TSO window: check phase-D protocol: group 1 member 127.0.0.1:99 lacks prepare evidence protocol"
+
+func v4CapabilityRefusal(detail string) error {
+	message := v4CapabilityPrefix
+	if detail != "" {
+		message += ": " + detail
+	}
+	return status.Error(codes.Unavailable, message+": "+kv.ErrTSOProtocolUnsupported.Error())
+}
+
+func TestV4ReservationCapabilityProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		detail string
+		retry  bool
+	}{
+		{"deadline", "rpc error: code = DeadlineExceeded desc = context deadline exceeded", true},
+		{"local timeout", context.DeadlineExceeded.Error(), true},
+		{"peer canceled", "rpc error: code = Canceled desc = context canceled", true},
+		{"closed admission", "rpc error: code = Unknown desc = raft admission is closed", true},
+		{"local stale", raftadmission.ErrStale.Error(), true},
+		{"unavailable", "rpc error: code = Unavailable desc = transport is closing", true},
+		{"unsupported", "", false},
+		{"other peer failure", "rpc error: code = Unknown desc = invalid metadata", false},
+		{"missing method", "rpc error: code = Unimplemented desc = GetPrepareEvidenceState", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refusal := v4CapabilityRefusal(tc.detail)
+			checkV4ReservationRefusal(t, refusal, false, false)
+			checkV4ReservationRefusal(t, refusal, true, tc.retry)
+		})
+	}
+}
+
 func TestV4ReservationRemoteRefusals(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -368,6 +434,7 @@ func TestV4ReservationRemoteRefusals(t *testing.T) {
 		{"leader revalidation", codes.FailedPrecondition, "reserve dedicated TSO window: check active phase-D protocol: leader not found", true},
 		{"TSO election", codes.FailedPrecondition, "reserve dedicated TSO window: tso: not leader", true},
 		{"transport unavailable", codes.Unavailable, "transport is closing", true},
+		{"bad watermark", codes.Unavailable, "reserve dedicated TSO window: tso initialize leader term commit floor: tso commit floor: group 1: data group 1 leader 127.0.0.1:9001 returned unfenced watermark for group 2: " + kv.ErrTSOCommitFloorUnavailable.Error() + "\n" + kv.ErrTSOProtocolUnsupported.Error(), false},
 		{"prepare marker", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: inspect prepare evidence group 1: invalid prepare evidence marker: txn meta invalid", false},
 		{"admission fence", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: inspect prepare evidence group 2: invalid prepare admission fence: txn meta invalid", false},
 		{"no control receipt", codes.Unavailable, "reserve dedicated TSO window: check phase-D protocol: prepare evidence control group 1: " + kv.ErrTSOProtocolUnsupported.Error(), false},
@@ -397,34 +464,47 @@ func TestV4ReservationRemoteRefusals(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			refusal := status.Error(tc.code, tc.message)
-			// A wrapped handler can emit the inner status as the wire message.
-			wrapped := errors.WithStack(status.Error(tc.code, refusal.Error()))
-			for _, wire := range []error{refusal, wrapped} {
-				for _, phaseD := range []bool{false, true} {
-					synctest.Test(t, func(t *testing.T) {
-						calls := 0
-						floor, err := runV4ReservationProbe(t, t.Context(), phaseD, func(context.Context, *pb.GetTimestampResponse) (bool, error) {
-							calls++
-							if calls == 1 {
-								return true, wire
-							}
-							return true, nil
-						})
-						if tc.retry {
-							require.NoError(t, err)
-							require.Equal(t, 2, calls)
-							if phaseD {
-								require.Equal(t, uint64(9), floor)
-							} else {
-								require.Zero(t, floor)
-							}
-							return
-						}
-						require.ErrorIs(t, err, wire)
-						require.Zero(t, floor)
-						require.Equal(t, 1, calls)
-					})
+			checkV4ReservationRefusal(t, refusal, false, tc.retry)
+			checkV4ReservationRefusal(t, refusal, true, tc.retry)
+		})
+	}
+}
+
+func checkV4ReservationRefusal(t *testing.T, refusal error, phaseD, retry bool) {
+	t.Helper()
+	// A wrapped handler can emit the inner status as the wire message.
+	wrapped := errors.WithStack(status.Error(status.Code(refusal), refusal.Error()))
+	for _, wire := range []error{refusal, wrapped} {
+		synctest.Test(t, func(t *testing.T) {
+			calls := 0
+			budget := 15 * time.Second
+			if phaseD {
+				budget *= 2
+			}
+			deadline := time.Now().Add(budget)
+			floor, err := runV4ReservationProbe(t, t.Context(), phaseD, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
+				calls++
+				until, ok := ctx.Deadline()
+				require.True(t, ok)
+				require.Equal(t, deadline, until)
+				if calls == 1 {
+					time.Sleep(5 * time.Second)
+					return true, wire
 				}
+				return true, nil
+			})
+			if !retry {
+				require.ErrorIs(t, err, wire)
+				require.Zero(t, floor)
+				require.Equal(t, 1, calls)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, 2, calls)
+			if phaseD {
+				require.Equal(t, uint64(9), floor)
+			} else {
+				require.Zero(t, floor)
 			}
 		})
 	}
@@ -916,6 +996,9 @@ func TestV4ReservationStopsWhenCallerEnds(t *testing.T) {
 			switch {
 			case tc.cancel:
 				require.ErrorIs(t, err, context.Canceled)
+				if tc.err != nil {
+					require.ErrorIs(t, err, tc.err)
+				}
 			case !tc.handled:
 				require.ErrorContains(t, err, "not handled")
 			default:

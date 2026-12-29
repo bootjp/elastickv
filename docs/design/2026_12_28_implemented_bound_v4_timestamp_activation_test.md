@@ -128,3 +128,8 @@ The same status can carry invalid prepare metadata or a missing control
 receipt. When the dedicated allocator reports a failure, retry only a
 known temporary refusal or a peer connection failure. Preserve unknown
 allocator failures on the first call.
+
+Capability checks embed peer errors in a protocol error. Distinguish a
+temporary probe refusal from a peer that actually lacks the protocol.
+During floor discovery a wrong-group or unfenced watermark reports both
+an unavailable floor and a protocol violation. Stop on that violation.
