@@ -32,3 +32,24 @@ class TestLatency(unittest.TestCase):
         runs[0]["SET"][0] = 0
         with self.assertRaises(ValueError):
             api.compare(samples(), runs)
+
+    def test_history(self):
+        data = {}
+        api.seed_history(data.__setitem__, data.__getitem__)
+        self.assertEqual(len(data), 512)
+        self.assertTrue(all(len(v) == 32768 for v in data.values()))
+        with self.assertRaises(ValueError):
+            api.seed_history(data.__setitem__, lambda key: "wrong")
+
+    def test_either_phase_can_fail(self):
+        for phase in ("fresh", "populated"):
+            runs = {side: [{"fresh": a, "populated": b} for a, b in zip(samples(), samples())]
+                    for side in ("baseline", "candidate")}
+            self.assertFalse(api.compare_phases(runs)[0])
+            for run in runs["candidate"]:
+                run[phase]["GetItem"] = [8_000_000] * api.COUNT
+            failed, report = api.compare_phases(runs)
+            self.assertTrue(failed)
+            marked = [block for block in report.split("### ") if "REGRESSION" in block]
+            self.assertEqual(len(marked), 1)
+            self.assertTrue(marked[0].startswith(phase))

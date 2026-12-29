@@ -64,7 +64,7 @@ saturation, multi-node replication, or long-lived production datasets.
 
 ## Accumulated history
 
-Run the same public workload again after 4,096 acknowledged 4 KiB Redis
+Run the same public workload again after 512 acknowledged 32 KiB Redis
 writes to distinct keys on each trial server. Check both ends of the seed
 range. Keep setup outside measured intervals. Report and gate fresh and
 populated results independently so one workload cannot mask the other.
