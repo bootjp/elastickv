@@ -50,6 +50,8 @@ The rejection cases cover fresh uploads and republication of the same
 snapshot. Each rejected key must be tried once and return its original
 error without matching `ErrObjectClaimed`. Existing object bytes must
 survive, and both keys must be available for a later claim. Record
-claim, put, refresh and release operations in order so reacquisition
+claim, read, put, refresh and release operations in order so reacquisition
 and same-content writes cannot hide an interruption or an unclaimed
-upload.
+upload. Reuse must be verified under the payload claim. Canceling
+the publisher as the manifest claim fails must still release the
+payload for a new caller.

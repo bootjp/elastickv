@@ -119,6 +119,7 @@ type rejectingClaimStore struct {
 	rejectErr        error
 	payloadKey       string
 	payloadClaimHeld bool
+	cancelOnReject   context.CancelFunc
 	operations       []string
 }
 
@@ -131,6 +132,16 @@ type recordedPublicationClaim struct {
 func (c *recordedPublicationClaim) Release(ctx context.Context) error {
 	c.store.operations = append(c.store.operations, "release "+c.key)
 	return c.ObjectClaim.Release(ctx)
+}
+
+func (s *rejectingClaimStore) HeadObject(ctx context.Context, key string) (ObjectInfo, bool, error) {
+	s.operations = append(s.operations, "head "+key)
+	return s.PublishStore.HeadObject(ctx, key)
+}
+
+func (s *rejectingClaimStore) GetObject(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
+	s.operations = append(s.operations, "get "+key)
+	return s.PublishStore.GetObject(ctx, key)
 }
 
 func (s *rejectingClaimStore) PutObject(ctx context.Context, key string, body io.Reader, opts PutOptions) (ObjectInfo, error) {
@@ -153,11 +164,14 @@ func (s *rejectingClaimStore) AcquireObjectClaim(ctx context.Context, key string
 		return &recordedPublicationClaim{ObjectClaim: claim, store: s, key: key}, nil
 	}
 	// A publisher must still own the payload when it tries to claim the manifest.
-	_, held, err := s.HeadObject(ctx, objectClaimKey(s.payloadKey))
+	_, held, err := s.PublishStore.HeadObject(ctx, objectClaimKey(s.payloadKey))
 	if err != nil {
 		return nil, err
 	}
 	s.payloadClaimHeld = held
+	if s.cancelOnReject != nil {
+		s.cancelOnReject()
+	}
 	return nil, s.rejectErr
 }
 
@@ -184,11 +198,13 @@ func TestPublishStopsOnClaimFailure(t *testing.T) {
 		name                 string
 		rejectKey            string
 		existing             bool
+		cancelOnReject       bool
 		wantPayloadClaimHeld bool
 		wantPayloadStored    bool
 	}{
 		{name: "payload", rejectKey: payloadObject},
 		{name: "manifest", rejectKey: manifestObject, wantPayloadClaimHeld: true, wantPayloadStored: true},
+		{name: "canceled manifest", rejectKey: manifestObject, cancelOnReject: true, wantPayloadClaimHeld: true, wantPayloadStored: true},
 		{name: "existing payload", rejectKey: payloadObject, existing: true, wantPayloadStored: true},
 		{name: "existing manifest", rejectKey: manifestObject, existing: true, wantPayloadClaimHeld: true, wantPayloadStored: true},
 	} {
@@ -214,12 +230,24 @@ func TestPublishStopsOnClaimFailure(t *testing.T) {
 			}
 
 			opts.Store = store
-			result, err := PublishPersistedSnapshot(ctx, opts)
+			publishCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			if tc.cancelOnReject {
+				store.cancelOnReject = cancel
+			}
+			result, err := PublishPersistedSnapshot(publishCtx, opts)
+			if tc.cancelOnReject {
+				require.ErrorIs(t, publishCtx.Err(), context.Canceled)
+			}
 			require.ErrorIs(t, err, store.rejectErr)
 			require.NotErrorIs(t, err, ErrObjectClaimed)
 			wantOps := []string{"claim " + payloadObject}
 			if tc.rejectKey == manifestObject {
-				if !tc.existing {
+				wantOps = append(wantOps, "head "+payloadObject)
+				if tc.existing {
+					// The local store has no checksum metadata, so reuse reads the payload.
+					wantOps = append(wantOps, "get "+payloadObject)
+				} else {
 					wantOps = append(wantOps, "put "+payloadObject)
 				}
 				wantOps = append(wantOps, "claim "+manifestObject, "release "+payloadObject)
