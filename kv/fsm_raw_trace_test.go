@@ -160,6 +160,35 @@ func TestRawApplyTraceIdentifiesBatchPositions(t *testing.T) {
 	}
 }
 
+func TestListApplyTraceIdentifiesGroup(t *testing.T) {
+	t.Setenv("ELASTICKV_LIST_TRACE", "1")
+	t.Setenv("ELASTICKV_JEPSEN_LIST_FINGERPRINTS", "0")
+	for _, tc := range []struct {
+		name                   string
+		shard, bootstrap, want uint64
+	}{
+		{"shard", 7, 0, 7},
+		{"protected fallback", 0, 4, 4},
+		{"shard is local owner", 7, 4, 7},
+		{"unknown", 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var output bytes.Buffer
+			f := &kvFSM{
+				log:                   slog.New(slog.NewJSONHandler(&output, nil)),
+				shardGroupID:          tc.shard,
+				raftBootstrapIdentity: raftbootstrap.Identity{Group: tc.bootstrap},
+			}
+			muts := []*pb.Mutation{{Op: pb.Op_PUT, Key: store.ListItemKey([]byte("list"), 15)}}
+			f.traceListApply(muts, 10, 11, 0, 0, false, nil)
+			var event map[string]any
+			require.NoError(t, json.Unmarshal(output.Bytes(), &event))
+			require.Equal(t, "list apply trace", event["msg"])
+			require.Equal(t, float64(tc.want), event["group_id"])
+		})
+	}
+}
+
 func TestListApplyTraceSyntheticOnly(t *testing.T) {
 	for _, tc := range []struct{ name, trace, fingerprints string }{
 		{"trace only", "1", "0"},
