@@ -1,6 +1,7 @@
 package etcd
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -54,9 +55,13 @@ func TestPipelineReadPhaseObservers(t *testing.T) {
 	require.GreaterOrEqual(t, indexes[0], 1.0)
 	e.resolveReadyReads()
 	require.Empty(t, waits)
+	pending := e.pendingReads[1]
+	pending.phaseStart = start.Add(-time.Second)
+	e.pendingReads[1] = pending
 	e.applied = 5
 	e.resolveReadyReads()
 	require.Len(t, waits, 1)
+	require.GreaterOrEqual(t, waits[0], 1.0)
 	require.Len(t, req.done, 1)
 }
 
@@ -80,4 +85,56 @@ func TestPipelineApplyPhase(t *testing.T) {
 	input := normalApplyInput{index: 2, data: encodeProposalEnvelope(1, []byte("payload")), cutover: func() uint64 { return 1 }}
 	require.ErrorIs(t, p.applyPipelineNormalEntry(task, &input, refreshed), ErrRaftUnwrapFailed)
 	require.Equal(t, 2, count)
+}
+
+func TestPipelineReadPhaseCancellation(t *testing.T) {
+	for _, early := range []bool{true, false} {
+		e := &Engine{pendingReads: map[uint64]readRequest{}, storagePipeline: &engineStoragePipeline{}}
+		indexes, waits := 0, 0
+		e.phases.ReadIndex = func(float64) { indexes++ }
+		e.phases.AppliedWait = func(float64) { waits++ }
+		ctx, cancel := context.WithCancel(t.Context())
+		if early {
+			cancel()
+			e.cancelPendingRead(1)
+		}
+		req := readRequest{id: 1, ctx: ctx, phaseStart: monoclock.Now(), done: make(chan readResult, 1)}
+		e.storePendingRead(req)
+		e.handlePipelineReadStates([]etcdraft.ReadState{{Index: 5, RequestCtx: encodeReadContext(1)}})
+		cancel()
+		e.applied = 5
+		e.resolveReadyReads()
+		if early {
+			require.Zero(t, indexes)
+		} else {
+			require.Equal(t, 1, indexes)
+		}
+		require.Zero(t, waits)
+		require.Empty(t, e.pendingReads)
+	}
+}
+
+func TestStoragePhaseBindings(t *testing.T) {
+	dir := t.TempDir()
+	_, initial := seedMVCCStartupReceipt(t, dir)
+	owner, err := AcquireRaftDirectoryOwnership(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, owner.Close()) })
+	journal := mvccSnapshotCrashJournal(dir, initial)
+	require.NoError(t, journal.initialize(t.Context()))
+	st, cfg := openMVCCSnapshotTarget(t, dir, owner, journal)
+	t.Cleanup(func() { _ = st.Close() })
+	f := newMVCCPromotionTestFixture(t)
+	issuer := *f.auth[1]
+	issuer.group, issuer.lineage = initial.Binding.Group, initial.Binding.Lineage
+	cfg.PhaseObservers.PipelineApply = func(float64) {}
+	cfg.PhaseObservers.WALReadback = func(float64) {}
+	cfg.peerMVCCAuth, cfg.asyncMVCCStorage = &issuer, true
+	cfg.Transport = NewGRPCTransport(nil)
+	e, err := Open(t.Context(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = e.Close() })
+	require.NotNil(t, e.storagePipeline)
+	require.NotNil(t, e.storagePipeline.observeApply)
+	require.NotNil(t, journal.observeReadback)
 }

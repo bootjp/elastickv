@@ -117,6 +117,11 @@ func observeReadPhase(observe func(float64), start, end monoclock.Instant) {
 
 // Both ordinary and pipeline reads transition at the first ReadState.
 func (e *Engine) observeReadIndex(req *readRequest) {
+	// Cancellation may precede insertion into pendingReads.
+	if req.ctx != nil && req.ctx.Err() != nil {
+		req.phaseStart = monoclock.Zero
+		return
+	}
 	now := monoclock.Now()
 	observeReadPhase(e.phases.ReadIndex, req.phaseStart, now)
 	req.phaseStart = now
