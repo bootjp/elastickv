@@ -59,3 +59,9 @@ fixture also publishes to a disconnected reader and requires EPIPE.
 With the reader still connected, cancellation must return no bytes
 and publication must deliver the supplied bytes. Both paths must
 leave the reader at EOF when the writer reports completion.
+
+The broken-write case uses an anonymous pipe for exclusive control
+of the only reader. It exercises the same post-open function as
+the FIFO. A writer that returns EIO on close checks that both paths
+close exactly once and report the failure. The engine cases retain
+the named FIFO and the real peer-file reader.

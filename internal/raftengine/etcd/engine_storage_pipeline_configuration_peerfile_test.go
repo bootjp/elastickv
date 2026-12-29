@@ -67,17 +67,21 @@ func holdConfigurationPeerPipe(path string) (<-chan error, <-chan error, chan<- 
 			finished <- err
 			return
 		}
-		data, ok := <-publish
-		if ok {
-			_, err = io.Copy(writer, bytes.NewReader(data))
-		}
-		err = errors.CombineErrors(err, writer.Close())
-		if !ok && err == nil {
-			err = context.Canceled
-		}
-		finished <- err
+		finished <- finishConfigurationPeerPipe(writer, publish)
 	}()
 	return entered, finished, publish
+}
+
+func finishConfigurationPeerPipe(writer io.WriteCloser, publish <-chan []byte) error {
+	data, ok := <-publish
+	if !ok {
+		if err := writer.Close(); err != nil {
+			return err
+		}
+		return context.Canceled
+	}
+	_, err := io.Copy(writer, bytes.NewReader(data))
+	return errors.CombineErrors(err, writer.Close())
 }
 
 func openConfigurationPeerPipe(path string, publish <-chan []byte) (*os.File, error) {
@@ -149,7 +153,42 @@ func TestConfigurationPeerPipeCancelsAfterReaderDisconnects(t *testing.T) {
 }
 
 func TestConfigurationPeerPipeReportsDisconnectedWrite(t *testing.T) {
-	testConfigurationPeerPipe(t, true, "saved metadata", unix.EPIPE)
+	// A named FIFO can have incidental readers. Use a private pipe so
+	// closing this reader guarantees there is no one left to receive.
+	reader, writer, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = writer.Close() })
+	require.NoError(t, reader.Close())
+	publish := make(chan []byte, 1)
+	publish <- []byte("saved metadata")
+	close(publish)
+	require.ErrorIs(t, finishConfigurationPeerPipe(writer, publish), unix.EPIPE)
+}
+
+type peerPipeCloseFailure struct {
+	bytes.Buffer
+	closes int
+}
+
+func (w *peerPipeCloseFailure) Close() error {
+	w.closes++
+	return unix.EIO
+}
+
+func TestConfigurationPeerPipeReportsCloseFailure(t *testing.T) {
+	for _, payload := range []string{"", "saved metadata"} {
+		writer := &peerPipeCloseFailure{}
+		publish := make(chan []byte, 1)
+		if payload != "" {
+			publish <- []byte(payload)
+		}
+		close(publish)
+		err := finishConfigurationPeerPipe(writer, publish)
+		require.ErrorIs(t, err, unix.EIO)
+		require.NotErrorIs(t, err, context.Canceled)
+		require.Equal(t, 1, writer.closes)
+		require.Equal(t, payload, writer.String())
+	}
 }
 
 func TestConfigurationPeerPipeClosesConnectedWriter(t *testing.T) {
