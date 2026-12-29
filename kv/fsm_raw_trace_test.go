@@ -15,14 +15,32 @@ import (
 )
 
 func TestListApplyTraceDistinguishesHaltFromRejection(t *testing.T) {
-	var output bytes.Buffer
-	f := &kvFSM{log: slog.New(slog.NewJSONHandler(&output, nil))}
-	muts := []*pb.Mutation{{Key: store.ListItemKey([]byte("list"), 15)}}
-	f.traceListApply(muts, 10, 11, 0, 0, false, errors.Wrap(errTxnAttemptReceiptRead, "probe"))
-	require.Contains(t, output.String(), `"outcome":"halted"`)
-	output.Reset()
-	f.traceListApply(muts, 10, 11, 0, 0, false, store.ErrWriteConflict)
-	require.Contains(t, output.String(), `"outcome":"rejected"`)
+	t.Setenv("ELASTICKV_LIST_TRACE", "1")
+	t.Setenv("ELASTICKV_JEPSEN_LIST_FINGERPRINTS", "1")
+	key, value := []byte("private-list"), []byte("private-token")
+	for _, tc := range []struct {
+		name    string
+		err     error
+		outcome string
+	}{
+		{"halt", errors.Wrap(errTxnAttemptReceiptRead, "probe"), "halted"},
+		{"rejection", store.ErrWriteConflict, "rejected"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var output bytes.Buffer
+			f := &kvFSM{log: slog.New(slog.NewJSONHandler(&output, nil)), shardGroupID: 7}
+			muts := []*pb.Mutation{{Op: pb.Op_PUT, Key: store.ListItemKey(key, 15), Value: value}}
+			f.traceListApply(muts, 10, 11, 0, 0, false, tc.err)
+			var event map[string]any
+			require.NoError(t, json.Unmarshal(output.Bytes(), &event))
+			require.Equal(t, tc.outcome, event["outcome"])
+			require.Equal(t, float64(7), event["group_id"])
+			require.Equal(t, pb.Op_PUT.String(), event["op"])
+			require.Equal(t, rawtrace.Fingerprint(key), event["key_fp"])
+			require.Equal(t, rawtrace.Fingerprint(value), event["value_fp"])
+			require.NotContains(t, output.String(), "private")
+		})
+	}
 }
 
 func TestListApplyTraceOmitsPayload(t *testing.T) {
@@ -221,4 +239,31 @@ func TestListApplyTraceRetryIsNotANewVersion(t *testing.T) {
 	persisted, err := f.store.CommittedVersionAt(t.Context(), key, 40)
 	require.NoError(t, err)
 	require.False(t, persisted)
+}
+
+func TestListApplyTraceDistinctValues(t *testing.T) {
+	t.Setenv("ELASTICKV_LIST_TRACE", "1")
+	t.Setenv("ELASTICKV_JEPSEN_LIST_FINGERPRINTS", "1")
+	f := newComposed1FSM(t, nil, 9)
+	t.Cleanup(func() { require.NoError(t, f.store.Close()) })
+	var output bytes.Buffer
+	f.log = slog.New(slog.NewJSONHandler(&output, nil))
+	keys := [][]byte{[]byte("private-first"), []byte("private-second")}
+	values := [][]byte{[]byte("private-value-a"), []byte("private-value-b")}
+	req := applyRouteContextTxn(pb.Phase_NONE, 10, 11, store.ListItemKey(keys[0], 15))
+	req.Mutations[1].Value = values[0]
+	req.Mutations = append(req.Mutations, &pb.Mutation{Op: pb.Op_PUT, Key: store.ListItemKey(keys[1], 15), Value: values[1]})
+	require.NoError(t, applyObserverTestRequest(t, f, req))
+	rows := bytes.Split(bytes.TrimSpace(output.Bytes()), []byte("\n"))
+	require.Len(t, rows, len(keys))
+	for i, row := range rows {
+		var event map[string]any
+		require.NoError(t, json.Unmarshal(row, &event))
+		require.Equal(t, rawtrace.Fingerprint(keys[i]), event["key_fp"])
+		require.Equal(t, rawtrace.Fingerprint(values[i]), event["value_fp"])
+		got, err := f.store.GetAt(t.Context(), req.Mutations[i+1].Key, 11)
+		require.NoError(t, err)
+		require.Equal(t, values[i], got)
+	}
+	require.NotContains(t, output.String(), "private")
 }
