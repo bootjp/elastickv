@@ -17,11 +17,19 @@ import (
 type rawReceiptCoordinator struct {
 	kv.Coordinator
 	receipt    *kv.CoordinateResponse
+	refusals   []error
 	dispatches int
 }
 
 func (c *rawReceiptCoordinator) Dispatch(context.Context, *kv.OperationGroup[kv.OP]) (*kv.CoordinateResponse, error) {
 	c.dispatches++
+	if c.dispatches <= len(c.refusals) {
+		return nil, c.refusals[c.dispatches-1]
+	}
+	if c.dispatches > len(c.refusals)+1 {
+		// An illegal replay would mask a lost receipt with a later success.
+		return &kv.CoordinateResponse{CommitIndex: 999}, nil
+	}
 	return c.receipt, nil
 }
 
@@ -33,7 +41,7 @@ func (*rawReceiptCoordinator) IsLeaderForKey([]byte) bool { return true }
 
 func requireMissingRawReceipt(t *testing.T, err error, coordinator *rawReceiptCoordinator) {
 	t.Helper()
-	require.Equal(t, 1, coordinator.dispatches, "a missing receipt does not authorize a replay")
+	require.Equal(t, len(coordinator.refusals)+1, coordinator.dispatches, "a missing receipt does not authorize a replay")
 	st, ok := status.FromError(err)
 	require.True(t, ok)
 	require.Equal(t, codes.Unknown, st.Code())
@@ -47,17 +55,27 @@ func requireMissingRawReceipt(t *testing.T, err error, coordinator *rawReceiptCo
 	require.Equal(t, "INDETERMINATE", info.GetReason())
 }
 
-func runRawReceiptStores(t *testing.T, check func(*testing.T, store.MVCCStore)) {
+func runRawReceiptStores(t *testing.T, check func(*testing.T, store.MVCCStore, []error)) {
 	t.Helper()
-	for _, mode := range []string{"ordinary", "active handoff"} {
-		t.Run(mode, func(t *testing.T) {
+	proof := handoffNonadmissionProof(t)
+	for _, tc := range []struct {
+		name     string
+		active   bool
+		refusals []error
+	}{
+		{name: "ordinary"},
+		{name: "active handoff", active: true},
+		{name: "after rejection", active: true, refusals: []error{proof}},
+		{name: "after two rejections", active: true, refusals: []error{proof, proof}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			st := store.NewMVCCStore()
 			t.Cleanup(func() { require.NoError(t, st.Close()) })
-			if mode == "active handoff" {
-				check(t, &handoffTestStore{MVCCStore: st})
+			if tc.active {
+				check(t, &handoffTestStore{MVCCStore: st}, tc.refusals)
 				return
 			}
-			check(t, st)
+			check(t, st, nil)
 		})
 	}
 }
@@ -67,13 +85,13 @@ func TestRawPutDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T) {
 	runRawReceiptStores(t, checkRawPutDoesNotAcknowledgeWithoutAppliedIndex)
 }
 
-func checkRawPutDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T, st store.MVCCStore) {
+func checkRawPutDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T, st store.MVCCStore, refusals []error) {
 	t.Helper()
 	ctx := t.Context()
 	key := []byte("jepsen-grpc/raw/79")
 	require.NoError(t, st.PutAt(ctx, key, []byte("10"), 10, 0))
 	for _, receipt := range []*kv.CoordinateResponse{nil, {}, {CommitTS: 1002}} {
-		coordinator := &rawReceiptCoordinator{receipt: receipt}
+		coordinator := &rawReceiptCoordinator{receipt: receipt, refusals: refusals}
 		server := NewGRPCServer(st, coordinator)
 
 		put, err := server.RawPut(ctx, &pb.RawPutRequest{Key: key, Value: []byte("11")})
@@ -93,13 +111,13 @@ func TestRawDeleteDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T) {
 	runRawReceiptStores(t, checkRawDeleteDoesNotAcknowledgeWithoutAppliedIndex)
 }
 
-func checkRawDeleteDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T, st store.MVCCStore) {
+func checkRawDeleteDoesNotAcknowledgeWithoutAppliedIndex(t *testing.T, st store.MVCCStore, refusals []error) {
 	t.Helper()
 	ctx := t.Context()
 	key := []byte("jepsen-grpc/raw/79")
 	require.NoError(t, st.PutAt(ctx, key, []byte("10"), 10, 0))
 	for _, receipt := range []*kv.CoordinateResponse{nil, {}, {CommitTS: 1002}} {
-		coordinator := &rawReceiptCoordinator{receipt: receipt}
+		coordinator := &rawReceiptCoordinator{receipt: receipt, refusals: refusals}
 		server := NewGRPCServer(st, coordinator)
 
 		deleted, err := server.RawDelete(ctx, &pb.RawDeleteRequest{Key: key})
@@ -119,7 +137,7 @@ func TestRawMutationsReturnAppliedIndex(t *testing.T) {
 	runRawReceiptStores(t, checkRawMutationsReturnAppliedIndex)
 }
 
-func checkRawMutationsReturnAppliedIndex(t *testing.T, st store.MVCCStore) {
+func checkRawMutationsReturnAppliedIndex(t *testing.T, st store.MVCCStore, refusals []error) {
 	t.Helper()
 	ctx := t.Context()
 	key := []byte("jepsen-grpc/raw/79")
@@ -133,20 +151,24 @@ func checkRawMutationsReturnAppliedIndex(t *testing.T, st store.MVCCStore) {
 		{CommitIndex: ^uint64(0), CommitTS: 23},
 		{CommitIndex: 1<<53 + 23, CommitTS: 1002},
 		{CommitIndex: 1, CommitTS: 0},
+		{CommitIndex: 42, CommitTS: 0},
+		{CommitIndex: 1<<63 + 3, CommitTS: 0},
 	} {
-		coordinator := &rawReceiptCoordinator{receipt: &receipt}
+		coordinator := &rawReceiptCoordinator{receipt: &receipt, refusals: refusals}
 		server := NewGRPCServer(st, coordinator)
 		want := receipt.CommitIndex
 		put, err := server.RawPut(ctx, &pb.RawPutRequest{Key: key, Value: []byte("11")})
 		require.NoError(t, err)
 		require.True(t, put.GetSuccess())
 		require.Equal(t, want, put.GetCommitIndex())
-		require.Equal(t, 1, coordinator.dispatches)
+		require.Equal(t, len(refusals)+1, coordinator.dispatches)
 
+		coordinator = &rawReceiptCoordinator{receipt: &receipt, refusals: refusals}
+		server = NewGRPCServer(st, coordinator)
 		deleted, err := server.RawDelete(ctx, &pb.RawDeleteRequest{Key: key})
 		require.NoError(t, err)
 		require.True(t, deleted.GetSuccess())
 		require.Equal(t, want, deleted.GetCommitIndex())
-		require.Equal(t, 2, coordinator.dispatches)
+		require.Equal(t, len(refusals)+1, coordinator.dispatches)
 	}
 }
