@@ -144,39 +144,65 @@ func TestV4HistoryFencesGateRoutePublication(t *testing.T) {
 	record.Entry.Index, record.Entry.EntryDigest = 4, [32]byte{2}
 	raw, err := record.MarshalBinary()
 	require.NoError(t, err)
-	for reject, stage := range []string{"success", "commit timestamp fence", "migration version identity"} {
-		t.Run(stage, func(t *testing.T) {
+	fence := kv.EncodeCommitTSFenceActivation()
+	identity := kv.EncodeMigrationVersionIdentityActivation()
+	for _, tc := range []struct {
+		name   string
+		reject int
+		retry  int
+		want   [][]byte
+	}{
+		{"success", 0, 0, [][]byte{fence, identity}},
+		{"commit timestamp fence", 1, 0, [][]byte{fence}},
+		{"migration version identity", 2, 0, [][]byte{fence, identity}},
+		{"leader change", 0, 1, [][]byte{fence, fence, identity}},
+		{"CAS refused", 0, 2, [][]byte{fence, identity, fence, identity}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				calls := 0
+				probe := &v4HistoryRouteProbe{record: raw}
+				// Capture Done while the operation is live. Already-canceled contexts
+				// may return the same preclosed channel on their first Done call.
+				var calls []<-chan struct{}
 				deadline := time.Now().Add(15 * time.Second)
-				engine := &raftenginetest.StubEngine{ProposeFunc: func(ctx context.Context, _ []byte) (*raftengine.ProposalResult, error) {
-					calls++
+				engine := &raftenginetest.StubEngine{ProposeFunc: func(ctx context.Context, data []byte) (*raftengine.ProposalResult, error) {
+					require.Zero(t, probe.reads)
+					require.Less(t, len(calls), len(tc.want))
+					require.Equal(t, tc.want[len(calls)], data)
+					calls = append(calls, ctx.Done())
 					// Each proposal outlasts the old one-second caller timeout.
 					until, ok := ctx.Deadline()
 					require.True(t, ok)
 					require.Equal(t, deadline, until)
 					time.Sleep(1100 * time.Millisecond)
 					require.NoError(t, ctx.Err())
-					result := &raftengine.ProposalResult{CommitIndex: uint64(calls)}
-					// A second attempt would succeed and hide the first rejection.
-					if calls == reject {
+					if len(calls) == tc.retry {
+						if tc.retry == 1 {
+							return nil, raftengine.ErrNotLeader
+						}
+						return nil, raftengine.ErrVersionCASUnavailable
+					}
+					result := &raftengine.ProposalResult{CommitIndex: uint64(len(calls))}
+					if len(calls) == tc.reject {
 						result.Response = kv.ErrVersionCASUnavailable
 					}
 					return result, nil
 				}}
 				rt := newV4HistoryTarget(t, engine)
-				probe := &v4HistoryRouteProbe{record: raw}
 				rt.Engine, rt.Store = v4HistoryQuorumEngine{engine}, probe
 				err := enableV4HistoryQuorum(t, rt, nil, mvccActivationTrust{})
-				if reject == 0 {
-					require.NoError(t, err)
-					require.Equal(t, 2, calls)
-					require.Equal(t, 1, probe.reads)
+				require.Len(t, calls, len(tc.want))
+				if tc.reject != 0 {
+					require.ErrorContains(t, err, tc.name+": rejected on apply")
+					require.Zero(t, probe.reads)
 					return
 				}
-				require.ErrorContains(t, err, stage+": rejected on apply")
-				require.Equal(t, reject, calls)
-				require.Zero(t, probe.reads)
+				require.NoError(t, err)
+				require.Equal(t, 1, probe.reads)
+				if tc.retry != 0 {
+					require.NotEqual(t, calls[0], calls[tc.retry])
+				}
+				require.Equal(t, calls[tc.retry], calls[tc.retry+1])
 			})
 		})
 	}
