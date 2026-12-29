@@ -167,6 +167,24 @@ class TestLatency(unittest.TestCase):
         self.assertEqual(times["write"], list(range(65, 565)))
         self.assertEqual(times["read"], list(range(1065, 1565)))
 
+    def test_trial_never_starts_clients_on_unready_server(self):
+        with TemporaryDirectory() as tmp, patch.object(api.subprocess, "Popen") as server, \
+                patch.object(api.http.client, "HTTPConnection") as conn, \
+                patch.object(api.time, "monotonic", side_effect=[0, 0, 44, 45]), \
+                patch.object(api.time, "sleep"), patch.object(api, "redis_client") as redis, \
+                patch.object(api, "dynamo_client") as dynamo:
+            server.return_value.poll.return_value = None
+            server.return_value.wait.return_value = 0
+            conn.return_value.getresponse.return_value.status = 503
+            with self.assertRaisesRegex(RuntimeError, "Server not ready"):
+                api.trial(Path("server"), Path(tmp) / "server.log")
+            self.assertEqual(conn.return_value.request.call_count, 2)
+            self.assertEqual(conn.return_value.close.call_count, 2)
+            redis.assert_not_called()
+            dynamo.assert_not_called()
+            server.return_value.terminate.assert_called_once()
+            server.return_value.wait.assert_called_once_with(timeout=10)
+
     def test_trial_assembles_both_clients(self):
         def pair(write, read, ms):
             return {write: [ms * 1_000_000] * api.COUNT, read: [(ms + 1) * 1_000_000] * api.COUNT}
@@ -216,8 +234,8 @@ class TestLatency(unittest.TestCase):
         for regression in (False, True):
             order = []
 
-            # Four slow pairs in order, only two if either side is reversed.
-            times = {"baseline": [1, 1, 1, 10, 10], "candidate": [4, 4, 4, 15, 1]}
+            # Four slow pairs in order, fewer if either side is sorted or reversed.
+            times = {"baseline": [1, 1, 10, 1, 10], "candidate": [4, 4, 15, 4, 1]}
 
             def trial(binary, log):
                 i = order.count(binary.stem)

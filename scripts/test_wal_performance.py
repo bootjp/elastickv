@@ -82,8 +82,8 @@ class RegressionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             wal.parse(raw.replace("100 ns/op", "99 ns/op 100 ns/op", 1))
 
-    # Four slow pairs in order, only two if either side is reversed.
-    times = {"baseline": [100, 100, 100, 1000, 1000], "candidate": [400, 400, 400, 1500, 100]}
+    # Four slow pairs in order, fewer if either side is sorted or reversed.
+    times = {"baseline": [100, 100, 1000, 100, 1000], "candidate": [400, 400, 1500, 400, 100]}
 
     def run_main(self, blocked_output, regression=False):
         order = []
