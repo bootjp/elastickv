@@ -296,3 +296,47 @@ func TestListApplyTraceDistinctValues(t *testing.T) {
 	}
 	require.NotContains(t, output.String(), "private")
 }
+
+func TestListApplyTraceValueFingerprintFollowsOperation(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		op    pb.Op
+		value []byte
+	}{
+		{"empty put", pb.Op_PUT, []byte{}},
+		{"delete with ignored value", pb.Op_DEL, []byte("private-ignored-value")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ELASTICKV_LIST_TRACE", "1")
+			t.Setenv("ELASTICKV_JEPSEN_LIST_FINGERPRINTS", "1")
+			f := newComposed1FSM(t, nil, 9)
+			t.Cleanup(func() { require.NoError(t, f.store.Close()) })
+			var output bytes.Buffer
+			f.log = slog.New(slog.NewJSONHandler(&output, nil))
+			key := []byte("private-list")
+			item := store.ListItemKey(key, 15)
+			req := applyRouteContextTxn(pb.Phase_NONE, 10, 11, item)
+			req.Mutations[1].Op = tc.op
+			req.Mutations[1].Value = tc.value
+			require.NoError(t, applyObserverTestRequest(t, f, req))
+			got, err := f.store.GetAt(t.Context(), item, 11)
+			if tc.op == pb.Op_PUT {
+				require.NoError(t, err)
+				require.Empty(t, got)
+			} else {
+				require.ErrorIs(t, err, store.ErrKeyNotFound)
+			}
+			var event map[string]any
+			require.NoError(t, json.Unmarshal(output.Bytes(), &event))
+			require.Equal(t, "committed", event["outcome"])
+			require.Equal(t, tc.op.String(), event["op"])
+			require.Equal(t, rawtrace.Fingerprint(key), event["key_fp"])
+			if tc.op == pb.Op_PUT {
+				require.Equal(t, rawtrace.Fingerprint(tc.value), event["value_fp"])
+			} else {
+				require.NotContains(t, event, "value_fp")
+			}
+			require.NotContains(t, output.String(), "private")
+		})
+	}
+}
