@@ -59,7 +59,7 @@ func InspectOfflineMVCCWAL(ctx context.Context, dir string, owner io.Closer, cla
 	if err := checkInventorySnapshotFiles(dir); err != nil {
 		return nil, err
 	}
-	image, err := readInventoryWAL(filepath.Join(dir, walDirName))
+	image, err := readInventoryWAL(ctx, filepath.Join(dir, walDirName))
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +76,7 @@ func inspectInventoryGeneration(ctx context.Context, dir string, image *baseline
 	if err != nil {
 		return nil, err
 	}
-	external, err := validateInventoryOrigin(dir, snapshot)
+	origin, err := validateInventoryOrigin(dir, snapshot)
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +93,7 @@ func inspectInventoryGeneration(ctx context.Context, dir string, image *baseline
 			return errors.New("inventory snapshot classifier required")
 		}
 		var readErr error
-		format, readErr = classify(payload, inventoryMinimumApplied(image, index), index, external)
+		format, readErr = classify(payload, inventoryMinimumApplied(image, index), index, origin != nil && origin.Index == index)
 		return readErr
 	})
 	if err != nil {
@@ -104,7 +104,7 @@ func inspectInventoryGeneration(ctx context.Context, dir string, image *baseline
 		return nil, err
 	}
 	result.SnapshotFormat = format
-	result.ExternalOrigin = external
+	result.ExternalOrigin = origin != nil
 	return result, nil
 }
 
@@ -174,22 +174,22 @@ func inspectWALGeneration(ctx context.Context, image *baselineWALImage, snapshot
 // Inventory must never replay the startup cleanup sequence. A backup
 // beside a replacement can be selected instead of the replacement on the
 // next boot. Omit the boundary even when the visible .snap is valid.
-func validateInventoryOrigin(dir string, snapshot *raftpb.Snapshot) (bool, error) {
+func validateInventoryOrigin(dir string, snapshot *raftpb.Snapshot) (*externalRestoreOrigin, error) {
 	if err := checkInventoryPayloads(dir, snapshot); err != nil {
-		return false, err
+		return nil, err
 	}
 	marker, err := readExternalRestoreOrigin(dir)
 	if err != nil || marker == nil {
-		return false, err
+		return nil, err
 	}
 	meta := snapshot.GetMetadata()
 	if !marker.Completed || meta.GetIndex() < marker.Index || meta.GetTerm() < marker.Term {
-		return false, ErrExternalSnapshotRestoreOrigin
+		return nil, ErrExternalSnapshotRestoreOrigin
 	}
 	if err := validateInventoryToken(dir, snapshot, marker); err != nil {
-		return false, err
+		return nil, err
 	}
-	return meta.GetIndex() == marker.Index, nil
+	return marker, nil
 }
 
 func validateInventoryToken(dir string, snapshot *raftpb.Snapshot, marker *externalRestoreOrigin) error {

@@ -203,6 +203,9 @@ func TestMVCCInventoryRejectsIncompleteEvidence(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, []byte(inventorySecret), 0o600))
 			r := inspectInventoryCopy(t, dir)
 			require.Contains(t, r.Blockers, tc.blocker)
+			require.Equal(t, tc.path == "mvcc-wal.commit", r.Files.RecoveryReceipt)
+			require.Equal(t, tc.path == "mvcc-sender-cutover.v1", r.Files.SenderCutover)
+			require.Equal(t, tc.path == "fsm.db/ELASTICKV-RAFT-SNAPSHOT-GENERATION", r.Files.SnapshotGeneration)
 			if tc.blocker == "pending_publication" {
 				require.NotEmpty(t, r.Files.Pending)
 				require.Nil(t, r.WAL)
@@ -210,6 +213,23 @@ func TestMVCCInventoryRejectsIncompleteEvidence(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMVCCInventoryLearnerWALPublication(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".mvcc-learner-genesis.json"), []byte("{}"), 0o600))
+	published := inspectInventoryCopy(t, dir)
+	require.NotContains(t, published.Blockers, "pending_publication")
+	require.NotNil(t, published.WAL)
+	require.NotNil(t, published.FSM)
+
+	require.NoError(t, os.Rename(filepath.Join(dir, "wal"), filepath.Join(dir, ".mvcc-learner-wal")))
+	pending := inspectInventoryCopy(t, dir)
+	require.Contains(t, pending.Blockers, "pending_publication")
+	require.NotContains(t, pending.Blockers, "directory_or_wal_unavailable")
+	require.Equal(t, []string{"wal_or_snapshot"}, pending.Files.Pending)
+	require.Nil(t, pending.WAL)
+	require.Nil(t, pending.FSM)
 }
 
 func TestMVCCInventoryRejectsRunningCopy(t *testing.T) {
@@ -784,6 +804,20 @@ func TestMVCCInventorySnapshotActivationMatchesFSM(t *testing.T) {
 	require.NoError(t, os.Rename(dbPath, filepath.Join(t.TempDir(), "original")))
 	require.NoError(t, os.Rename(filepath.Join(replacement, BootstrapOfflineDataPath), dbPath))
 	report = inspectInventoryCopy(t, dir)
+	require.Contains(t, report.Blockers, "snapshot_activation_mismatch")
+
+	require.NoError(t, os.Rename(dbPath, filepath.Join(t.TempDir(), "without-activation")))
+	st, err = store.NewPebbleStore(dbPath)
+	require.NoError(t, err)
+	applier = testutil.RequireType[store.RaftEntryApplier](t, st)
+	activator = testutil.RequireType[store.MVCCActivationStore](t, st)
+	require.NoError(t, applier.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
+		return activator.StageMVCCActivation(tx, store.MVCCActivation{Group: 1, Index: 2, Term: 3, ConfigurationIndex: 1, Lineage: [16]byte{3}, EntryDigest: [32]byte{2}})
+	}))
+	require.NoError(t, st.Close())
+	report = inspectInventoryCopy(t, dir)
+	require.NotNil(t, report.FSM)
+	require.NotNil(t, report.FSM.Activation)
 	require.Contains(t, report.Blockers, "snapshot_activation_mismatch")
 }
 

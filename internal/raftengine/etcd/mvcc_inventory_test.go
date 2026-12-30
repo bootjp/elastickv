@@ -88,7 +88,9 @@ func TestMVCCInventoryReferencedSnapshot(t *testing.T) {
 	}))
 	b, _, err := readMVCCWALRecoveryBoundary(t.Context(), o.DataDir)
 	require.NoError(t, err)
-	classify := func(r io.Reader, _, index uint64, _ bool) (string, error) {
+	var classifiedExternal bool
+	classify := func(r io.Reader, _, index uint64, external bool) (string, error) {
+		classifiedExternal = external
 		// Even when the classifier only needs the prefix, the boundary
 		// must include all bytes of the referenced snapshot.
 		require.Equal(t, uint64(3), index)
@@ -100,6 +102,7 @@ func TestMVCCInventoryReferencedSnapshot(t *testing.T) {
 	obs, err := InspectOfflineMVCCWAL(t.Context(), o.DataDir, o.Ownership, classify)
 	require.NoError(t, err)
 	require.Equal(t, "snapshot", obs.SnapshotFormat)
+	require.False(t, classifiedExternal)
 	require.Equal(t, hex.EncodeToString(b.BaseDigest[:]), obs.BaseDigest)
 	require.Equal(t, hex.EncodeToString(b.Committed[:]), obs.CommittedDigest)
 	require.Equal(t, hex.EncodeToString(b.Physical[:]), obs.PhysicalDigest)
@@ -121,10 +124,19 @@ func TestMVCCInventoryReferencedSnapshot(t *testing.T) {
 		if valid {
 			require.NoError(t, err)
 			require.True(t, report.ExternalOrigin)
+			require.True(t, classifiedExternal)
 		} else {
 			require.ErrorIs(t, err, ErrExternalSnapshotRestoreOrigin)
 		}
 	}
+	origin.Index = 2
+	raw, err := json.Marshal(origin)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(o.DataDir, externalRestoreOriginFile), raw, 0o600))
+	descendant, err := InspectOfflineMVCCWAL(t.Context(), o.DataDir, o.Ownership, classify)
+	require.NoError(t, err)
+	require.True(t, descendant.ExternalOrigin)
+	require.False(t, classifiedExternal)
 	require.NoError(t, os.Remove(filepath.Join(o.DataDir, externalRestoreOriginFile)))
 	image[len(data)-1] ^= 1
 	require.NoError(t, os.WriteFile(path, image, 0o600))

@@ -66,16 +66,44 @@ func InspectStoppedMVCC(ctx context.Context, root string) MVCCInventory {
 		report.block("invalid_group_tree")
 		return report
 	}
+	report.inspectWithOwnership(ctx, dir)
+	return report
+}
+
+func (r *MVCCInventory) inspectWithOwnership(ctx context.Context, dir string) {
 	owner, err := etcd.AcquireOfflineBaselineOwnership(dir)
 	if err != nil {
-		report.block("directory_or_wal_unavailable")
-		return report
+		if !r.inspectBeforeWALPublication(dir) {
+			r.block("directory_or_wal_unavailable")
+		}
+		return
 	}
-	report.inspectLocked(ctx, dir, owner)
+	r.inspectLocked(ctx, dir, owner)
 	if owner.Close() != nil {
-		report.block("release_failed")
+		r.block("release_failed")
 	}
-	return report
+}
+
+// Before the first WAL is published there are no segments to lock. Use
+// directory ownership to observe pending artifacts without reading store data.
+func (r *MVCCInventory) inspectBeforeWALPublication(dir string) bool {
+	owner, err := etcd.AcquireRaftDirectoryOwnership(dir)
+	if err != nil {
+		return false
+	}
+	defer func() {
+		if owner.Close() != nil {
+			r.block("release_failed")
+		}
+	}()
+	if _, err := os.Lstat(filepath.Join(dir, "wal")); !os.IsNotExist(err) {
+		return false
+	}
+	if err := bootstrapOfflineCheckTree(dir); err != nil {
+		r.block("invalid_group_tree")
+		return true
+	}
+	return r.inspectInventoryFiles(dir) && len(r.Files.Pending) != 0
 }
 
 // filepath.Abs removes "component/.." even if component is missing or a
@@ -256,6 +284,9 @@ func pendingInventoryPath(folder, name string) string {
 
 func pendingGroupPath(name string) string {
 	switch {
+	case name == ".mvcc-learner-genesis.json":
+		// The published learner keeps its genesis binding across restarts.
+		return ""
 	case name == "fsm.db.restore-tmp", strings.HasPrefix(name, "fsm.db-restore-"):
 		return "restore"
 	case strings.HasPrefix(name, "fsm.db-startup-replay-"):

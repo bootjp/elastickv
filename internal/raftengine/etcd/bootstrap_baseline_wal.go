@@ -30,6 +30,7 @@ const (
 )
 
 type baselineWALImage struct {
+	scanContext    context.Context
 	inventory      *inventoryReplay
 	lastCRC        uint32
 	metadataSeen   bool
@@ -70,7 +71,7 @@ func readBaselineWAL(dir string) (*baselineWALImage, error) {
 }
 
 func newBaselineWALImage() *baselineWALImage {
-	return &baselineWALImage{hardState: &raftpb.HardState{}, entries: make(map[uint64]*raftpb.Entry), entryDigests: make(map[uint64]raftbootstrap.Digest), entrySequence: sha256.New()}
+	return &baselineWALImage{scanContext: context.Background(), hardState: &raftpb.HardState{}, entries: make(map[uint64]*raftpb.Entry), entryDigests: make(map[uint64]raftbootstrap.Digest), entrySequence: sha256.New()}
 }
 
 func readBaselineWALPayloads(dir string, keep bool) (*baselineWALImage, error) {
@@ -175,7 +176,11 @@ func readObservedBaselineSegment(path string, image *baselineWALImage, priorCRC 
 		return 0, errors.WithStack(err)
 	}
 	defer f.Close()
-	d := wal.NewDecoder(fileutil.NewFileReader(f))
+	reader := fileutil.NewFileReader(f)
+	d := wal.NewDecoder(baselineContextFileReader{
+		FileReader:    reader,
+		contextReader: migrationContextReader{ctx: image.scanContext, r: reader},
+	})
 	first := true
 	for {
 		record := &walpb.Record{}
@@ -198,18 +203,27 @@ func readObservedBaselineSegment(path string, image *baselineWALImage, priorCRC 
 	}
 }
 
+type baselineContextFileReader struct {
+	fileutil.FileReader
+	contextReader migrationContextReader
+}
+
+func (r baselineContextFileReader) Read(p []byte) (int, error) {
+	return r.contextReader.Read(p)
+}
+
 func (w *baselineWALImage) finishSegment(file *os.File, end int64, empty bool) error {
 	if empty {
 		return errors.Wrap(ErrOfflineBaseline, "empty WAL segment")
 	}
-	if err := baselineZeroTail(file, end); err != nil {
+	if err := baselineZeroTail(w.scanContext, file, end); err != nil {
 		return err
 	}
 	if w.segmentWitness == nil {
 		return nil
 	}
 	w.lastSegment, w.lastRecordEnd = filepath.Base(file.Name()), end
-	return hashSynchronizedWALSegment(w.segmentWitness, file, end)
+	return hashSynchronizedWALSegmentContext(w.scanContext, w.segmentWitness, file, end)
 }
 
 func consumeBaselineSegmentRecord(image *baselineWALImage, d wal.Decoder, record *walpb.Record, first bool, priorCRC uint32) error {
@@ -230,12 +244,12 @@ func consumeBaselineSegmentRecord(image *baselineWALImage, d wal.Decoder, record
 	return nil
 }
 
-func baselineZeroTail(f *os.File, offset int64) error {
+func baselineZeroTail(ctx context.Context, f *os.File, offset int64) error {
 	info, err := f.Stat()
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	r := io.NewSectionReader(f, offset, info.Size()-offset)
+	r := migrationContextReader{ctx: ctx, r: io.NewSectionReader(f, offset, info.Size()-offset)}
 	buffer := make([]byte, baselineCopyBufferBytes)
 	zero := make([]byte, len(buffer))
 	for {

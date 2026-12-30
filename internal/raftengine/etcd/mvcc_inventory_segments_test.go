@@ -1,6 +1,7 @@
 package etcd
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -45,7 +46,7 @@ func inspectSegmentFixture(t *testing.T, dir string) (*OfflineMVCCWAL, error) {
 	owner, err := AcquireOfflineBaselineOwnership(dir)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, owner.Close()) }()
-	image, err := readInventoryWAL(filepath.Join(dir, walDirName))
+	image, err := readInventoryWAL(t.Context(), filepath.Join(dir, walDirName))
 	if err != nil {
 		return nil, err
 	}
@@ -95,7 +96,7 @@ func TestMVCCInventorySegmentRewrite(t *testing.T) {
 func TestMVCCInventorySegmentCompaction(t *testing.T) {
 	for _, retained := range []bool{true, false} {
 		o, _ := offlineBaselineFixture(t, retained)
-		image, err := readInventoryWAL(filepath.Join(o.DataDir, walDirName))
+		image, err := readInventoryWAL(t.Context(), filepath.Join(o.DataDir, walDirName))
 		require.NoError(t, err)
 		snapshot, err := selectInventorySnapshot(o.DataDir, image)
 		require.NoError(t, err)
@@ -108,7 +109,7 @@ func TestMVCCInventorySegmentCompaction(t *testing.T) {
 
 func TestMVCCInventoryPhysicalReplay(t *testing.T) {
 	dir := inventorySegmentFixture(t, 1, false, false)
-	image, err := readInventoryWAL(filepath.Join(dir, walDirName))
+	image, err := readInventoryWAL(t.Context(), filepath.Join(dir, walDirName))
 	require.NoError(t, err)
 	require.NoError(t, validateInventorySegmentStart(image, nil))
 	r := image.inventory
@@ -143,7 +144,7 @@ func TestMVCCInventorySparseCommittedRewrite(t *testing.T) {
 	require.NoError(t, w.Save(state, []*raftpb.Entry{entry(2, "before")}))
 	require.NoError(t, w.Save(state, []*raftpb.Entry{entry(1, "prefix"), entry(2, "after")}))
 	require.NoError(t, w.Close())
-	_, err = readInventoryWAL(dir)
+	_, err = readInventoryWAL(t.Context(), dir)
 	require.ErrorContains(t, err, "replaces a committed entry")
 }
 
@@ -189,4 +190,18 @@ func TestMVCCInventoryCommittedDigest(t *testing.T) {
 	require.NotEqual(t, a.CommittedDigest, b.CommittedDigest)
 	require.Equal(t, a.CommittedDigest, c.CommittedDigest)
 	require.NotEqual(t, a.PhysicalDigest, c.PhysicalDigest)
+}
+
+func TestMVCCInventoryWALScanCancellation(t *testing.T) {
+	options, _ := offlineBaselineFixture(t, true)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	image := newBaselineWALImage()
+	image.scanContext = ctx
+	image.inspectEntry = func(*raftpb.Entry) error {
+		cancel()
+		return nil
+	}
+	err := readBaselineSegments(filepath.Join(options.DataDir, walDirName), image)
+	require.ErrorIs(t, err, context.Canceled)
 }

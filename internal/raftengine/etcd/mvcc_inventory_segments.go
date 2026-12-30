@@ -1,6 +1,7 @@
 package etcd
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"path/filepath"
@@ -13,8 +14,9 @@ import (
 
 // Inspect entries before the baseline decoder projects a rewrite onto the
 // retained log. Keep evidence only for committed entries a retry truncates.
-func readInventoryWAL(dir string) (*baselineWALImage, error) {
+func readInventoryWAL(ctx context.Context, dir string) (*baselineWALImage, error) {
 	image := newBaselineWALImage()
+	image.scanContext = ctx
 	image.keepPayloads = true
 	image.inventory = &inventoryReplay{}
 	image.segmentWitness = sha256.New()

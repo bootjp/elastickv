@@ -321,7 +321,7 @@ func (readback *mvccWALSaveReadback) finish(image *baselineWALImage) func(*os.Fi
 		if empty || end < readback.before.LastRecordEnd {
 			return errors.New("previous authenticated WAL boundary is missing")
 		}
-		if err := baselineZeroTail(file, end); err != nil {
+		if err := baselineZeroTail(context.Background(), file, end); err != nil {
 			return err
 		}
 		if err := verifyAndHashMVCCWALSegment(image.segmentWitness, file, end, readback.before); err != nil {
@@ -418,11 +418,15 @@ func hashWALSharedPrefix(previous, next hash.Hash, file *os.File, end int64) err
 }
 
 func hashSynchronizedWALSegment(h hash.Hash, f *os.File, end int64) error {
+	return hashSynchronizedWALSegmentContext(context.Background(), h, f, end)
+}
+
+func hashSynchronizedWALSegmentContext(ctx context.Context, h hash.Hash, f *os.File, end int64) error {
 	if end <= 0 {
 		return errors.New("invalid WAL record boundary")
 	}
 	writeWALSegmentHeader(h, f, end)
-	return hashWALSegmentBytes(h, f, 0, end)
+	return copyWALSegmentBytes(h, migrationContextReader{ctx: ctx, r: io.NewSectionReader(f, 0, end)}, end)
 }
 
 func writeWALSegmentHeader(h hash.Hash, f *os.File, end int64) {
@@ -431,11 +435,15 @@ func writeWALSegmentHeader(h hash.Hash, f *os.File, end int64) {
 }
 
 func hashWALSegmentBytes(w io.Writer, f *os.File, start, end int64) error {
-	n, err := io.Copy(w, io.NewSectionReader(f, start, end-start))
+	return copyWALSegmentBytes(w, io.NewSectionReader(f, start, end-start), end-start)
+}
+
+func copyWALSegmentBytes(w io.Writer, r io.Reader, length int64) error {
+	n, err := io.Copy(w, r)
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	if n != end-start {
+	if n != length {
 		return errors.WithStack(io.ErrUnexpectedEOF)
 	}
 	return nil
