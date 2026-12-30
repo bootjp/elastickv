@@ -231,11 +231,21 @@ func v4ReservationBudget(phaseD bool) time.Duration {
 }
 
 func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4DedicatedTSOPeer, phaseD bool) (uint64, error) {
+	var retries v4ReservationRetries
+	floor, err := retries.reserve(parent, caller, leader, phaseD)
+	// A later refusal does not resolve an earlier disconnect. Keep its
+	// cause even when the parent ends before the next dispatch check.
+	if err != nil && retries.interrupted != nil && !errors.Is(err, retries.interrupted) {
+		return 0, errors.Join(err, retries.interrupted)
+	}
+	return floor, err
+}
+
+func (retries *v4ReservationRetries) reserve(parent context.Context, caller, leader v4DedicatedTSOPeer, phaseD bool) (uint64, error) {
 	// The single deadline includes time spent waiting between attempts.
 	ctx, cancel := context.WithTimeout(parent, v4ReservationBudget(phaseD))
 	defer cancel()
 	deadline, _ := ctx.Deadline()
-	var retries v4ReservationRetries
 	for {
 		if err := v4ReservationContextError(ctx); err != nil {
 			return 0, errors.Join(err, retries.last)
@@ -260,7 +270,7 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 		// as a preflight check. This fixture expects one reservation at a
 		// time. If the window advanced during the failed RPC, fail closed.
 		if end := leader.state.AllocationFloor(); end > applied {
-			return 0, errors.Wrapf(errors.Join(retries.interrupted, err), "allocation advanced during failed reservation (before=%d, end=%d)", applied, end)
+			return 0, errors.Wrapf(err, "allocation advanced during failed reservation (before=%d, end=%d)", applied, end)
 		}
 		if !caller.retryV4Reservation(err, phaseD, generation) {
 			return 0, errors.WithStack(err)
@@ -320,7 +330,7 @@ func (r v4ReservationRetries) dispatchError(ctx context.Context, current uint64)
 	if r.interrupted == nil || current <= r.before {
 		return nil
 	}
-	return errors.Wrapf(r.interrupted, "allocation advanced after disconnect (before=%d, end=%d)", r.before, current)
+	return errors.Wrapf(r.last, "allocation advanced after disconnect (before=%d, end=%d)", r.before, current)
 }
 
 func v4ReservationInterrupted(err error) bool {
@@ -1625,7 +1635,7 @@ func TestV4ReservationLateApplyAfterDisconnect(t *testing.T) {
 				for _, interrupted := range []int{1, 2, 3} {
 					for _, duringLookup := range []bool{false, true} {
 						// A single timestamp may cross a physical HLC boundary.
-						for _, w := range []struct{ before, end uint64 }{{10, 11}, {42, 1 << kv.HLCLogicalBits}} {
+						for _, w := range []struct{ before, end uint64 }{{10, 11}, {42, 43}, {42, 1 << kv.HLCLogicalBits}} {
 							synctest.Test(t, func(t *testing.T) {
 								checkV4LateApply(t, phaseD, tc.refusal, interrupted, duringLookup, w.before, w.end)
 							})
@@ -1682,6 +1692,12 @@ func checkV4UnchangedAfterDisconnect(t *testing.T, phaseD bool, refusal error, r
 
 func checkV4LateApply(t *testing.T, phaseD bool, refusal error, interrupted int, duringLookup bool, before, end uint64) {
 	t.Helper()
+	// The TSO end can move from 42 to 43 even if the independently
+	// sampled data floor is already 100. Detect any such movement.
+	var dataFloor uint64
+	if !phaseD {
+		dataFloor = 100
+	}
 	state := newV4ReservationState(t, phaseD)
 	applyV4ReservationEnd(t, state, before)
 	applied := make(chan any, 1)
@@ -1707,10 +1723,12 @@ func checkV4LateApply(t *testing.T, phaseD bool, refusal error, interrupted int,
 			return true, refusal
 		}
 		// A later valid window must not mask an earlier lost allocation.
-		r.PreviousAllocationFloor, r.Timestamp = end, end+1
-		applyV4ReservationEnd(t, state, end+1)
+		r.PreviousAllocationFloor = max(dataFloor, end)
+		r.Timestamp = r.PreviousAllocationFloor + 1
+		applyV4ReservationEnd(t, state, r.Timestamp)
 		return true, nil
 	})
+	leader.cutoverFloor = dataFloor
 	if duringLookup {
 		// The retry starts after 100ms. Its generation read can block on
 		// the owner lock while the previous request takes effect.
@@ -1940,6 +1958,78 @@ func TestV4ReservationChecksFirstMarkerAfterInterruption(t *testing.T) {
 	}
 }
 
+type v4ReservationExit struct {
+	name   string
+	expire time.Duration
+	cancel bool
+	lookup bool
+}
+
+func TestV4ReservationTracksInterruptedCallUntilExit(t *testing.T) {
+	for _, tc := range []v4ReservationExit{
+		{"expired in backoff", 175 * time.Millisecond, false, false},
+		{"canceled in backoff", 175 * time.Millisecond, true, false},
+		{"expired in generation lookup", 225 * time.Millisecond, false, true},
+		{"canceled in generation lookup", 225 * time.Millisecond, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, phaseD := range []bool{false, true} {
+				synctest.Test(t, func(t *testing.T) {
+					tc.check(t, phaseD)
+				})
+			}
+		})
+	}
+}
+
+func (tc v4ReservationExit) check(t *testing.T, phaseD bool) {
+	t.Helper()
+	state := newV4ReservationState(t, phaseD)
+	applyV4ReservationEnd(t, state, 10)
+	lost := status.Error(codes.Unavailable, "reservation disconnected")
+	parent, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	expected := context.Canceled
+	if tc.cancel {
+		time.AfterFunc(tc.expire, cancel)
+	} else {
+		var stop context.CancelFunc
+		parent, stop = context.WithTimeout(parent, tc.expire)
+		defer stop()
+		expected = context.DeadlineExceeded
+	}
+	start := time.Now()
+	calls := 0
+	applied := make(chan any, 1)
+	caller, leader := newV4ReservationPeers(t, phaseD, state, func(context.Context, *pb.GetTimestampResponse) (bool, error) {
+		calls++
+		if calls == 1 {
+			return true, lost
+		}
+		time.AfterFunc(50*time.Millisecond, func() {
+			applied <- state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOF\x01"), 11))
+		})
+		return true, raftadmission.ErrStale
+	})
+	if tc.lookup {
+		caller.sessionGeneration = func() uint64 {
+			if calls == 2 {
+				<-parent.Done()
+			}
+			return 1
+		}
+	}
+	floor, err := requestV4DedicatedTimestamp(parent, caller, leader, phaseD)
+	require.Equal(t, tc.expire, time.Since(start))
+	require.Equal(t, 2, calls)
+	require.Zero(t, floor)
+	require.Equal(t, uint64(11), state.AllocationFloor())
+	require.Nil(t, <-applied)
+	require.ErrorIs(t, err, expected)
+	require.ErrorIs(t, err, raftadmission.ErrStale)
+	require.ErrorIs(t, err, lost)
+}
+
 func TestV4ReservationInterruptedAcrossRefusals(t *testing.T) {
 	lost := status.Error(codes.Unavailable, "transport is closing")
 	refused := raftadmission.ErrStale
@@ -1995,6 +2085,7 @@ func checkV4InterruptedRetries(t *testing.T, phaseD bool, failures []error, adva
 	}
 	if stop {
 		require.ErrorIs(t, err, failures[0])
+		require.ErrorIs(t, err, failures[len(failures)-1])
 		require.Zero(t, floor)
 		require.Equal(t, len(failures), calls)
 		require.Equal(t, uint64(11), state.AllocationFloor())

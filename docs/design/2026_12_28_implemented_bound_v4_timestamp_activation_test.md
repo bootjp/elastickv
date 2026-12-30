@@ -144,6 +144,8 @@ A disconnect, cancellation or timeout without an allocator response can
 return before the log entry applies. If the end advances before the next
 attempt, keep the original error and do not issue that attempt. Keep
 checking against the first interrupted call across subsequent refusals.
+If the parent ends after another refusal, keep the interruption, last
+refusal and parent error together, including during generation lookup.
 A refusal proves only that its own request did not append. Conversely,
 an allocation that predates the disconnect is already part of its
 baseline. Comparing observed ends cannot exclude an entry still in
