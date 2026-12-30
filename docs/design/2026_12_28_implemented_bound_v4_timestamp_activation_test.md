@@ -119,8 +119,11 @@ must confirm cutover and return timestamps above the previous allocation
 and the applicable Phase D floor. Sample the applied allocation floor
 and Phase D state before each RPC. The sample prevents an old reply
 from validating itself against its own earlier window after a leader
-change. For an unambiguous first activation, the previous floor must
-equal the new marker and the timestamp must be its immediate successor.
+change. A new marker must strictly exceed the last allocation observed
+before Phase D so legacy lock resolution has at least one timestamp
+available. Retain that check if a failed call applied just the marker.
+For an unambiguous first activation, the previous floor must equal the
+new marker and the timestamp must be its immediate successor.
 After a disconnect, the first attempt may apply just its marker between
 the retry's sample and the leader's read barrier. In that case the
 allocator can already use its active clock. Allow the timestamp to jump,
