@@ -66,6 +66,8 @@ func TestDynamoItemFrameShape(t *testing.T) {
 		"malformed index":   func(r *pb.Request) { r.Mutations[3].Key = []byte(DynamoGSIPrefix + "table|") },
 		"foreign source":    func(r *pb.Request) { r.Mutations[2].Key = []byte(DynamoItemPrefix + "other|1|b") },
 		"foreign index":     func(r *pb.Request) { r.Mutations[3].Key = []byte(DynamoGSIPrefix + "other|2|idx|a") },
+		"older index put":   func(r *pb.Request) { r.Mutations[3].Key = []byte(DynamoGSIPrefix + "table|1|idx|a") },
+		"newer index put":   func(r *pb.Request) { r.Mutations[3].Key = []byte(DynamoGSIPrefix + "table|3|idx|a") },
 		"wrong index value": func(r *pb.Request) { r.Mutations[3].Value = other },
 		"invalid delete":    func(r *pb.Request) { r.Mutations[2].Value = other },
 		"cas":               func(r *pb.Request) { r.Mutations[1].ExpectedCommitTs = 11 },
