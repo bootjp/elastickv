@@ -6,20 +6,68 @@ import (
 
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/kv/migrationwire"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
+	v4 "github.com/bootjp/elastickv/store/migrationv4"
 	"github.com/stretchr/testify/require"
 )
 
-func TestDynamoItemReceiptMigrationUsesItemRoute(t *testing.T) {
+func TestDynamoItemReceiptProtectedExportAndVerification(t *testing.T) {
+	ctx := t.Context()
+	opened, err := store.NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, opened.Close()) })
+	st, ok := opened.(interface {
+		store.MVCCStore
+		store.MVCCHistoryRetainer
+		v4ExportPlanner
+	})
+	require.True(t, ok)
 	primary := []byte(DynamoItemPrefix + "table|1|item")
 	receipt := store.DynamoItemReceiptKey(primary)
-	start := []byte("!txn|meta|")
-	bracket := distribution.MigrationBracket{Start: start, End: store.PrefixScanEnd(start), RequiresRouteKeyCheck: true}
+	other := store.DynamoItemReceiptKey([]byte(DynamoItemPrefix + "unrelated|1|item"))
 	route := dynamoRouteKey(primary)
-	require.Equal(t, route, routeFilterKey(receipt))
-	require.True(t, bracket.ContainsRoutedKey(receipt, route, store.PrefixScanEnd(route), routeFilterKey))
-	require.False(t, bracket.ContainsRoutedKey(receipt, []byte("r"), []byte("s"), routeFilterKey))
+	end := store.PrefixScanEnd(route)
+	manifest, err := distribution.PlanMigrationV4Manifest(route, end)
+	require.NoError(t, err)
+
+	hold := store.MVCCHistoryHold{Source: store.MigrationCaptureIdentity{JobID: 4, SourceGroupID: 2,
+		Generation: 1, Index: 8, Lineage: [32]byte{3}}, ConfigurationIndex: 1, PrepareIndex: 9,
+		Start: route, End: end}
+	_, err = st.ApplyMVCCHistoryHold(ctx, 9, hold, store.MVCCHistoryPrepare)
+	require.NoError(t, err)
+	hold.Floor = 10
+	_, err = st.ApplyMVCCHistoryHold(ctx, 10, hold, store.MVCCHistoryConfirm)
+	require.NoError(t, err)
+	require.NoError(t, st.PutAt(ctx, receipt, []byte("moved"), 12, 0))
+	require.NoError(t, st.PutAt(ctx, other, []byte("stays"), 13, 0))
+
+	for _, entry := range manifest.Entries() {
+		if entry.Family != distribution.MigrationFamilyTxnMeta {
+			continue
+		}
+		require.Equal(t, distribution.MigrationV4Export, entry.Disposition)
+		header := &v4.JobHeader{JobID: 4, SourceGroupID: 2, TargetGroupID: 7,
+			SourceLineage: []byte("source"), TargetLineage: []byte("target"),
+			OwnershipGeneration: "0123456789abcdef", DescriptorDigest: restoredRouteDigest(t),
+			SourceConfigurationIndex: 1, TargetConfigurationIndex: 5, BracketID: entry.BracketID,
+			RouteStart: route, RouteEnd: end, PhysicalStart: entry.Start, PhysicalEnd: entry.End,
+			SourceHoldID: []byte("source hold"), TargetHoldID: []byte("target hold"), HistoryFloor: 10, FencedCut: 14}
+		codec := migrationwire.Codec{}
+		limits := store.MigrationV4PageLimits{ScanRows: 32, Rows: 16, KeyBytes: 4096, Bytes: 65536}
+		source := v4BracketProjection(header, entry)
+		page, err := st.PlanV4ExportPage(ctx, codec, source, hold, limits, 1, nil)
+		require.NoError(t, err)
+		require.True(t, page.Page.Terminal)
+		require.Len(t, page.Page.OrderedEvents.Events, 1)
+		require.Equal(t, receipt, page.Page.OrderedEvents.Events[0].RawKey)
+		require.Equal(t, []byte("moved"), page.Page.OrderedEvents.Events[0].Payload)
+		target := v4BracketProjection(header.Clone(), entry)
+		require.NoError(t, store.VerifyV4SourceExportPage(codec, target, limits, &page.Page, page.Evidence))
+		return
+	}
+	t.Fatal("manifest omits the transaction metadata bracket")
 }
 
 // The first two operations are planned against the same snapshot. The
