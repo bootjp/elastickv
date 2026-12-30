@@ -517,6 +517,62 @@ func TestMVCCInventorySnapshotRejectsInvalidReclamationMetadata(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestMVCCInventorySnapshotRejectsReclamationReleaseBeyondCut(t *testing.T) {
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	hold := prepareTestHistoryHold(t, st)
+	hold.Floor = 2
+	reclamation := MVCCHistoryReclamation{
+		Hold: hold, Key: []byte("key"), AnchorTS: 2, AnchorDigest: [32]byte{1}, DeleteIndex: 14,
+	}
+	raw, err := json.Marshal([]mvccReclamationState{{MVCCHistoryReclamation: reclamation, ReleaseIndex: 16}})
+	require.NoError(t, err)
+	require.NoError(t, st.ApplyRaftEntry(t.Context(), 14, func(ctx context.Context) error {
+		return st.StageRaftControlMetadata(ctx, mvccHistoryReclamationKey, raw)
+	}))
+	body := inventorySnapshotBytes(t, st)
+	_, err = InspectMVCCSnapshotRange(t.Context(), bytes.NewReader(body), 0, 15)
+	require.ErrorIs(t, err, ErrStaleMVCCHistoryHold)
+	_, err = InspectMVCCSnapshotRange(t.Context(), bytes.NewReader(body), 0, 16)
+	require.NoError(t, err)
+}
+
+func TestMVCCInventorySnapshotChecksNewestConfiguration(t *testing.T) {
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	key := MigrationConfigurationIndexKey()
+	require.NoError(t, st.SetDurableAppliedIndex(4))
+	require.NoError(t, st.db.Set(st.keys.point(key, 1), encodeValue([]byte{1}, false, 0, encStateCleartext), pebble.Sync))
+	_, err := InspectMVCCSnapshot(t.Context(), bytes.NewReader(inventorySnapshotBytes(t, st)), 4)
+	require.Error(t, err)
+	require.NoError(t, st.db.Set(st.keys.point(key, 2),
+		encodeValue(binary.BigEndian.AppendUint64(nil, 5), false, 0, encStateCleartext), pebble.Sync))
+	body := inventorySnapshotBytes(t, st)
+	_, err = InspectMVCCSnapshot(t.Context(), bytes.NewReader(body), 4)
+	require.ErrorContains(t, err, "snapshot configuration is ahead of the Raft cut")
+	_, err = InspectMVCCSnapshotRange(t.Context(), bytes.NewReader(body), 0, 5)
+	require.NoError(t, err)
+}
+
+func TestMVCCInventorySnapshotReportsStandaloneRouteActivation(t *testing.T) {
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	ctx := context.WithValue(t.Context(), routeActivationStageKey{}, true)
+	require.NoError(t, st.ApplyRaftEntry(ctx, 4, func(ctx context.Context) error {
+		return st.StageRaftControlMetadata(ctx, []byte(routeActivationKey), []byte{1})
+	}))
+	_, err := InspectMVCCSnapshot(t.Context(), bytes.NewReader(inventorySnapshotBytes(t, st)), 4)
+	require.ErrorIs(t, err, ErrInventorySnapshotProtection)
+}
+
+func inventorySnapshotBytes(t *testing.T, st *pebbleStore) []byte {
+	t.Helper()
+	image, err := st.Snapshot()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, image.Close()) }()
+	var body bytes.Buffer
+	_, err = image.WriteTo(&body)
+	require.NoError(t, err)
+	return body.Bytes()
+}
+
 func TestMVCCInventorySnapshotHistoryHold(t *testing.T) {
 	for _, applied := range []uint64{11, 12} {
 		s := openTestMemComparableStore(t, pebbleMemComparableKeys)

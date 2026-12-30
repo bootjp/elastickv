@@ -12,10 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/client/pkg/v3/fileutil"
 	"golang.org/x/sys/unix"
 )
 
@@ -57,6 +59,52 @@ func TestMVCCInventoryKeepsLock(t *testing.T) {
 		require.True(t, os.SameFile(first, last))
 		require.Equal(t, first.ModTime(), last.ModTime())
 	}
+}
+
+func TestMVCCInventoryHoldsNativeLocksDuringFSMRead(t *testing.T) {
+	dir := inventoryFixture(t, 2, "EKVPBBL2")
+	segments, err := filepath.Glob(filepath.Join(dir, "wal", "*.wal"))
+	require.NoError(t, err)
+	require.Len(t, segments, 1)
+
+	var report MVCCInventory
+	var checks int
+	ctx := inventoryLockProbeContext{Context: t.Context(), probe: func() {
+		if report.WAL == nil || checks == 2 {
+			return
+		}
+		checks++
+		if checks != 2 { // The first check precedes opening Pebble.
+			return
+		}
+		assertInventoryLockAvailable(t, filepath.Join(dir, BootstrapOfflineDataPath, "LOCK"), false)
+		native, err := etcd.AcquireRaftDirectoryOwnership(dir)
+		if err == nil {
+			_ = native.Close()
+		}
+		require.Error(t, err)
+		segment, err := fileutil.TryLockFile(segments[0], os.O_RDWR, 0o600)
+		if err == nil {
+			_ = segment.Close()
+		}
+		require.Error(t, err)
+	}}
+	report.inspectWithOwnership(ctx, dir)
+	require.Empty(t, report.Blockers)
+	require.Equal(t, 2, checks)
+	owner, err := etcd.AcquireOfflineMVCCInventoryOwnership(dir)
+	require.NoError(t, err)
+	require.NoError(t, owner.Close())
+}
+
+type inventoryLockProbeContext struct {
+	context.Context
+	probe func()
+}
+
+func (c inventoryLockProbeContext) Err() error {
+	c.probe()
+	return c.Context.Err()
 }
 
 const lockPathEnv = "ELASTICKV_TEST_INVENTORY_LOCK"

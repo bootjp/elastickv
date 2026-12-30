@@ -104,19 +104,23 @@ func (s *pebbleStore) offlineConfigurationIndex(ctx context.Context, out *Offlin
 	if err != nil {
 		return 0, errors.WithStack(err)
 	}
-	value, err := decodeValueView(raw)
-	if err != nil {
-		return 0, errors.WithStack(err)
-	}
-	if value.Tombstone || value.ExpireAt != 0 || value.EncState != encStateCleartext {
-		return 0, errors.New("unverifiable durable configuration")
-	}
-	state, err := DecodeMigrationNamespaceConfiguration(value.Value)
+	state, err := decodeInventoryConfiguration(raw)
 	if state.Index > out.AppliedIndex {
 		return 0, errors.New("durable configuration is ahead of the FSM")
 	}
 	out.ConfigurationMembers = state.Members
 	return state.Index, err
+}
+
+func decodeInventoryConfiguration(raw []byte) (MigrationNamespaceConfiguration, error) {
+	value, err := decodeValueView(raw)
+	if err != nil {
+		return MigrationNamespaceConfiguration{}, errors.WithStack(err)
+	}
+	if value.Tombstone || value.ExpireAt != 0 || value.EncState != encStateCleartext {
+		return MigrationNamespaceConfiguration{}, errors.New("unverifiable durable configuration")
+	}
+	return DecodeMigrationNamespaceConfiguration(value.Value)
 }
 
 func inventoryReplayStatus(record *mvccStartupReplayRecord) string {
@@ -296,6 +300,9 @@ var ErrInventorySnapshotProtection = errors.New("snapshot contains protection ev
 type inventorySnapshotRows struct {
 	appliedKey, activationKey, holdKey, reclamationKey []byte
 	applied                                            uint64
+	configurationKey                                   []byte
+	configurationIndex                                 uint64
+	configurationSeen                                  bool
 	activation                                         MVCCActivation
 	hold                                               *MVCCHistoryHold
 	reclamations                                       []mvccReclamationState
@@ -321,6 +328,9 @@ func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, mi
 		holdKey:        pebbleMemComparableKeys.meta(hold),
 		appliedKey:     pebbleMemComparableKeys.meta(metaAppliedIndexBytes),
 		activationKey:  pebbleMemComparableKeys.meta(activation),
+	}
+	if !external {
+		rows.configurationKey = MigrationConfigurationIndexKey()
 	}
 	if err := verifyBaselineBody(ctx, input, watermark, rows.visit); err != nil {
 		return nil, err
@@ -350,6 +360,9 @@ func (r *inventorySnapshotRows) unsupportedEvidence() error {
 }
 
 func (r *inventorySnapshotRows) verifyAppliedMetadata(index uint64) error {
+	if r.configurationIndex > index {
+		return errors.New("snapshot configuration is ahead of the Raft cut")
+	}
 	if r.activation.Index > index {
 		return errors.New("snapshot activation is ahead of its applied index")
 	}
@@ -384,6 +397,20 @@ func (r *inventorySnapshotRows) visit(raw, value []byte) error {
 	if bytes.Equal(raw, r.appliedKey) {
 		r.applied, err = baselineUint64(value)
 		return err
+	}
+	return r.visitSnapshotProjection(raw, value, encrypted)
+}
+
+func (r *inventorySnapshotRows) visitSnapshotProjection(raw, value []byte, encrypted bool) error {
+	if r.configurationKey != nil && !r.configurationSeen {
+		if _, match := pebbleMemComparableKeys.exactVersion(raw, r.configurationKey); match {
+			r.configurationSeen = true
+			if !encrypted {
+				cfg, err := decodeInventoryConfiguration(value)
+				r.configurationIndex = cfg.Index
+				return err
+			}
+		}
 	}
 	return r.visitRetentionMetadata(raw, value)
 }
@@ -489,7 +516,7 @@ func inventoryProtectedKey(key []byte) bool {
 	if !ok {
 		return false
 	}
-	if bytes.HasPrefix(suffix, []byte("J/activation-prepared/")) {
+	if bytes.Equal(suffix, []byte(routeActivationKey)) || bytes.HasPrefix(suffix, []byte("J/activation-prepared/")) {
 		return true
 	}
 	for _, prefix := range []string{"P/", "B/activation/"} {
