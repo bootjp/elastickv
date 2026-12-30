@@ -163,20 +163,39 @@ func TestStorageOnlyComputeWriter(t *testing.T) {
 	conn := dialComputeTest(t, ca, addr, "compute.example")
 	client := adapter.RedisComputeClient{Read: pb.NewComputeReadClient(conn), Write: pb.NewComputeWriteClient(conn)}
 	key := []byte("cache:counter")
-	var result []byte
-	var closeSession bool
-	require.Eventually(t, func() bool {
-		result, closeSession = client.Command(t.Context(), [][]byte{[]byte("SET"), key, []byte("41")})
-		return closeSession || !strings.HasPrefix(string(result), "-TRYAGAIN")
-	}, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
-	require.Equal(t, "+OK\r\n", string(result))
-	require.False(t, closeSession)
-	for _, tc := range []struct{ cmd, want string }{{"INCR", ":42\r\n"}, {"GET", "$2\r\n42\r\n"}, {"GETDEL", "$2\r\n42\r\n"}, {"GET", "$-1\r\n"}} {
-		result, closeSession = client.Command(t.Context(), [][]byte{[]byte(tc.cmd), key})
-		require.Equal(t, tc.want, string(result), tc.cmd)
-		require.False(t, closeSession)
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"SET", "41"}, "+OK\r\n"},
+		{[]string{"INCR"}, ":42\r\n"},
+		{[]string{"GET"}, "$2\r\n42\r\n"},
+		{[]string{"GETDEL"}, "$2\r\n42\r\n"},
+		{[]string{"GET"}, "$-1\r\n"},
+	} {
+		cmd := tc.args[0]
+		args := [][]byte{[]byte(cmd), key}
+		for _, arg := range tc.args[1:] {
+			args = append(args, []byte(arg))
+		}
+		// A GET takes a new snapshot. Only replay mutations explicitly
+		// rejected before application, never an unknown write outcome.
+		var reply []byte
+		var closeSession bool
+		require.Eventually(t, func() bool {
+			reply, closeSession = client.Command(t.Context(), args)
+			if closeSession {
+				return true
+			}
+			if cmd == "GET" {
+				return !strings.HasPrefix(string(reply), "-TRYAGAIN ")
+			}
+			return string(reply) != "-TRYAGAIN write not applied\r\n"
+		}, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval, "%s kept returning TRYAGAIN", cmd)
+		require.False(t, closeSession, "%s: %q", cmd, reply)
+		require.Equal(t, tc.want, string(reply), cmd)
 	}
-	result, closeSession = client.Command(t.Context(), [][]byte{[]byte("INCR"), []byte("else:key")})
+	result, closeSession := client.Command(t.Context(), [][]byte{[]byte("INCR"), []byte("else:key")})
 	require.Contains(t, string(result), "-NOPERM")
 	require.False(t, closeSession)
 	require.NoError(t, process.Signal(syscall.SIGTERM))

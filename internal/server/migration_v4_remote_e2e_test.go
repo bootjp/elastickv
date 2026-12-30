@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -108,9 +109,17 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	transferV4Leadership(t, t.Context(), targetLeader, remoteTarget, targetIdentities[targetIndex])
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
+	// Keep background lease proposals out of Phase D while its seal and
+	// release fan out across both durable data groups. Resume before serving reads.
+	var reserving atomic.Bool
+	for _, node := range nodes {
+		node.coordinate.SetHLCLeaseRenewalBlocker(reserving.Load)
+	}
 	activateProtectedV4RedisPrefixFences(t, nodes, targets)
 	seedV4ResolvedLockHistory(t, ctx, leader)
+	reserving.Store(true)
 	phaseDFloor := activateV4DedicatedPhaseD(t, ctx, tso)
+	reserving.Store(false)
 	assertV4PrepareDrainPending(t, ctx, nodes[targetIndex])
 	for i, node := range nodes {
 		runV4PrepareDrain(node)
@@ -1021,7 +1030,9 @@ func enableV4HistoryQuorum(t *testing.T, rt *clusterbootstrap.GroupRuntime, iden
 	conf, _, ready := testutil.RequireType[scopedMigrationNativeConfiguration](t, rt.Engine).NativeConfigurationSnapshot()
 	require.True(t, ready)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		// Both ordered fence proposals must commit in one attempt. Share
+		// the existing convergence budget across at least three attempts.
+		ctx, cancel := context.WithTimeout(t.Context(), enablementE2EWait/4)
 		defer cancel()
 		enableV4HistoryFences(c, ctx, rt)
 	}, enablementE2EWait, 35*time.Millisecond)
