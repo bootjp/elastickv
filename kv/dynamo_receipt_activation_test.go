@@ -233,22 +233,21 @@ type legacyReceiptRouteEngine struct{ *receiptRouteEngine }
 
 func (*legacyReceiptRouteEngine) RequiresDynamoItemReceipts() bool { return false }
 
-func TestDynamoReceiptDefaultOffFollowerIgnoresStaleReceiptMarker(t *testing.T) {
+func TestDynamoReceiptDefaultOffFollowerKeepsV4AtRecoveredCut(t *testing.T) {
 	prior := raftengine.NativeConfiguration{Index: 5, Voters: []uint64{7, 8, 9}}
 	st := &receiptRouteStore{MVCCStore: store.NewMVCCStore(), prior: attemptMarker(7, prior)}
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	engine := &legacyReceiptRouteEngine{receiptRouteEngine: &receiptRouteEngine{role: raftengine.StateFollower, conf: prior}}
 	engine.conf.Index = 20
 	group := &ShardGroup{Store: st, Engine: engine, leaderRead: func(context.Context) (leaseReadResult, error) {
-		t.Fatal("a group without item receipts must use its existing follower path")
-		return leaseReadResult{}, nil
+		return leaseReadResult{appliedIndex: 20}, nil
 	}}
 	routes := distribution.NewEngine()
 	applyComposed1Snapshot(t, routes, 1, []distribution.RouteDescriptor{{RouteID: 3, GroupID: 7}})
 	shards := NewShardStore(routes, map[uint64]*ShardGroup{7: group})
 	forward, err := shards.CanForwardDynamoTableReceipt(t.Context(), []byte(DynamoItemPrefix+"t|1|a"))
 	require.NoError(t, err)
-	require.False(t, forward)
+	require.True(t, forward)
 }
 
 func TestDynamoReceiptUncertifiedFollowerUsesLegacyWithoutReadFence(t *testing.T) {

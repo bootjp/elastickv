@@ -360,10 +360,7 @@ func TestDynamoReceiptRestartRecertifiesWithOptionDisabled(t *testing.T) {
 		required, err := raftbootstrap.DynamoReceiptFence(dir)
 		require.NoError(t, err)
 		require.True(t, required)
-		db, err := store.NewPebbleStore(filepath.Join(dir, "fsm.db"))
-		require.NoError(t, err)
-		receipts := c.scan(db, "!txn|meta|ddb-item|")
-		require.NoError(t, db.Close())
+		receipts := c.itemReceipts(node.id)
 		require.Len(t, receipts, 3)
 		if expected == nil {
 			expected = receipts
@@ -371,6 +368,14 @@ func TestDynamoReceiptRestartRecertifiesWithOptionDisabled(t *testing.T) {
 			require.Equal(t, expected, receipts)
 		}
 	}
+}
+
+func (c *receiptCluster) itemReceipts(nodeID string) []*store.KVPair {
+	c.t.Helper()
+	db, err := store.NewPebbleStore(filepath.Join(c.dir, nodeID, "fsm.db"))
+	require.NoError(c.t, err)
+	defer func() { require.NoError(c.t, db.Close()) }()
+	return c.scan(db, "!txn|meta|ddb-item|")
 }
 
 func (c *receiptCluster) waitReceiptCapability(node receiptProcess) {
@@ -382,12 +387,22 @@ func (c *receiptCluster) waitReceiptCapability(node receiptProcess) {
 	}, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
 }
 
-func TestDynamoReceiptPhysicalRestoreStartsWithOptionDisabled(t *testing.T) {
+func TestDynamoReceiptPhysicalRestore(t *testing.T) {
+	t.Run("retains the existing fence", func(t *testing.T) {
+		testDynamoReceiptPhysicalRestore(t, true, false, 1)
+	})
+	t.Run("can enroll before the first restored startup", func(t *testing.T) {
+		testDynamoReceiptPhysicalRestore(t, false, true, 0)
+	})
+}
+
+func testDynamoReceiptPhysicalRestore(t *testing.T, sourceRequired, restoreOption bool, priorReceiptCount int) {
+	t.Helper()
 	// Snapshot offload already rejects snapshots with these GC control rows.
 	t.Setenv(redisFenceGCEnv, "false")
 	t.Setenv(txnDecisionGCEnv, "false")
 	c := newReceiptCluster(t, 1, 0)
-	c.start(0, "", true)
+	c.start(0, "", sourceRequired)
 	leader := c.waitLeader()
 	c.call(leader, "CreateTable", `{"TableName":"receipt-test","AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],"KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],"BillingMode":"PAY_PER_REQUEST"}`)
 	c.put(leader, 0)
@@ -396,6 +411,8 @@ func TestDynamoReceiptPhysicalRestoreStartsWithOptionDisabled(t *testing.T) {
 	c.drain()
 
 	node := c.nodes[leader]
+	before := c.itemReceipts(node.id)
+	require.Len(t, before, priorReceiptCount)
 	root := t.TempDir()
 	source := filepath.Join(root, "source")
 	payload := filepath.Join(root, "physical.fsm")
@@ -405,7 +422,7 @@ func TestDynamoReceiptPhysicalRestoreStartsWithOptionDisabled(t *testing.T) {
 	}}
 	_, err := etcdraftengine.PreparePhysicalSnapshotRestore(etcdraftengine.PhysicalSnapshotRestoreOptions{
 		Context: t.Context(), InputFSMPath: payload, DataDir: source,
-		Index: status.GetCommitIndex(), Term: status.GetTerm(), Peers: peers, DynamoReceipts: true,
+		Index: status.GetCommitIndex(), Term: status.GetTerm(), Peers: peers, DynamoReceipts: sourceRequired,
 	})
 	require.NoError(t, err)
 	objects, err := snapshotoffload.NewLocalStore(filepath.Join(root, "objects"))
@@ -416,7 +433,7 @@ func TestDynamoReceiptPhysicalRestoreStartsWithOptionDisabled(t *testing.T) {
 		Store: objects, DataDir: source, GroupID: group, SourceCluster: "receipt-source",
 	})
 	require.NoError(t, err)
-	require.True(t, manifest.DynamoReceipts)
+	require.Equal(t, sourceRequired, manifest.DynamoReceipts)
 
 	c.dir = t.TempDir()
 	sourcePayload, err := os.ReadFile(payload)
@@ -427,10 +444,15 @@ func TestDynamoReceiptPhysicalRestoreStartsWithOptionDisabled(t *testing.T) {
 		ApprovedCatalogPayloadSHA256: fmt.Sprintf("%x", sha256.Sum256(sourcePayload)),
 	})
 	require.NoError(t, err)
-	c.start(leader, "", false)
+	c.start(leader, "", restoreOption)
 	require.Equal(t, leader, c.waitLeader())
 	c.put(leader, 1)
 	c.drain()
+	after := c.itemReceipts(node.id)
+	require.Len(t, after, len(before)+1)
+	for _, receipt := range before {
+		require.Contains(t, after, receipt)
+	}
 }
 
 func writeReceiptFSMSnapshot(t *testing.T, dbPath, payload string) {

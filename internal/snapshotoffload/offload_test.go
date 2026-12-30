@@ -68,6 +68,10 @@ func TestPublishAndRestorePhysicalSnapshotRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(len(payload)), result.PayloadBytes)
 	require.Equal(t, manifest.Payload.SHA256, result.PayloadSHA256)
+	required, err := raftbootstrap.DynamoReceiptFence(restoreDataDir)
+	require.NoError(t, err)
+	require.False(t, required)
+	require.NoError(t, raftbootstrap.NewStore(restoreDataDir).RequireDynamoReceipts(nil))
 
 	export, ok, err := etcdraftengine.OpenPersistedSnapshotExport(restoreDataDir)
 	require.NoError(t, err)
