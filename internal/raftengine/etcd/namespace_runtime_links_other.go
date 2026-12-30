@@ -11,3 +11,5 @@ import (
 func namespacePreallocationUnlinked(_ os.FileInfo) error {
 	return errors.Wrap(ErrOfflineBaseline, "runtime WAL preallocation link verification unsupported")
 }
+
+func nativeFileHasSingleLink(_ os.FileInfo) bool { return false }

@@ -145,6 +145,10 @@ func baselineReplayPayload(entry *raftpb.Entry) ([]byte, error) {
 }
 
 func openBaselineSnapshotPayload(dir string, snapshot *raftpb.Snapshot) (io.ReadCloser, error) {
+	return openBaselineSnapshotPayloadContext(context.Background(), dir, snapshot)
+}
+
+func openBaselineSnapshotPayloadContext(ctx context.Context, dir string, snapshot *raftpb.Snapshot) (io.ReadCloser, error) {
 	if !isSnapshotToken(snapshot.Data) {
 		return io.NopCloser(bytes.NewReader(bytes.Clone(snapshot.Data))), nil
 	}
@@ -153,7 +157,7 @@ func openBaselineSnapshotPayload(dir string, snapshot *raftpb.Snapshot) (io.Read
 		return nil, err
 	}
 	path := fsmSnapPath(filepath.Join(dir, fsmSnapDirName), token.Index)
-	if err := verifyFSMSnapshotFileWithToken(path, token.CRC32C, true); err != nil {
+	if err := verifyFSMSnapshotFileWithContext(ctx, path, token.CRC32C, true); err != nil {
 		return nil, err
 	}
 	file, size, err := openPersistedFSMSnapshotForExport(path, token.CRC32C)

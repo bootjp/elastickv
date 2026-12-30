@@ -306,6 +306,12 @@ func BootstrapOfflineGet(source *pebble.Snapshot, key []byte) ([]byte, bool, err
 }
 
 func BootstrapOfflineWithData(ctx context.Context, root string, readOnly bool, action func(*pebble.DB) error) error {
+	return withOfflinePebble(ctx, root, &pebble.Options{
+		ReadOnly: readOnly, FS: BootstrapOfflineFS{FS: vfs.Default, ReadOnly: readOnly},
+	}, action)
+}
+
+func withOfflinePebble(ctx context.Context, root string, opts *pebble.Options, action func(*pebble.DB) error) (retErr error) {
 	if ctx == nil || action == nil {
 		return errors.WithStack(errBootstrapOfflineStore)
 	}
@@ -322,13 +328,16 @@ func BootstrapOfflineWithData(ctx context.Context, root string, readOnly bool, a
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	db, err := pebble.Open(dir, &pebble.Options{Comparer: comparer, ReadOnly: readOnly, ErrorIfNotExists: true,
-		Cache: cache, MaxOpenFiles: bootstrapOfflineOpenFiles, DisableAutomaticCompactions: true,
-		FS: BootstrapOfflineFS{FS: vfs.Default, ReadOnly: readOnly}})
+	opts.Comparer, opts.Cache = comparer, cache
+	opts.MaxOpenFiles = bootstrapOfflineOpenFiles
+	opts.ErrorIfNotExists = true
+	opts.DisableAutomaticCompactions = true
+	db, err := pebble.Open(dir, opts)
 	if err != nil {
 		return errors.Wrap(err, "open existing offline fsm.db")
 	}
-	return errors.WithStack(errors.Join(action(db), db.Close()))
+	defer func() { retErr = errors.WithStack(errors.Join(retErr, db.Close())) }()
+	return action(db)
 }
 
 func bootstrapOfflineExistingData(root string) (string, error) {

@@ -135,13 +135,9 @@ func (s *pebbleStore) verifyV4GenerationQuota(ctx context.Context) error {
 	var measured GenerationCapacity
 	budget := newV4ControlBudget()
 	err = s.measureV4CapacityRange(generationPrefix+"r", &budget, func(key, value []byte) error {
-		room, err := decodeCapacity(value)
-		if err != nil || len(key) != sha256.Size {
-			return errors.Join(ErrInvalidExportBudget, err)
+		if err := measured.addV4GenerationReservation(key, value); err != nil {
+			return err
 		}
-		charge := generationQuotaCharge(room)
-		measured.Rows += charge.Rows
-		measured.Bytes += charge.Bytes
 		if measured.Rows > want.Rows || measured.Bytes > want.Bytes {
 			return ErrInvalidExportBudget
 		}
@@ -150,6 +146,21 @@ func (s *pebbleStore) verifyV4GenerationQuota(ctx context.Context) error {
 	if err != nil || measured != want {
 		return errors.Join(ErrInvalidExportBudget, err)
 	}
+	return nil
+}
+
+// Fold the same reservation encoding for native Pebble ranges and streamed snapshots.
+func (c *GenerationCapacity) addV4GenerationReservation(key, value []byte) error {
+	room, err := decodeCapacity(value)
+	if err != nil || len(key) != sha256.Size {
+		return errors.Join(ErrInvalidExportBudget, err)
+	}
+	charge := generationQuotaCharge(room)
+	if charge.Rows > maxSnapshotVersionCount-c.Rows || charge.Bytes > uint64(max(0, maxSnapshotValueSize))-c.Bytes {
+		return ErrInvalidExportBudget
+	}
+	c.Rows += charge.Rows
+	c.Bytes += charge.Bytes
 	return nil
 }
 

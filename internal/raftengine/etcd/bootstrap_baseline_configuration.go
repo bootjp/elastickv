@@ -1,18 +1,23 @@
 package etcd
 
 import (
+	"bytes"
+	"context"
+	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/etcd/server/v3/etcdserver/api/snap"
+	"go.etcd.io/etcd/server/v3/etcdserver/api/snap/snappb"
 	"go.etcd.io/raft/v3/confchange"
 	"go.etcd.io/raft/v3/raftpb"
 	"go.etcd.io/raft/v3/tracker"
-	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -25,34 +30,49 @@ func baselineSameConfState(a, b *raftpb.ConfState) bool {
 
 func selectBaselineSnapshot(dir string, image *baselineWALImage) (*raftpb.Snapshot, error) {
 	selected := &raftpb.Snapshot{}
+	err := walkBaselineSnapshots(context.Background(), dir, image, func(_ string, candidate *raftpb.Snapshot, matches bool) error {
+		if matches && candidate.GetMetadata().GetIndex() > selected.GetMetadata().GetIndex() {
+			selected = candidate
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := validateSelectedBaselineSnapshot(context.Background(), dir, image, selected); err != nil {
+		return nil, err
+	}
+	return selected, nil
+}
+
+// walkBaselineSnapshots visits each decoded file in lexical filename order.
+// A visitor can cross-check the actual name before discarding a candidate.
+func walkBaselineSnapshots(ctx context.Context, dir string, image *baselineWALImage, visit func(string, *raftpb.Snapshot, bool) error) error {
 	files, err := os.ReadDir(filepath.Join(dir, snapDirName))
 	if err != nil && !os.IsNotExist(err) {
-		return nil, errors.WithStack(err)
+		return errors.WithStack(err)
 	}
 	for _, file := range files {
 		if !strings.HasSuffix(file.Name(), ".snap") {
 			continue
 		}
 		path := filepath.Join(dir, snapDirName, file.Name())
-		candidate, matches, err := readBaselineSnapshotCandidate(path, image)
+		candidate, matches, err := readBaselineSnapshotCandidate(ctx, path, image)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if matches && candidate.GetMetadata().GetIndex() > selected.GetMetadata().GetIndex() {
-			selected = candidate
+		if err := visit(file.Name(), candidate, matches); err != nil {
+			return err
 		}
 	}
-	if err := validateSelectedBaselineSnapshot(dir, image, selected); err != nil {
-		return nil, err
-	}
-	return selected, nil
+	return nil
 }
 
-func readBaselineSnapshotCandidate(path string, image *baselineWALImage) (*raftpb.Snapshot, bool, error) {
+func readBaselineSnapshotCandidate(ctx context.Context, path string, image *baselineWALImage) (*raftpb.Snapshot, bool, error) {
 	if err := baselineRegularFile(path); err != nil {
 		return nil, false, err
 	}
-	candidate, err := snap.Read(zap.NewNop(), path)
+	candidate, err := readBaselineSnapshot(ctx, path)
 	if err != nil {
 		return nil, false, errors.WithStack(err)
 	}
@@ -60,7 +80,38 @@ func readBaselineSnapshotCandidate(path string, image *baselineWALImage) (*raftp
 	return candidate, matches, err
 }
 
-func validateSelectedBaselineSnapshot(dir string, image *baselineWALImage, selected *raftpb.Snapshot) error {
+func readBaselineSnapshot(ctx context.Context, path string) (*raftpb.Snapshot, error) {
+	file, err := atomicdir.OpenFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	defer file.Close()
+	data, err := io.ReadAll(migrationContextReader{ctx: ctx, r: file})
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	var envelope snappb.Snapshot
+	if err := proto.Unmarshal(data, &envelope); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	if len(envelope.Data) == 0 || envelope.GetCrc() == 0 {
+		return nil, errors.WithStack(snap.ErrEmptySnapshot)
+	}
+	checksum := crc32.New(crc32cTable)
+	if _, err := io.Copy(checksum, migrationContextReader{ctx: ctx, r: bytes.NewReader(envelope.Data)}); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	if checksum.Sum32() != envelope.GetCrc() {
+		return nil, errors.WithStack(snap.ErrCRCMismatch)
+	}
+	var snapshot raftpb.Snapshot
+	if err := proto.Unmarshal(envelope.Data, &snapshot); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return &snapshot, errors.WithStack(ctx.Err())
+}
+
+func validateSelectedBaselineSnapshot(ctx context.Context, dir string, image *baselineWALImage, selected *raftpb.Snapshot) error {
 	if selected.GetMetadata().GetIndex() == 0 {
 		for _, marker := range image.snapshots {
 			if marker.GetIndex() != 0 {
@@ -76,7 +127,7 @@ func validateSelectedBaselineSnapshot(dir string, image *baselineWALImage, selec
 		if token.Index != selected.GetMetadata().GetIndex() {
 			return errors.Wrap(ErrOfflineBaseline, "snapshot token index mismatch")
 		}
-		if err := verifyFSMSnapshotFileWithToken(fsmSnapPath(filepath.Join(dir, fsmSnapDirName), token.Index), token.CRC32C, true); err != nil {
+		if err := verifyFSMSnapshotFileWithContext(ctx, fsmSnapPath(filepath.Join(dir, fsmSnapDirName), token.Index), token.CRC32C, true); err != nil {
 			return err
 		}
 	}

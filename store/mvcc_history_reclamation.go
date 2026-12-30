@@ -116,14 +116,21 @@ func (s *pebbleStore) readMVCCReclamations(db pebble.Reader, applied uint64) ([]
 	if err := decodeOnlineTransfer(data, &states); err != nil {
 		return nil, err
 	}
+	if err := validateRecoveredMVCCReclamations(states, applied); err != nil {
+		return nil, err
+	}
+	return states, nil
+}
+
+func validateRecoveredMVCCReclamations(states []mvccReclamationState, applied uint64) error {
 	var previous uint64
 	for _, state := range states {
 		if !validRecoveredMVCCReclamation(state, previous, applied) {
-			return nil, errors.WithStack(ErrStaleMVCCHistoryHold)
+			return errors.WithStack(ErrStaleMVCCHistoryHold)
 		}
 		previous = state.DeleteIndex
 	}
-	return states, nil
+	return nil
 }
 
 func validRecoveredMVCCReclamation(state mvccReclamationState, previous, applied uint64) bool {
@@ -136,7 +143,14 @@ func (s *pebbleStore) verifySnapshotMVCCReclamations(db pebble.Reader, index uin
 	if err != nil {
 		return err
 	}
-	for _, old := range s.mvccReclamations {
+	if err := verifyRetainedMVCCReclamations(s.mvccReclamations, states, index); err != nil {
+		return err
+	}
+	return s.verifyReclaimedRows(context.Background(), db, states)
+}
+
+func verifyRetainedMVCCReclamations(previous, states []mvccReclamationState, index uint64) error {
+	for _, old := range previous {
 		if old.DeleteIndex <= index && !slices.ContainsFunc(states, func(next mvccReclamationState) bool {
 			return old.matches(next.MVCCHistoryReclamation) &&
 				(old.ReleaseIndex == 0 || old.ReleaseIndex > index || old.ReleaseIndex == next.ReleaseIndex)
@@ -144,10 +158,14 @@ func (s *pebbleStore) verifySnapshotMVCCReclamations(db pebble.Reader, index uin
 			return errors.New("Raft snapshot omits a committed MVCC reclamation boundary")
 		}
 	}
+	return nil
+}
+
+func (s *pebbleStore) verifyReclaimedRows(ctx context.Context, db pebble.Reader, states []mvccReclamationState) error {
 	for _, state := range states {
-		if err := s.visitReclaimedVersions(context.Background(), db, state.MVCCHistoryReclamation,
+		if err := s.visitReclaimedVersions(ctx, db, state.MVCCHistoryReclamation,
 			func([]byte) error { return ErrMVCCHistoryRangeFence }); err != nil {
-			return errors.Wrap(err, "verify received snapshot reclamation")
+			return errors.Wrap(err, "verify reclaimed MVCC rows")
 		}
 	}
 	return nil

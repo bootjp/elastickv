@@ -145,7 +145,11 @@ func readPersistedPeersFile(path string) (persistedPeers, error) {
 		}
 	}()
 
-	reader := bufio.NewReader(file)
+	return readPersistedPeers(file)
+}
+
+func readPersistedPeers(input io.Reader) (persistedPeers, error) {
+	reader := bufio.NewReader(input)
 	version, err := readPeersFileHeader(reader)
 	if err != nil {
 		return persistedPeers{}, err

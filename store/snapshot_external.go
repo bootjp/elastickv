@@ -335,46 +335,12 @@ func isKnownCatalogRoute(key, value []byte) bool {
 }
 
 func validateExternalMigrationRow(key, value []byte) error {
-	switch {
-	case IsMigrationOwnershipPartitionMetadataKey(key):
-		return validateExternalPartitionRow(value)
-	case bytes.Equal(key, migrationOwnershipMetaKeyBytes):
-		states, err := decodeMigrationOwnership(value)
-		if err != nil {
-			return err
-		}
-		return externalMigrationCollection(len(states), true)
-	case bytes.Equal(key, migrationRetiredMetaKeyBytes):
-		states, ok := decodeMigrationRetiredJobs(value)
-		return externalMigrationCollection(len(states), ok)
-	case bytes.Equal(key, migrationAckMetaKeyBytes):
-		states, ok := decodeMigrationImportAcks(value)
-		return externalMigrationCollection(len(states), ok)
-	case bytes.Equal(key, migrationHLCFloorMetaKeyBytes):
-		states, ok := decodeMigrationHLCFloors(value)
-		return externalMigrationCollection(len(states), ok)
-	case bytes.Equal(key, migrationPromoteMetaKeyBytes):
-		states, ok := decodeMigrationPromotionStates(value)
-		return externalMigrationCollection(len(states), ok)
-	case isTargetReadinessRecordKey(key):
-		_, ok := decodeTargetStagedReadinessState(value)
-		return externalMigrationCollection(1, ok)
-	default:
+	if !isMigrationMetadataKey(key) {
 		return validateExternalTypedMigrationKey(key)
 	}
-}
-
-func validateExternalPartitionRow(value []byte) error {
-	state, err := decodeMigrationOwnershipPartitions(value)
+	size, err := snapshotMigrationMetadataSize(key, value)
 	if err != nil {
 		return err
-	}
-	return externalMigrationCollection(len(state.Partitions)+len(state.Receipts), true)
-}
-
-func externalMigrationCollection(size int, valid bool) error {
-	if !valid {
-		return errors.New("corrupt external snapshot migration metadata")
 	}
 	if size != 0 {
 		return errors.WithStack(ErrExternalSnapshotMigrationState)

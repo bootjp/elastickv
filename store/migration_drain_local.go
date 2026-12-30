@@ -22,7 +22,7 @@ func (s *pebbleStore) checkLocalMigrationDrainEvidence(ctx context.Context, scop
 	if err := s.checkDrainedImports(jobs); err != nil {
 		return err
 	}
-	return s.checkDrainedControls(ctx, scope)
+	return s.checkDrainedControls(ctx, scope.batch)
 }
 
 func (s *pebbleStore) checkDrainedImports(jobs []MigrationDrainJob) error {
@@ -43,18 +43,18 @@ func (s *pebbleStore) checkDrainedImports(jobs []MigrationDrainJob) error {
 	return nil
 }
 
-func (s *pebbleStore) checkDrainedControls(ctx context.Context, scope *raftEntryScope) error {
-	if err := s.checkMigrationDrainReadiness(ctx, scope.batch); err != nil {
+func (s *pebbleStore) checkDrainedControls(ctx context.Context, reader pebble.Reader) error {
+	if err := s.checkMigrationDrainReadiness(ctx, reader); err != nil {
 		return err
 	}
-	if err := s.checkOnlineMigrationDrain(ctx, scope.batch, "source", closedMigrationDrainSource); err != nil {
+	if err := s.checkOnlineMigrationDrain(ctx, reader, "source", closedMigrationDrainSource); err != nil {
 		return err
 	}
-	if err := s.checkOnlineMigrationDrain(ctx, scope.batch, "target", closedMigrationDrainTarget); err != nil {
+	if err := s.checkOnlineMigrationDrain(ctx, reader, "target", closedMigrationDrainTarget); err != nil {
 		return err
 	}
 	for _, kind := range []string{"frame", "receipt"} {
-		if err := s.checkOnlineMigrationDrain(ctx, scope.batch, kind, nil); err != nil {
+		if err := s.checkOnlineMigrationDrain(ctx, reader, kind, nil); err != nil {
 			return err
 		}
 	}
