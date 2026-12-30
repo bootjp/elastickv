@@ -294,12 +294,13 @@ var ErrInventorySnapshotEncryption = errors.New("snapshot contains encryption ev
 var ErrInventorySnapshotProtection = errors.New("snapshot contains protection evidence")
 
 type inventorySnapshotRows struct {
-	appliedKey, activationKey, holdKey []byte
-	applied                            uint64
-	activation                         MVCCActivation
-	hold                               *MVCCHistoryHold
-	minRetained, pendingRetained       uint64
-	encrypted, protection              bool
+	appliedKey, activationKey, holdKey, reclamationKey []byte
+	applied                                            uint64
+	activation                                         MVCCActivation
+	hold                                               *MVCCHistoryHold
+	reclamations                                       []mvccReclamationState
+	minRetained, pendingRetained                       uint64
+	encrypted, protection                              bool
 }
 
 func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, minimum, index uint64, external bool) (*OfflineMVCCActivation, error) {
@@ -311,10 +312,15 @@ func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, mi
 	if err != nil {
 		return nil, err
 	}
+	reclamation, err := raftControlKey(mvccHistoryReclamationKey)
+	if err != nil {
+		return nil, err
+	}
 	rows := inventorySnapshotRows{
-		holdKey:       pebbleMemComparableKeys.meta(hold),
-		appliedKey:    pebbleMemComparableKeys.meta(metaAppliedIndexBytes),
-		activationKey: pebbleMemComparableKeys.meta(activation),
+		reclamationKey: pebbleMemComparableKeys.meta(reclamation),
+		holdKey:        pebbleMemComparableKeys.meta(hold),
+		appliedKey:     pebbleMemComparableKeys.meta(metaAppliedIndexBytes),
+		activationKey:  pebbleMemComparableKeys.meta(activation),
 	}
 	if err := verifyBaselineBody(ctx, input, watermark, rows.visit); err != nil {
 		return nil, err
@@ -322,29 +328,35 @@ func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, mi
 	if !external && !validInventoryApplied(rows.applied, minimum, index) {
 		return nil, errors.New("snapshot payload does not match Raft index")
 	}
-	if err := rows.verifyAppliedMetadata(); err != nil {
+	metadataIndex := index
+	if external {
+		metadataIndex = rows.applied
+	}
+	if err := rows.verifyAppliedMetadata(metadataIndex); err != nil {
 		return nil, err
 	}
-	if rows.encrypted {
-		err = ErrInventorySnapshotEncryption
-	}
-	if rows.protection {
-		err = errors.Join(err, ErrInventorySnapshotProtection)
-	}
-	return offlineInventoryActivation(rows.activation), err
+	return offlineInventoryActivation(rows.activation), rows.unsupportedEvidence()
 }
 
-func (r *inventorySnapshotRows) verifyAppliedMetadata() error {
-	if r.activation.Index > r.applied {
+func (r *inventorySnapshotRows) unsupportedEvidence() error {
+	var err error
+	if r.encrypted {
+		err = ErrInventorySnapshotEncryption
+	}
+	if r.protection {
+		err = errors.Join(err, ErrInventorySnapshotProtection)
+	}
+	return err
+}
+
+func (r *inventorySnapshotRows) verifyAppliedMetadata(index uint64) error {
+	if r.activation.Index > index {
 		return errors.New("snapshot activation is ahead of its applied index")
 	}
-	if r.hold == nil {
-		return nil
-	}
-	if r.hold.PrepareIndex > r.applied || (r.hold.Floor != 0 && (r.minRetained != r.hold.Floor || r.pendingRetained != 0)) {
+	if r.hold != nil && (r.hold.PrepareIndex > index || (r.hold.Floor != 0 && (r.minRetained != r.hold.Floor || r.pendingRetained != 0))) {
 		return errors.WithStack(ErrStaleMVCCHistoryHold)
 	}
-	return nil
+	return validateRecoveredMVCCReclamations(r.reclamations, index)
 }
 
 func (r *inventorySnapshotRows) visit(raw, value []byte) error {
@@ -357,19 +369,32 @@ func (r *inventorySnapshotRows) visit(raw, value []byte) error {
 	}
 	r.encrypted = r.encrypted || encrypted
 	r.protection = r.protection || inventoryProtectedKey(raw)
-	if !encrypted && bytes.Equal(raw, r.activationKey) {
-		r.activation, err = inventorySnapshotActivation(raw, value)
-		return err
-	}
-	if !encrypted && bytes.Equal(raw, r.holdKey) {
-		r.hold, err = inventorySnapshotHistoryHold(raw, value)
-		return err
+	if !encrypted {
+		switch {
+		case bytes.Equal(raw, r.activationKey):
+			r.activation, err = inventorySnapshotActivation(raw, value)
+			return err
+		case bytes.Equal(raw, r.holdKey):
+			r.hold, err = inventorySnapshotHistoryHold(raw, value)
+			return err
+		case bytes.Equal(raw, r.reclamationKey):
+			return r.readReclamations(raw, value)
+		}
 	}
 	if bytes.Equal(raw, r.appliedKey) {
 		r.applied, err = baselineUint64(value)
 		return err
 	}
 	return r.visitRetentionMetadata(raw, value)
+}
+
+func (r *inventorySnapshotRows) readReclamations(key, value []byte) error {
+	var decoder pebbleStore
+	body, err := decoder.decodeRaftControlValue(key, value)
+	if err != nil {
+		return err
+	}
+	return decodeOnlineTransfer(body, &r.reclamations)
 }
 
 func (r *inventorySnapshotRows) visitRetentionMetadata(key, value []byte) error {

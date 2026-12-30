@@ -116,14 +116,21 @@ func (s *pebbleStore) readMVCCReclamations(db pebble.Reader, applied uint64) ([]
 	if err := decodeOnlineTransfer(data, &states); err != nil {
 		return nil, err
 	}
+	if err := validateRecoveredMVCCReclamations(states, applied); err != nil {
+		return nil, err
+	}
+	return states, nil
+}
+
+func validateRecoveredMVCCReclamations(states []mvccReclamationState, applied uint64) error {
 	var previous uint64
 	for _, state := range states {
 		if !validRecoveredMVCCReclamation(state, previous, applied) {
-			return nil, errors.WithStack(ErrStaleMVCCHistoryHold)
+			return errors.WithStack(ErrStaleMVCCHistoryHold)
 		}
 		previous = state.DeleteIndex
 	}
-	return states, nil
+	return nil
 }
 
 func validRecoveredMVCCReclamation(state mvccReclamationState, previous, applied uint64) bool {

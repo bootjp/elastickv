@@ -274,15 +274,12 @@ func validateInventoryMarker(image *baselineWALImage, snapshot *raftpb.Snapshot)
 	if term == 0 || term > image.hardState.GetTerm() {
 		return errors.New("snapshot term outside hard state")
 	}
-	if err := validateInventoryPrefixTerms(image, index, term); err != nil {
-		return err
-	}
 	// Match the most recent WAL marker, as loadPersistedSnapshotMarker
 	// does, and check the route and enrollment fences before reporting it.
 	for _, marker := range slices.Backward(image.snapshots) {
 		if marker.GetIndex() == index && marker.GetTerm() == term {
-			if !inventoryCutTermMatches(image, index, term) && !snapshotReplacesUncommittedEntry(image, marker) {
-				return errors.New("snapshot term differs from retained entry")
+			if err := validateInventoryMarkerPrefix(image, marker); err != nil {
+				return err
 			}
 			return validateInventorySnapshotEvidence(marker, snapshot)
 		}
@@ -295,14 +292,20 @@ func inventoryCutTermMatches(image *baselineWALImage, index, term uint64) bool {
 	return entry == nil || entry.GetTerm() == term
 }
 
-// A received snapshot can replace an older entry at an uncommitted cut.
-// A local snapshot of committed history must still match the retained term.
-func snapshotReplacesUncommittedEntry(image *baselineWALImage, marker *walpb.Snapshot) bool {
-	if image.inventory == nil {
-		return false
+// A received snapshot may replace a suffix that had never committed on
+// this replica. The term at the cut is a constraint only for retained
+// committed entries.
+func validateInventoryMarkerPrefix(image *baselineWALImage, marker *walpb.Snapshot) error {
+	index, term := marker.GetIndex(), marker.GetTerm()
+	if image.inventory != nil {
+		if prior, found := image.inventory.snapshotPriorCommit[marker]; found && prior < index {
+			return validateInventoryPrefixTerms(image, prior, term)
+		}
 	}
-	priorCommit, found := image.inventory.snapshotPriorCommit[marker]
-	return found && marker.GetIndex() > priorCommit
+	if !inventoryCutTermMatches(image, index, term) {
+		return errors.New("snapshot term differs from retained entry")
+	}
+	return validateInventoryPrefixTerms(image, index, term)
 }
 
 func validateInventoryPrefixTerms(image *baselineWALImage, index, term uint64) error {

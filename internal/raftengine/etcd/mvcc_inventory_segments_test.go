@@ -90,6 +90,12 @@ func TestMVCCInventoryIgnoresAbandonedSnapshotMarker(t *testing.T) {
 }
 
 func TestMVCCInventoryReceivedSnapshotSupersedesUncommittedEntry(t *testing.T) {
+	testInventoryReceivedSnapshotSupersession(t, 1)
+	testInventoryReceivedSnapshotSupersession(t, 3)
+}
+
+func testInventoryReceivedSnapshotSupersession(t *testing.T, discardedTerm uint64) {
+	t.Helper()
 	dir := t.TempDir()
 	walDir, snapDir := filepath.Join(dir, walDirName), filepath.Join(dir, snapDirName)
 	require.NoError(t, os.Mkdir(snapDir, 0o700))
@@ -97,9 +103,9 @@ func TestMVCCInventoryReceivedSnapshotSupersedesUncommittedEntry(t *testing.T) {
 	require.NoError(t, err)
 	change, err := proto.Marshal(&raftpb.ConfChange{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(7)})
 	require.NoError(t, err)
-	require.NoError(t, w.Save(&raftpb.HardState{Term: proto.Uint64(1), Commit: proto.Uint64(1)}, []*raftpb.Entry{
+	require.NoError(t, w.Save(&raftpb.HardState{Term: proto.Uint64(discardedTerm), Commit: proto.Uint64(1)}, []*raftpb.Entry{
 		{Index: proto.Uint64(1), Term: proto.Uint64(1), Type: raftpb.EntryConfChange.Enum(), Data: change},
-		{Index: proto.Uint64(2), Term: proto.Uint64(1), Type: raftpb.EntryNormal.Enum(), Data: []byte("uncommitted")},
+		{Index: proto.Uint64(2), Term: proto.Uint64(discardedTerm), Type: raftpb.EntryNormal.Enum(), Data: []byte("uncommitted")},
 	}))
 	conf := &raftpb.ConfState{Voters: []uint64{7}}
 	require.NoError(t, w.SaveSnapshot(&walpb.Snapshot{Index: proto.Uint64(2), Term: proto.Uint64(2), ConfState: conf}))
@@ -107,7 +113,7 @@ func TestMVCCInventoryReceivedSnapshotSupersedesUncommittedEntry(t *testing.T) {
 		Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(2), Term: proto.Uint64(2), ConfState: conf},
 		Data:     []byte("received snapshot"),
 	}))
-	require.NoError(t, w.Save(&raftpb.HardState{Term: proto.Uint64(2), Commit: proto.Uint64(2)}, nil))
+	require.NoError(t, w.Save(&raftpb.HardState{Term: proto.Uint64(4), Commit: proto.Uint64(2)}, nil))
 	require.NoError(t, w.Close())
 
 	owner, err := AcquireOfflineBaselineOwnership(dir)

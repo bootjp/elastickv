@@ -56,14 +56,14 @@ func TestMVCCInventoryWAL(t *testing.T) {
 }
 
 func TestMVCCInventoryJointMembershipJSON(t *testing.T) {
-	wire, err := json.Marshal(OfflineMVCCWAL{Outgoing: []string{"7", "8"}, LearnersNext: []string{"8"}})
+	wire, err := json.Marshal(OfflineMVCCWAL{Outgoing: inventoryIDs([]uint64{^uint64(0), 7}), LearnersNext: []string{"8"}})
 	require.NoError(t, err)
 	var got struct {
 		Outgoing     []string `json:"outgoing_voters"`
 		LearnersNext []string `json:"learners_next"`
 	}
 	require.NoError(t, json.Unmarshal(wire, &got))
-	require.Equal(t, []string{"7", "8"}, got.Outgoing)
+	require.Equal(t, []string{"7", "18446744073709551615"}, got.Outgoing)
 	require.Equal(t, []string{"8"}, got.LearnersNext)
 }
 

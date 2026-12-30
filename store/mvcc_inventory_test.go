@@ -489,6 +489,34 @@ func TestMVCCInventoryPendingCompaction(t *testing.T) {
 	}
 }
 
+func TestMVCCInventorySnapshotWithoutEmbeddedIndex(t *testing.T) {
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	image, err := st.Snapshot()
+	require.NoError(t, err)
+	var body bytes.Buffer
+	_, err = image.WriteTo(&body)
+	require.NoError(t, err)
+	require.NoError(t, image.Close())
+	format, err := InspectMVCCSnapshotRange(t.Context(), &body, 0, 2)
+	require.NoError(t, err)
+	require.Equal(t, "EKVPBBL2", format)
+}
+
+func TestMVCCInventorySnapshotRejectsInvalidReclamationMetadata(t *testing.T) {
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, st.ApplyRaftEntry(t.Context(), 4, func(ctx context.Context) error {
+		return st.StageRaftControlMetadata(ctx, mvccHistoryReclamationKey, []byte("{"))
+	}))
+	image, err := st.Snapshot()
+	require.NoError(t, err)
+	var body bytes.Buffer
+	_, err = image.WriteTo(&body)
+	require.NoError(t, err)
+	require.NoError(t, image.Close())
+	_, err = InspectMVCCSnapshot(t.Context(), &body, 4)
+	require.Error(t, err)
+}
+
 func TestMVCCInventorySnapshotHistoryHold(t *testing.T) {
 	for _, applied := range []uint64{11, 12} {
 		s := openTestMemComparableStore(t, pebbleMemComparableKeys)
@@ -502,9 +530,12 @@ func TestMVCCInventorySnapshotHistoryHold(t *testing.T) {
 		_, err = image.WriteTo(&body)
 		require.NoError(t, err)
 		require.NoError(t, image.Close())
-		format, err := InspectMVCCSnapshot(t.Context(), &body, applied)
+		format, err := InspectMVCCSnapshot(t.Context(), bytes.NewReader(body.Bytes()), applied)
 		if applied == 11 {
 			require.ErrorIs(t, err, ErrStaleMVCCHistoryHold)
+			format, err = InspectMVCCSnapshotRange(t.Context(), bytes.NewReader(body.Bytes()), 0, 12)
+			require.NoError(t, err)
+			require.Equal(t, "EKVPBBL2", format)
 		} else {
 			require.NoError(t, err)
 			require.Equal(t, "EKVPBBL2", format)
