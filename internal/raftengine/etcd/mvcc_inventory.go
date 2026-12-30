@@ -102,19 +102,11 @@ func boundInventoryBaselineJournal(dir string) bool {
 // HasOfflineMVCCUnpublishedSnapshot observes native snapshot artifacts
 // in a stopped directory before the first WAL has been published.
 func HasOfflineMVCCUnpublishedSnapshot(dir string) (bool, error) {
-	for _, folder := range []string{fsmSnapDirName, snapDirName} {
-		entries, err := os.ReadDir(filepath.Join(dir, folder))
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return false, errors.WithStack(err)
-		}
-		if len(entries) != 0 {
-			return true, nil
-		}
+	err := checkOfflineSnapshotPublication(dir, true)
+	if errors.Is(err, ErrOfflineMVCCSnapshotPending) {
+		return true, nil
 	}
-	return false, nil
+	return false, err
 }
 
 // InspectOfflineMVCCWAL uses only the pinned WAL and its matching snapshot.
@@ -420,6 +412,10 @@ func verifyInventoryOriginPayload(ctx context.Context, dir string, token snapsho
 
 // CheckOfflineMVCCSnapshotPublication detects unfinished snapshot files by name.
 func CheckOfflineMVCCSnapshotPublication(dir string) error {
+	return checkOfflineSnapshotPublication(dir, false)
+}
+
+func checkOfflineSnapshotPublication(dir string, beforeWAL bool) error {
 	for _, folder := range []string{".", snapDirName, fsmSnapDirName} {
 		entries, err := os.ReadDir(filepath.Join(dir, folder))
 		if os.IsNotExist(err) {
@@ -428,18 +424,26 @@ func CheckOfflineMVCCSnapshotPublication(dir string) error {
 		if err != nil {
 			return errors.WithStack(err)
 		}
-		for _, entry := range entries {
-			// A completed restart cache is optional. Inventory still reads
-			// the full snapshot and never relies on this digest.
-			if folder == fsmSnapDirName && entry.Name() == restartHeaderFile && entry.Type().IsRegular() {
-				continue
-			}
-			if pendingInventorySnapshot(folder, entry.Name()) {
-				return ErrOfflineMVCCSnapshotPending
-			}
+		if hasUnpublishedSnapshotFile(folder, entries, beforeWAL && folder != ".") {
+			return ErrOfflineMVCCSnapshotPending
 		}
 	}
 	return nil
+}
+
+func hasUnpublishedSnapshotFile(folder string, entries []os.DirEntry, unbound bool) bool {
+	for _, entry := range entries {
+		// A completed restart cache is optional. Inventory still reads the
+		// full snapshot and never relies on this digest.
+		if folder == fsmSnapDirName && entry.Name() == restartHeaderFile && entry.Type().IsRegular() {
+			continue
+		}
+		// Without a WAL, a complete snapshot has no published generation.
+		if unbound || pendingInventorySnapshot(folder, entry.Name()) {
+			return true
+		}
+	}
+	return false
 }
 
 func pendingInventorySnapshot(folder, name string) bool {

@@ -426,7 +426,9 @@ func TestMVCCInventoryPendingSnapshotPublication(t *testing.T) {
 func TestMVCCInventoryReportsSnapshotBeforeFirstWAL(t *testing.T) {
 	dir := inventoryFixture(t, 2, "")
 	require.NoError(t, os.Rename(filepath.Join(dir, "wal"), filepath.Join(t.TempDir(), "wal")))
-	require.NoError(t, os.MkdirAll(filepath.Join(dir, "fsm-snap"), 0o700))
+	snapshotDir := filepath.Join(dir, "fsm-snap")
+	require.NoError(t, os.MkdirAll(snapshotDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(snapshotDir, "restart-header.v1"), make([]byte, sha256.Size), 0o600))
 	missing := inspectInventoryCopy(t, dir)
 	require.Contains(t, missing.Blockers, "directory_or_wal_unavailable")
 	require.Empty(t, missing.Files.Pending)
@@ -887,15 +889,20 @@ func TestMVCCInventoryReportsStagedSnapshotWithoutEngineMarker(t *testing.T) {
 				require.Equal(t, []string{"invalid_engine_marker"}, report.Blockers)
 				require.Nil(t, report.Files)
 			}
-			staged := filepath.Join(snapshotDir, "0000000000000001.fsm.tmp")
-			require.NoError(t, os.WriteFile(staged, []byte("unpublished snapshot"), 0o600))
-			report := inspectInventoryCopy(t, dir)
-			require.ElementsMatch(t, []string{"invalid_engine_marker", "pending_publication"}, report.Blockers)
-			require.Nil(t, report.WAL)
-			require.Nil(t, report.FSM)
-			files, err := json.Marshal(report.Files)
-			require.NoError(t, err)
-			require.JSONEq(t, `{"pending":["snapshot"]}`, string(files))
+			for _, staged := range []string{
+				filepath.Join(snapshotDir, "0000000000000001.fsm.tmp"),
+				filepath.Join(dir, "elastickv-etcd-snapshot-42"),
+			} {
+				require.NoError(t, os.WriteFile(staged, []byte("unpublished snapshot"), 0o600))
+				report := inspectInventoryCopy(t, dir)
+				require.ElementsMatch(t, []string{"invalid_engine_marker", "pending_publication"}, report.Blockers)
+				require.Nil(t, report.WAL)
+				require.Nil(t, report.FSM)
+				files, err := json.Marshal(report.Files)
+				require.NoError(t, err)
+				require.JSONEq(t, `{"pending":["snapshot"]}`, string(files))
+				require.NoError(t, os.Remove(staged))
+			}
 		})
 	}
 }
