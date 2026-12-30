@@ -225,7 +225,7 @@ func TestMVCCWALResumeSealedZeroTail(t *testing.T) {
 }
 
 func TestMVCCWALResumeRejectsSealedDamage(t *testing.T) {
-	for _, kind := range []string{"changed", "short", "padding"} {
+	for _, kind := range []string{"changed", "short", "padding", "second-buffer"} {
 		t.Run(kind, func(t *testing.T) {
 			j, s := openRolledJournal(t)
 			before := j.current
@@ -239,15 +239,19 @@ func TestMVCCWALResumeRejectsSealedDamage(t *testing.T) {
 				data[end/2] ^= 1
 			case "short":
 				data = data[:end-1]
-			case "padding":
+			case "padding", "second-buffer":
 				// A complete zero length followed by interior corruption.
-				data = append(data[:end], make([]byte, 8)...)
+				zeros := 8
+				if kind == "second-buffer" {
+					zeros = baselineCopyBufferBytes
+				}
+				data = append(data[:end], make([]byte, zeros)...)
 				data = append(data, 1, 0)
 			}
 			require.NoError(t, os.WriteFile(path, data, 0600))
 			err = s.Save(&raftpb.HardState{Term: proto.Uint64(b.Term + 1), Commit: proto.Uint64(b.Commit)}, nil)
 			require.Error(t, err)
-			if kind == "padding" {
+			if kind == "padding" || kind == "second-buffer" {
 				_, _, recoveryErr := readMVCCWALRecoveryBoundary(t.Context(), j.dir)
 				require.ErrorContains(t, recoveryErr, "nonzero data after WAL end")
 				require.ErrorContains(t, err, "nonzero data after WAL end")
@@ -256,6 +260,24 @@ func TestMVCCWALResumeRejectsSealedDamage(t *testing.T) {
 			require.Equal(t, before, j.current)
 		})
 	}
+}
+
+func TestMVCCWALResumeDoesNotRetrySealedVerification(t *testing.T) {
+	j, s := openRolledJournal(t)
+	before := j.current
+	img := j.committed.decoded.image
+
+	// Full decoding succeeds on disk. Only the cached boundary is invalid,
+	// so falling back to full decoding would incorrectly confirm the Save.
+	require.NoError(t, os.Truncate(img.segmentPaths[1], img.segmentEnds[1]))
+	full, _, err := readMVCCWALRecoveryBoundary(t.Context(), j.dir)
+	require.NoError(t, err)
+	require.Equal(t, before.Boundary, full)
+	img.segmentEnds[1]++
+	state := &raftpb.HardState{Term: proto.Uint64(before.Boundary.Term + 1), Commit: proto.Uint64(before.Boundary.Commit)}
+	require.ErrorIs(t, s.Save(state, nil), io.ErrUnexpectedEOF)
+	require.True(t, j.pending)
+	require.Equal(t, before, j.current)
 }
 
 // Keep the record count high enough to expose decoder allocation costs.
