@@ -47,7 +47,10 @@ func receiptRouteUnchanged(st store.MVCCStore, observed uint64) bool {
 
 func dynamoReceiptStore(ctx context.Context, st store.MVCCStore, primary []byte, observed uint64) (store.MVCCStore, error) {
 	if leader, ok := st.(*LeaderRoutedStore); ok {
-		if leader.local == nil || (!leader.leaderOKForKey(ctx, primary) && !leader.tryLinearizableFence(ctx)) {
+		if leader.local == nil {
+			return nil, ErrTransactionOutcomeUnknown
+		}
+		if _, sharded := leader.local.(*ShardStore); !sharded && !leader.leaderOKForKey(ctx, primary) && !leader.tryLinearizableFence(ctx) {
 			return nil, ErrTransactionOutcomeUnknown
 		}
 		st = leader.local
@@ -71,11 +74,25 @@ func (s *ShardStore) dynamoReceiptStore(ctx context.Context, primary []byte, obs
 	if !ok || group == nil || group.Store == nil || current != version {
 		return nil, ErrTransactionOutcomeUnknown
 	}
-	engine := engineForGroup(group)
-	if engine != nil && !isLinearizableRaftLeader(ctx, engine) && !tryEngineLinearizableFence(ctx, engine) {
+	if !gatherItemReceiptReadFence(ctx, group) || s.ReadFenceRouteVersion() != version {
 		return nil, ErrTransactionOutcomeUnknown
 	}
 	return group.Store, nil
+}
+
+func gatherItemReceiptReadFence(ctx context.Context, group *ShardGroup) bool {
+	engine := engineForGroup(group)
+	if engine == nil {
+		return true
+	}
+	if isLeaderEngine(engine) {
+		return isLinearizableRaftLeader(ctx, engine) || tryEngineLinearizableFence(ctx, engine)
+	}
+	// The leader supplies a quorum read index. A follower must apply through
+	// that index before it can observe either receipts or format markers.
+	ctx, cancel := context.WithTimeout(ctx, leaderForwardTimeout)
+	defer cancel()
+	return waitForAppliedLeaseRead(ctx, group)
 }
 
 func resolveDynamoAttempt(ctx context.Context, st store.MVCCStore, req *OperationGroup[OP], primary []byte, candidates []uint64) (bool, error) {

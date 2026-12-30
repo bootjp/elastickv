@@ -59,14 +59,15 @@ func TestDynamoReceiptRollingUpgrade(t *testing.T) {
 	}
 	leader = c.waitLeader()
 	// Allow a full capability retry after all voters have started. The
-	// offline check below requires actual V5 receipts for both writes.
+	// offline check below requires V5 receipts for leader and follower ingress.
 	time.Sleep(6 * time.Second)
 	c.put(leader, 4)
 	target := (leader + 1) % len(c.nodes)
 	c.transfer(leader, target)
 	c.put(target, 5)
+	c.put((target+1)%len(c.nodes), 6)
 	c.drain()
-	require.Equal(t, before, c.checkReplicas(true, 2), "the pre-cut table receipt changed")
+	require.Equal(t, before, c.checkReplicas(true, 3), "the pre-cut table receipt changed")
 	c.start(0, baseline, false)
 	select {
 	case err := <-c.nodes[0].done:

@@ -139,6 +139,7 @@ type receiptRouteEngine struct {
 	conf raftengine.NativeConfiguration
 }
 
+func (e *receiptRouteEngine) AppliedIndex() uint64           { return 20 }
 func (e *receiptRouteEngine) State() raftengine.State        { return e.role }
 func (*receiptRouteEngine) RequiresDynamoItemReceipts() bool { return true }
 func (*receiptRouteEngine) AttemptGroupID() uint64           { return 7 }
@@ -170,7 +171,7 @@ func checkDynamoReceiptRoute(t *testing.T, st store.MVCCStore, conf raftengine.N
 	_, _, err := store.ReadRoutePolicy(t.Context(), meta)
 	require.NoError(t, err)
 	wrapped := &receiptRouteStore{MVCCStore: st, RaftControlMetadataStore: meta, marker: dynamoActivationMarker(7, conf)}
-	g := &ShardGroup{Engine: &receiptRouteEngine{conf: conf}, Store: wrapped}
+	g := &ShardGroup{Engine: &receiptRouteEngine{role: raftengine.StateLeader, conf: conf}, Store: wrapped}
 	key := []byte(DynamoItemPrefix + "t|1|a")
 	for _, floor := range []uint64{0, 15} {
 		routes := distribution.NewEngine()
@@ -202,7 +203,9 @@ func TestDynamoReceiptFollowerSnapshotCut(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	engine := &receiptRouteEngine{role: raftengine.StateFollower, conf: n}
 	engine.conf.Index = 20
-	g := &ShardGroup{Store: st, Engine: engine}
+	g := &ShardGroup{Store: st, Engine: engine, leaderRead: func(context.Context) (leaseReadResult, error) {
+		return leaseReadResult{appliedIndex: 20}, nil
+	}}
 	routes := distribution.NewEngine()
 	applyComposed1Snapshot(t, routes, 1, []distribution.RouteDescriptor{{RouteID: 3, GroupID: 7}})
 	shards := NewShardStore(routes, map[uint64]*ShardGroup{7: g})
@@ -265,7 +268,9 @@ func TestDynamoReceiptFollowerReadFence(t *testing.T) {
 	engine := &receiptFenceEngine{receiptRouteEngine: &receiptRouteEngine{role: raftengine.StateFollower}, readErr: context.DeadlineExceeded}
 	routes := distribution.NewEngine()
 	applyComposed1Snapshot(t, routes, 1, []distribution.RouteDescriptor{{RouteID: 3, GroupID: 7}})
-	shards := NewShardStore(routes, map[uint64]*ShardGroup{7: {Store: st, Engine: engine}})
+	g := &ShardGroup{Store: st, Engine: engine}
+	g.leaderRead = func(context.Context) (leaseReadResult, error) { return leaseReadResult{}, context.DeadlineExceeded }
+	shards := NewShardStore(routes, map[uint64]*ShardGroup{7: g})
 	key := []byte(DynamoItemPrefix + "t|1|a")
 	req := &OperationGroup[OP]{IsTxn: true, StartTS: 10, PrimaryKey: key, DynamoItemReceipt: true, ObservedRouteVersion: EncodeObservedRouteVersion(shards.ReadFenceRouteVersion()), TxnAttemptID: []byte("original-attempt"), Elems: []*Elem[OP]{{Op: Put, Key: key, Value: []byte("ours")}}}
 	receipt, err := TxnMeta{PrimaryKey: key, AttemptID: req.TxnAttemptID, DynamoItemReceipt: true, CommitTS: 20}.AttemptReceiptMutation()
@@ -274,8 +279,27 @@ func TestDynamoReceiptFollowerReadFence(t *testing.T) {
 	found, err := ResolveDynamoAttempt(ctx, shards, req, nil)
 	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
 	require.False(t, found)
-	engine.readErr = nil
+	g.leaderRead = func(context.Context) (leaseReadResult, error) { return leaseReadResult{appliedIndex: 20}, nil }
 	found, err = ResolveDynamoAttempt(ctx, shards, req, nil)
 	require.NoError(t, err)
 	require.True(t, found)
+}
+
+func TestDynamoReceiptFormatWaitsForOwnerCut(t *testing.T) {
+	ctx := t.Context()
+	n := raftengine.NativeConfiguration{Index: 5, Voters: []uint64{7}}
+	st := &receiptRouteStore{MVCCStore: store.NewMVCCStore(), prior: attemptMarker(7, n)}
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	g := &ShardGroup{Store: st, Engine: &receiptRouteEngine{role: raftengine.StateFollower, conf: n}}
+	routes := distribution.NewEngine()
+	applyComposed1Snapshot(t, routes, 1, []distribution.RouteDescriptor{{RouteID: 3, GroupID: 7}})
+	shards := NewShardStore(routes, map[uint64]*ShardGroup{7: g})
+	key := []byte(DynamoItemPrefix + "t|1|a")
+	g.leaderRead = func(context.Context) (leaseReadResult, error) {
+		st.marker = dynamoActivationMarker(7, n)
+		return leaseReadResult{appliedIndex: 20}, nil
+	}
+	active, err := shards.DynamoItemReceiptsActive(ctx, key)
+	require.NoError(t, err)
+	require.True(t, active)
 }

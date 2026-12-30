@@ -125,29 +125,40 @@ func (g *ShardGroup) RequiresDynamoItemReceipts() bool {
 // DynamoItemReceiptsActive is an advisory choice for a new plan only.
 // Forwarding and local submissions both recheck it at the Raft owner.
 func (s *ShardStore) DynamoItemReceiptsActive(ctx context.Context, primary []byte) (bool, error) {
-	route, g, ok := s.routeAndGroupForKey(primary)
+	route, g, version, ok := s.routeAndGroupForKeyWithVersion(primary)
 	if !ok || g == nil || g.Store == nil {
 		return false, ErrOperationGroupResolverUnavailable
 	}
 	if !g.RequiresDynamoItemReceipts() {
 		return false, nil
 	}
-	marker, err := readDynamoActivation(ctx, g.Store, route.GroupID)
-	if err != nil || marker == nil {
-		return false, err
+	if g.Engine.State() != raftengine.StateLeader && !s.fenceItemReceiptFormat(ctx, g, version) {
+		return false, ErrDynamoReceiptInactive
 	}
 	// A promoted route uses the generation-scoped OCC frame, which cannot
 	// carry a V5 item receipt. Only choose here, before an attempt is pinned.
 	if g.generationRoute(ctx, route) {
 		return false, nil
 	}
+	return g.dynamoItemReceiptAtCurrentCut(ctx, route.GroupID)
+}
+
+func (g *ShardGroup) dynamoItemReceiptAtCurrentCut(ctx context.Context, group uint64) (bool, error) {
+	marker, err := readDynamoActivation(ctx, g.Store, group)
+	if err != nil || marker == nil {
+		return false, err
+	}
 	// A restart can conservatively advance the configuration index to
 	// a newer snapshot. A previous cut still forbids opening new V4 plans.
 	n, _, stable := g.attemptCut()
-	if !stable || !bytes.Equal(marker, dynamoActivationMarker(route.GroupID, n)) {
+	if !stable || !bytes.Equal(marker, dynamoActivationMarker(group, n)) {
 		return false, ErrDynamoReceiptInactive
 	}
 	return true, nil
+}
+
+func (s *ShardStore) fenceItemReceiptFormat(ctx context.Context, g *ShardGroup, version uint64) bool {
+	return gatherItemReceiptReadFence(ctx, g) && s.ReadFenceRouteVersion() == version
 }
 
 func (g *ShardGroup) activateDynamoReceipts(ctx context.Context, probe DynamoReceiptProbe) error {
@@ -180,11 +191,17 @@ func (g *ShardGroup) activateDynamoReceipts(ctx context.Context, probe DynamoRec
 // after snapshot recovery raised its local configuration index. This is
 // only an ingress decision. The owner still checks both current markers.
 func (s *ShardStore) CanForwardDynamoItemReceipt(ctx context.Context, primary []byte) (bool, error) {
-	route, g, ok := s.routeAndGroupForKey(primary)
+	route, g, version, ok := s.routeAndGroupForKeyWithVersion(primary)
 	if !ok || g == nil || g.Store == nil || !g.RequiresDynamoItemReceipts() {
 		return false, nil
 	}
-	if g.Engine.State() != raftengine.StateFollower || g.generationRoute(ctx, route) {
+	if g.Engine.State() != raftengine.StateFollower {
+		return false, nil
+	}
+	if !s.fenceItemReceiptFormat(ctx, g, version) {
+		return false, ErrDynamoReceiptInactive
+	}
+	if g.generationRoute(ctx, route) {
 		return false, nil
 	}
 	marker, err := readDynamoActivation(ctx, g.Store, route.GroupID)
