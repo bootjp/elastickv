@@ -231,8 +231,15 @@ func v4ReservationBudget(phaseD bool) time.Duration {
 }
 
 func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4DedicatedTSOPeer, phaseD bool) (uint64, error) {
+	// A single deadline covers RPCs, backoff and the session owner lock
+	// acquired when rechecking a denial. Check it before releasing it.
+	ctx, cancel := context.WithTimeout(parent, v4ReservationBudget(phaseD))
+	defer cancel()
 	var retries v4ReservationRetries
-	floor, err := retries.reserve(parent, caller, leader, phaseD)
+	floor, err := retries.reserve(ctx, caller, leader, phaseD)
+	if ended := v4ReservationContextError(ctx); ended != nil && !errors.Is(err, ended) {
+		floor, err = 0, errors.Join(ended, err)
+	}
 	// A later refusal does not resolve an earlier disconnect. Keep its
 	// cause even when the parent ends before the next dispatch check.
 	if err != nil && retries.interrupted != nil && !errors.Is(err, retries.interrupted) {
@@ -241,10 +248,7 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 	return floor, err
 }
 
-func (retries *v4ReservationRetries) reserve(parent context.Context, caller, leader v4DedicatedTSOPeer, phaseD bool) (uint64, error) {
-	// The single deadline includes time spent waiting between attempts.
-	ctx, cancel := context.WithTimeout(parent, v4ReservationBudget(phaseD))
-	defer cancel()
+func (retries *v4ReservationRetries) reserve(ctx context.Context, caller, leader v4DedicatedTSOPeer, phaseD bool) (uint64, error) {
 	deadline, _ := ctx.Deadline()
 	for {
 		if err := v4ReservationContextError(ctx); err != nil {
@@ -1435,9 +1439,11 @@ func TestV4ReservationDeadlineDuringGenerationLookup(t *testing.T) {
 		name      string
 		until     time.Duration
 		wantCalls int
+		refused   error
 	}{
-		{"initial", 20 * time.Millisecond, 0},
-		{"retry", 120 * time.Millisecond, 1},
+		{"initial", 20 * time.Millisecond, 0, raftadmission.ErrStale},
+		{"retry", 120 * time.Millisecond, 1, raftadmission.ErrStale},
+		{"stable denial", 20 * time.Millisecond, 1, peersession.ErrDenied},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, phaseD := range []bool{false, true} {
@@ -1446,7 +1452,7 @@ func TestV4ReservationDeadlineDuringGenerationLookup(t *testing.T) {
 					calls := 0
 					caller, leader := newV4ReservationPeers(t, phaseD, newV4ReservationState(t, phaseD), func(context.Context, *pb.GetTimestampResponse) (bool, error) {
 						calls++
-						return true, raftadmission.ErrStale
+						return true, tc.refused
 					})
 					caller.sessionGeneration = func() uint64 {
 						if calls == tc.wantCalls {
@@ -1460,7 +1466,7 @@ func TestV4ReservationDeadlineDuringGenerationLookup(t *testing.T) {
 					require.Zero(t, floor)
 					require.Equal(t, parent.at, time.Now())
 					if tc.wantCalls != 0 {
-						require.ErrorIs(t, err, raftadmission.ErrStale)
+						require.ErrorIs(t, err, tc.refused)
 					}
 				})
 			}
@@ -1959,18 +1965,23 @@ func TestV4ReservationChecksFirstMarkerAfterInterruption(t *testing.T) {
 }
 
 type v4ReservationExit struct {
-	name   string
-	expire time.Duration
-	cancel bool
-	lookup bool
+	name       string
+	expire     time.Duration
+	cancel     bool
+	generation uint64
+	refused    error
 }
 
 func TestV4ReservationTracksInterruptedCallUntilExit(t *testing.T) {
 	for _, tc := range []v4ReservationExit{
-		{"expired in backoff", 175 * time.Millisecond, false, false},
-		{"canceled in backoff", 175 * time.Millisecond, true, false},
-		{"expired in generation lookup", 225 * time.Millisecond, false, true},
-		{"canceled in generation lookup", 225 * time.Millisecond, true, true},
+		{"expired in backoff", 175 * time.Millisecond, false, 0, raftadmission.ErrStale},
+		{"canceled in backoff", 175 * time.Millisecond, true, 0, raftadmission.ErrStale},
+		{"expired in generation lookup", 225 * time.Millisecond, false, 1, raftadmission.ErrStale},
+		{"canceled in generation lookup", 225 * time.Millisecond, true, 1, raftadmission.ErrStale},
+		{"expired checking stable denial", 175 * time.Millisecond, false, 1, peersession.ErrDenied},
+		{"canceled checking stable denial", 175 * time.Millisecond, true, 1, peersession.ErrDenied},
+		{"expired checking rotated session", 175 * time.Millisecond, false, 2, peersession.ErrDenied},
+		{"canceled checking rotated session", 175 * time.Millisecond, true, 2, peersession.ErrDenied},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, phaseD := range []bool{false, true} {
@@ -2009,12 +2020,13 @@ func (tc v4ReservationExit) check(t *testing.T, phaseD bool) {
 		time.AfterFunc(50*time.Millisecond, func() {
 			applied <- state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOF\x01"), 11))
 		})
-		return true, raftadmission.ErrStale
+		return true, tc.refused
 	})
-	if tc.lookup {
+	if tc.generation != 0 {
 		caller.sessionGeneration = func() uint64 {
 			if calls == 2 {
 				<-parent.Done()
+				return tc.generation
 			}
 			return 1
 		}
@@ -2026,7 +2038,7 @@ func (tc v4ReservationExit) check(t *testing.T, phaseD bool) {
 	require.Equal(t, uint64(11), state.AllocationFloor())
 	require.Nil(t, <-applied)
 	require.ErrorIs(t, err, expected)
-	require.ErrorIs(t, err, raftadmission.ErrStale)
+	require.ErrorIs(t, err, tc.refused)
 	require.ErrorIs(t, err, lost)
 }
 
