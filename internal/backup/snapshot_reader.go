@@ -71,8 +71,8 @@ const (
 	// MaxSnapshotEncodedKeySize / MaxSnapshotEncodedValueSize bound the
 	// per-entry allocations made by readExact / readExactGrow. Mirrors
 	// the live store's `maxPebbleEncodedKeySize` (the physical stored-key
-	// budget, a 1 MiB logical key plus 32 bytes of internal envelope such
-	// as migration staging, plus the 8-byte TS suffix;
+	// budget, a 1 MiB logical key plus the bounded migration and receipt
+	// envelopes, plus the 8-byte TS suffix;
 	// store/mvcc_store.go `maxSnapshotStoredKeySize` +
 	// store/lsm_store.go `maxPebbleEncodedKeySize`; pinned by
 	// TestMaxSnapshotEncodedKeySize_MatchesStore)
@@ -95,11 +95,11 @@ const (
 	// `maxSnapshotKeySize` = 1 MiB.
 	maxSnapshotUserKeySize = 1 << maxSnapshotUserKeyShift
 	// maxSnapshotInternalKeyEnvelope / maxSnapshotStoredKeySize mirror
-	// store/mvcc_store.go `maxSnapshotInternalKeyEnvelope` (32 bytes of
-	// headroom for internal stored-key envelopes) and
+	// store/mvcc_store.go `maxSnapshotInternalKeyEnvelope` (32 bytes for
+	// migration staging plus 51 bytes for an item receipt) and
 	// `maxSnapshotStoredKeySize`: a live store may stream a stored key
 	// that long, so the offline reader accepts it too.
-	maxSnapshotInternalKeyEnvelope = 32
+	maxSnapshotInternalKeyEnvelope = 32 + 51
 	maxSnapshotStoredKeySize       = maxSnapshotUserKeySize + maxSnapshotInternalKeyEnvelope
 	// maxSnapshotUserValueSize mirrors store/mvcc_store.go:37
 	// `maxSnapshotValueSize` = 256 MiB.
