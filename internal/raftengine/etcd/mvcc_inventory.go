@@ -387,16 +387,37 @@ func inventoryConfiguration(image *baselineWALImage, snapshot *raftpb.Snapshot) 
 		return nil, 0, 0, err
 	}
 	var snapshotEpoch uint64
-	// A conflicting entry at the cut makes the retained history unsuitable
-	// for proving the configuration epoch of the received snapshot.
-	if inventoryCutTermMatches(image, meta.GetIndex(), meta.GetTerm()) && inventoryHasPrefix(image, meta.GetIndex()) {
-		snapshotEpoch, err = baselineFullPrefixConfiguration(image, snapshot)
+	// A term match at the snapshot cut anchors contiguous retained entries,
+	// even if WAL compaction removed the beginning of the log.
+	if inventoryCutTermMatches(image, meta.GetIndex(), meta.GetTerm()) {
+		if inventoryHasPrefix(image, meta.GetIndex()) {
+			snapshotEpoch, err = baselineFullPrefixConfiguration(image, snapshot)
+		} else {
+			snapshotEpoch, err = inventoryRetainedSnapshotEpoch(image, meta.GetIndex())
+		}
 		if err != nil {
 			return nil, 0, 0, err
 		}
 	}
 	current, err := baselineReplayConfigurationTail(image, snapshot, snapshotProgress, snapshotEpoch)
 	return snapshotProgress.ConfState(), current, snapshotEpoch, err
+}
+
+func inventoryRetainedSnapshotEpoch(image *baselineWALImage, cut uint64) (uint64, error) {
+	for index := cut; index != 0; index-- {
+		entry := image.entries[index]
+		if entry == nil {
+			break
+		}
+		change, err := baselineConfChange(entry)
+		if err != nil {
+			return 0, err
+		}
+		if change != nil {
+			return index, nil
+		}
+	}
+	return 0, nil
 }
 
 func inventorySnapshotMembership(image *baselineWALImage, state *raftpb.ConfState) (*tracker.ProgressTracker, error) {

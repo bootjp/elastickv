@@ -47,6 +47,7 @@ type OfflineMVCCHistory struct {
 	PendingCompaction   bool `json:"pending_compaction"`
 	PendingReclamations int  `json:"pending_reclamations"`
 	UnfinishedMigration bool `json:"unfinished_migration"`
+	reclamations        []mvccReclamationState
 }
 
 // InspectOfflineMVCC requires exclusive ownership and a read-only handle
@@ -213,6 +214,9 @@ func (s *pebbleStore) inspectOfflineHistory(ctx context.Context, applied uint64)
 	if err != nil {
 		return nil, err
 	}
+	if err := s.verifyReclaimedRows(ctx, s.db, states); err != nil {
+		return nil, err
+	}
 	if err := s.readMVCCReclamationReceipts(); err != nil {
 		return nil, err
 	}
@@ -220,7 +224,7 @@ func (s *pebbleStore) inspectOfflineHistory(ctx context.Context, applied uint64)
 	if err != nil {
 		return nil, err
 	}
-	h := &OfflineMVCCHistory{Rebased: rebased, Held: held, HasCursor: len(hold.Cursor) > 0, PendingCompaction: pending != 0}
+	h := &OfflineMVCCHistory{Rebased: rebased, Held: held, HasCursor: len(hold.Cursor) > 0, PendingCompaction: pending != 0, reclamations: states}
 	h.PendingReclamations = s.countPendingInventoryReclamations(states)
 	h.UnfinishedMigration, err = s.offlineMigrationPending(ctx)
 	if err != nil {
@@ -278,6 +282,16 @@ type OfflineMVCCSnapshotEvidence struct {
 	Activation           *OfflineMVCCActivation
 	ConfigurationMembers []uint64
 	ConfigurationIndex   uint64
+	reclamations         []mvccReclamationState
+}
+
+// VerifyRetainedReclamations checks that the snapshot carries boundaries
+// already committed at its cut in the stopped FSM.
+func (e *OfflineMVCCSnapshotEvidence) VerifyRetainedReclamations(history *OfflineMVCCHistory, cut uint64) error {
+	if history == nil {
+		return nil
+	}
+	return verifyRetainedMVCCReclamations(history.reclamations, e.reclamations, cut)
 }
 
 // InspectMVCCSnapshotEvidence also returns control evidence of a verified v2 image.
@@ -360,6 +374,7 @@ func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, mi
 		Activation:           offlineInventoryActivation(rows.activation),
 		ConfigurationMembers: rows.configuration.Members,
 		ConfigurationIndex:   rows.configuration.Index,
+		reclamations:         rows.reclamations,
 	}, rows.unsupportedEvidence()
 }
 

@@ -1023,22 +1023,24 @@ func TestMVCCInventoryActivationConsistencyAtSnapshotCut(t *testing.T) {
 	report := MVCCInventory{
 		WAL:              &etcd.OfflineMVCCWAL{SnapshotIndex: 2},
 		FSM:              &store.OfflineMVCCInventory{Activation: &activation},
-		snapshotNativeV2: true,
+		snapshotEvidence: &store.OfflineMVCCSnapshotEvidence{},
 	}
 	require.True(t, report.snapshotActivationMismatch(), "the snapshot omitted an already applied activation")
 	report.WAL.SnapshotIndex = 1
 	require.False(t, report.snapshotActivationMismatch(), "the activation followed the snapshot")
 	report.WAL.SnapshotIndex = 2
-	report.snapshotNativeV2 = false
+	report.snapshotEvidence = nil
 	require.False(t, report.snapshotActivationMismatch(), "external snapshots do not carry a destination activation")
-	report.snapshotNativeV2 = true
 	changed := activation
 	changed.EntryDigest = "second"
-	report.snapshotActivation = &changed
+	report.snapshotEvidence = &store.OfflineMVCCSnapshotEvidence{Activation: &changed}
 	require.True(t, report.snapshotActivationMismatch(), "the entry digest must also match")
 	report.FSM.Activation = nil
 	report.FSM.EncryptedRowsOrRegistry = true
 	require.False(t, report.snapshotActivationMismatch(), "encrypted activation evidence is unknown")
+	report.FSM.EncryptedRowsOrRegistry = false
+	report.FSM.EncryptionCheckpoint = true
+	require.False(t, report.snapshotActivationMismatch(), "a checkpoint alone makes the activation evidence unknown")
 }
 
 func TestMVCCInventoryClosesStoreAfterInspectionPanic(t *testing.T) {

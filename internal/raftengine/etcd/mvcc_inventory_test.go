@@ -22,21 +22,31 @@ import (
 func TestMVCCInventorySnapshotVerificationCancellation(t *testing.T) {
 	dir := t.TempDir()
 	data := bytes.Repeat([]byte{'x'}, int(fsmSnapshotCRCReadBufferSize)+1)
-	crc, path := writeFSMFileForTest(t, dir, 3, data)
+	payloadDir := filepath.Join(dir, fsmSnapDirName)
+	require.NoError(t, os.Mkdir(payloadDir, 0o700))
+	crc, path := writeFSMFileForTest(t, payloadDir, 3, data)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	cut := &inventoryPayloadCancelContext{Context: ctx, cancel: cancel}
 	require.ErrorIs(t, verifyFSMSnapshotFileWithContext(cut, path, crc, true), context.Canceled)
 	require.GreaterOrEqual(t, cut.reads, 2)
 
-	// The origin check must also forward cancellation while hashing the payload.
-	file, err := os.Open(path)
+	// Go through the origin validator so losing the caller's context at
+	// either forwarding step also fails this test.
+	digest := sha256.Sum256(data)
+	origin := externalRestoreOrigin{Version: 2, Index: 3, Term: 4, CRC32C: crc,
+		Completed: true, PayloadSHA256: hex.EncodeToString(digest[:])}
+	raw, err := json.Marshal(origin)
 	require.NoError(t, err)
-	defer func() { require.NoError(t, file.Close()) }()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, externalRestoreOriginFile), raw, 0o600))
+	snapshot := &raftpb.Snapshot{Metadata: testSnapshotMetadata(3, 4, []uint64{7}), Data: encodeSnapshotToken(3, crc)}
+	_, err = validateInventoryOrigin(t.Context(), dir, snapshot)
+	require.NoError(t, err)
+
 	ctx, cancel = context.WithCancel(t.Context())
 	defer cancel()
 	cut = &inventoryPayloadCancelContext{Context: ctx, cancel: cancel}
-	_, _, err = verifiedExternalRestorePayloadContext(cut, file, crc)
+	_, err = validateInventoryOrigin(cut, dir, snapshot)
 	require.ErrorIs(t, err, context.Canceled)
 	require.GreaterOrEqual(t, cut.reads, 2)
 }
@@ -410,6 +420,35 @@ func TestMVCCInventorySnapshotWithCommittedChange(t *testing.T) {
 			require.Equal(t, uint64(4), report.ConfigurationIndex)
 		})
 	}
+}
+
+func TestMVCCInventoryDerivesSnapshotEpochFromCompactedWAL(t *testing.T) {
+	image := newBaselineWALImage()
+	image.hardState.Commit = proto.Uint64(7)
+	change, err := proto.Marshal(&raftpb.ConfChange{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(7)})
+	require.NoError(t, err)
+	image.entries[4] = &raftpb.Entry{Index: proto.Uint64(4), Term: proto.Uint64(2), Type: raftpb.EntryConfChange.Enum(), Data: change}
+	image.entries[5] = &raftpb.Entry{Index: proto.Uint64(5), Term: proto.Uint64(2)}
+	image.entries[6] = &raftpb.Entry{Index: proto.Uint64(6), Term: proto.Uint64(2)}
+	tail, err := proto.Marshal(&raftpb.ConfChange{Type: raftpb.ConfChangeAddLearnerNode.Enum(), NodeId: proto.Uint64(8)})
+	require.NoError(t, err)
+	image.entries[7] = &raftpb.Entry{Index: proto.Uint64(7), Term: proto.Uint64(2), Type: raftpb.EntryConfChange.Enum(), Data: tail}
+	snapshot := &raftpb.Snapshot{Metadata: &raftpb.SnapshotMetadata{
+		Index: proto.Uint64(6), Term: proto.Uint64(2), ConfState: &raftpb.ConfState{Voters: []uint64{7}},
+	}}
+	membership, current, atCut, err := inventoryConfiguration(image, snapshot)
+	require.NoError(t, err)
+	require.Equal(t, uint64(4), atCut)
+	require.Equal(t, uint64(7), current)
+	require.Equal(t, []uint64{8}, membership.GetLearners())
+
+	// A received snapshot with no matching entry at its own cut cannot
+	// attribute an older local configuration change to its prefix.
+	delete(image.entries, 6)
+	_, current, atCut, err = inventoryConfiguration(image, snapshot)
+	require.NoError(t, err)
+	require.Zero(t, atCut)
+	require.Equal(t, uint64(7), current)
 }
 
 func TestMVCCInventoryRetainedTerms(t *testing.T) {

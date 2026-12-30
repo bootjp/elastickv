@@ -432,6 +432,29 @@ func TestMVCCInventoryReclamationAfterRestore(t *testing.T) {
 	_, err := target.RecheckMVCCHistoryReclamation(t.Context(), reclaim, 1)
 	require.NoError(t, err)
 	check(0)
+	// An older version can reappear independently of the local receipt.
+	require.NoError(t, target.db.Set(target.keys.point(reclaim.Key, reclaim.AnchorTS-1),
+		encodeValue([]byte("must be absent"), false, 0, encStateCleartext), pebble.Sync))
+	_, err = InspectOfflineMVCC(t.Context(), target.dir, target.db, 13)
+	require.ErrorIs(t, err, ErrMVCCHistoryRangeFence)
+}
+
+func TestMVCCInventorySnapshotChecksRetainedReclamationBoundaries(t *testing.T) {
+	live := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	prepareMVCCReclamation(t, live)
+	report, err := InspectOfflineMVCC(t.Context(), live.dir, live.db, 13)
+	require.NoError(t, err)
+
+	_, matching, err := InspectMVCCSnapshotEvidence(t.Context(), snapshotReclamation(t, live), 0, 13, false)
+	require.NoError(t, err)
+	require.NoError(t, matching.VerifyRetainedReclamations(report.History, 13))
+
+	earlier := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, earlier.SetDurableAppliedIndex(11))
+	_, missing, err := InspectMVCCSnapshotEvidence(t.Context(), bytes.NewReader(inventorySnapshotBytes(t, earlier)), 0, 13, false)
+	require.NoError(t, err)
+	require.NoError(t, missing.VerifyRetainedReclamations(report.History, 11))
+	require.ErrorContains(t, missing.VerifyRetainedReclamations(report.History, 13), "omits a committed MVCC reclamation boundary")
 }
 
 func TestMVCCInventoryMixedPhysicalKeys(t *testing.T) {
@@ -546,6 +569,10 @@ func TestMVCCInventorySnapshotRejectsReclamationReleaseBeyondCut(t *testing.T) {
 	_, err = InspectMVCCSnapshotRange(t.Context(), bytes.NewReader(inventorySnapshotBytes(t, st)), 0, 16)
 	require.NoError(t, err)
 	require.NoError(t, st.PutAt(t.Context(), reclamation.Key, []byte("must be absent"), reclamation.AnchorTS, 0))
+	_, err = InspectMVCCSnapshotRange(t.Context(), bytes.NewReader(inventorySnapshotBytes(t, st)), 0, 16)
+	require.ErrorIs(t, err, ErrMVCCHistoryRangeFence)
+	require.NoError(t, st.db.Delete(st.keys.point(reclamation.Key, reclamation.AnchorTS), pebble.Sync))
+	require.NoError(t, st.PutAt(t.Context(), reclamation.Key, []byte("older version"), reclamation.AnchorTS-1, 0))
 	_, err = InspectMVCCSnapshotRange(t.Context(), bytes.NewReader(inventorySnapshotBytes(t, st)), 0, 16)
 	require.ErrorIs(t, err, ErrMVCCHistoryRangeFence)
 }

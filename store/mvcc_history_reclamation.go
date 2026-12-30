@@ -143,7 +143,14 @@ func (s *pebbleStore) verifySnapshotMVCCReclamations(db pebble.Reader, index uin
 	if err != nil {
 		return err
 	}
-	for _, old := range s.mvccReclamations {
+	if err := verifyRetainedMVCCReclamations(s.mvccReclamations, states, index); err != nil {
+		return err
+	}
+	return s.verifyReclaimedRows(context.Background(), db, states)
+}
+
+func verifyRetainedMVCCReclamations(previous, states []mvccReclamationState, index uint64) error {
+	for _, old := range previous {
 		if old.DeleteIndex <= index && !slices.ContainsFunc(states, func(next mvccReclamationState) bool {
 			return old.matches(next.MVCCHistoryReclamation) &&
 				(old.ReleaseIndex == 0 || old.ReleaseIndex > index || old.ReleaseIndex == next.ReleaseIndex)
@@ -151,10 +158,14 @@ func (s *pebbleStore) verifySnapshotMVCCReclamations(db pebble.Reader, index uin
 			return errors.New("Raft snapshot omits a committed MVCC reclamation boundary")
 		}
 	}
+	return nil
+}
+
+func (s *pebbleStore) verifyReclaimedRows(ctx context.Context, db pebble.Reader, states []mvccReclamationState) error {
 	for _, state := range states {
-		if err := s.visitReclaimedVersions(context.Background(), db, state.MVCCHistoryReclamation,
+		if err := s.visitReclaimedVersions(ctx, db, state.MVCCHistoryReclamation,
 			func([]byte) error { return ErrMVCCHistoryRangeFence }); err != nil {
-			return errors.Wrap(err, "verify received snapshot reclamation")
+			return errors.Wrap(err, "verify reclaimed MVCC rows")
 		}
 	}
 	return nil

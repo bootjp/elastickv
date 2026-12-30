@@ -24,17 +24,14 @@ const inventoryEncryptionDir = "encryption"
 // MVCCInventory describes one stopped local copy. There is deliberately
 // no field authorizing startup, deletion, downgrade or rollout.
 type MVCCInventory struct {
-	Version            int                         `json:"version"`
-	Scope              string                      `json:"scope"`
-	Blockers           []string                    `json:"blockers"`
-	ExternalChecks     []string                    `json:"external_checks"`
-	Files              *MVCCInventoryFiles         `json:"files,omitempty"`
-	WAL                *etcd.OfflineMVCCWAL        `json:"raft,omitempty"`
-	FSM                *store.OfflineMVCCInventory `json:"fsm,omitempty"`
-	snapshotActivation *store.OfflineMVCCActivation
-	snapshotNativeV2   bool
-	snapshotMembers    []uint64
-	snapshotEpoch      uint64
+	Version          int                         `json:"version"`
+	Scope            string                      `json:"scope"`
+	Blockers         []string                    `json:"blockers"`
+	ExternalChecks   []string                    `json:"external_checks"`
+	Files            *MVCCInventoryFiles         `json:"files,omitempty"`
+	WAL              *etcd.OfflineMVCCWAL        `json:"raft,omitempty"`
+	FSM              *store.OfflineMVCCInventory `json:"fsm,omitempty"`
+	snapshotEvidence *store.OfflineMVCCSnapshotEvidence
 }
 
 type MVCCInventoryFiles struct {
@@ -187,14 +184,14 @@ func (r *MVCCInventory) readInventoryFSM(ctx context.Context, dir string) {
 }
 
 func (r *MVCCInventory) snapshotActivationMismatch() bool {
-	if !r.snapshotNativeV2 || r.FSM.EncryptedRowsOrRegistry || r.FSM.EncryptionCheckpoint {
+	if r.snapshotEvidence == nil || r.FSM.EncryptedRowsOrRegistry || r.FSM.EncryptionCheckpoint {
 		return false
 	}
 	live := r.FSM.Activation
-	if r.snapshotActivation == nil {
+	if r.snapshotEvidence.Activation == nil {
 		return live != nil && live.Index <= r.WAL.SnapshotIndex
 	}
-	return live == nil || *r.snapshotActivation != *live
+	return live == nil || *r.snapshotEvidence.Activation != *live
 }
 
 func (r *MVCCInventory) inspectInventoryFiles(dir string) bool {
@@ -373,10 +370,14 @@ func (r *MVCCInventory) checkRaft() {
 }
 
 func (r *MVCCInventory) checkSnapshotConfiguration() {
-	if len(r.snapshotMembers) != 0 && !slices.Equal(r.snapshotMembers, r.WAL.SnapshotMembers) {
+	snapshot := r.snapshotEvidence
+	if snapshot == nil {
+		return
+	}
+	if len(snapshot.ConfigurationMembers) != 0 && !slices.Equal(snapshot.ConfigurationMembers, r.WAL.SnapshotMembers) {
 		r.block("snapshot_configuration_members_mismatch")
 	}
-	if r.snapshotEpoch != 0 && r.WAL.SnapshotEpoch != 0 && r.snapshotEpoch != r.WAL.SnapshotEpoch {
+	if snapshot.ConfigurationIndex != 0 && r.WAL.SnapshotEpoch != 0 && snapshot.ConfigurationIndex != r.WAL.SnapshotEpoch {
 		r.block("snapshot_configuration_epoch_mismatch")
 	}
 }
@@ -398,6 +399,9 @@ func (r *MVCCInventory) checkAppliedPosition() {
 
 func (r *MVCCInventory) checkFSM() {
 	r.checkAppliedPosition()
+	if r.snapshotEvidence != nil && r.snapshotEvidence.VerifyRetainedReclamations(r.FSM.History, r.WAL.SnapshotIndex) != nil {
+		r.block("snapshot_reclamation_boundary_mismatch")
+	}
 	if r.FSM.EncryptionCheckpoint || r.FSM.EncryptedRowsOrRegistry {
 		r.block("verify_encryption")
 	}
@@ -456,10 +460,7 @@ func (r *MVCCInventory) inspectSnapshot(ctx context.Context, payload io.Reader, 
 	// the Raft snapshot cut. The receiver WAL cannot prove sender effects.
 	format, evidence, err := store.InspectMVCCSnapshotEvidence(ctx, reader, 0, index, external)
 	if !external && format == "EKVPBBL2" && err == nil {
-		r.snapshotNativeV2 = true
-		r.snapshotActivation = evidence.Activation
-		r.snapshotMembers = evidence.ConfigurationMembers
-		r.snapshotEpoch = evidence.ConfigurationIndex
+		r.snapshotEvidence = evidence
 	}
 	return format, errors.WithStack(err)
 }
