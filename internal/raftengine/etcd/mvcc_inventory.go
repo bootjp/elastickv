@@ -169,6 +169,9 @@ func inspectWALGeneration(ctx context.Context, image *baselineWALImage, snapshot
 // beside a replacement can be selected instead of the replacement on the
 // next boot. Omit the boundary even when the visible .snap is valid.
 func validateInventoryOrigin(dir string, snapshot *raftpb.Snapshot) error {
+	if err := checkInventoryPayloads(dir, snapshot); err != nil {
+		return err
+	}
 	marker, err := readExternalRestoreOrigin(dir)
 	if err != nil || marker == nil {
 		return err
@@ -397,4 +400,27 @@ func inventoryHasPrefix(image *baselineWALImage, cut uint64) bool {
 		}
 	}
 	return true
+}
+
+// The side file is renamed before the Raft snapshot is published. Older
+// retained payloads can be independent of the selected generation.
+func checkInventoryPayloads(dir string, snapshot *raftpb.Snapshot) error {
+	entries, err := os.ReadDir(filepath.Join(dir, fsmSnapDirName))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	cut := snapshot.GetMetadata().GetIndex()
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), fsmFileExt) {
+			continue
+		}
+		index, err := strconv.ParseUint(strings.TrimSuffix(entry.Name(), fsmFileExt), 16, 64)
+		if err != nil || index > cut || (index == cut && !isSnapshotToken(snapshot.GetData())) {
+			return ErrOfflineMVCCSnapshotPending
+		}
+	}
+	return nil
 }

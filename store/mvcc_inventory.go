@@ -258,22 +258,23 @@ func InspectMVCCSnapshot(ctx context.Context, input io.Reader, index uint64) (st
 
 // ErrInventorySnapshotEncryption indicates that the inner snapshot requires
 // independent encryption checks even if the outer header is absent.
-var ErrInventorySnapshotEncryption = errors.New("snapshot contains encryption checkpoint")
+var ErrInventorySnapshotEncryption = errors.New("snapshot contains encryption evidence")
 
 func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, index uint64) error {
 	var applied uint64
 	encrypted := false
-	checkpoint := pebbleMemComparableKeys.meta(encryptionCheckpointKey)
+
 	key := pebbleMemComparableKeys.meta(metaAppliedIndexBytes)
 	err := verifyBaselineBody(ctx, input, watermark, func(raw, value []byte) error {
 		if _, err := validateMemComparableSnapshotKey(nil, raw); err != nil {
 			return err
 		}
-		if bytes.Equal(raw, checkpoint) {
-			encrypted = true
+		protected, err := inventoryRowEncryption(raw, value)
+		if err != nil {
+			return err
 		}
+		encrypted = encrypted || protected
 		if bytes.Equal(raw, key) {
-			var err error
 			applied, err = baselineUint64(value)
 			return err
 		}
@@ -307,4 +308,15 @@ func (s *pebbleStore) inspectInventoryActivation(out *OfflineMVCCInventory, form
 			Lineage: hex.EncodeToString(a.Lineage[:]), EntryDigest: hex.EncodeToString(a.EntryDigest[:])}
 	}
 	return nil
+}
+
+func inventoryRowEncryption(key, value []byte) (bool, error) {
+	if pebbleMemComparableKeys.isMeta(key) {
+		raw := pebbleMemComparableKeys.rawMetadata(key)
+		if !IsRaftControlMetadataKey(raw) {
+			return bytes.Equal(raw, encryptionCheckpointKey), nil
+		}
+	}
+	_, _, state, err := decodeValueHeader(value)
+	return state != encStateCleartext, err
 }

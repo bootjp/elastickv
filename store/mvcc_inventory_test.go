@@ -314,3 +314,19 @@ func TestMVCCInventoryMissingActivation(t *testing.T) {
 	_, err = InspectOfflineMVCC(t.Context(), st.dir, st.db, 4)
 	require.ErrorContains(t, err, "no durable activation")
 }
+
+func TestMVCCInventoryEncryptedSnapshotRow(t *testing.T) {
+	f := newEncryptedStoreFixture(t, 9)
+	require.NoError(t, f.mvcc.PutAt(t.Context(), []byte("secret"), []byte("private"), 10, 0))
+	st, ok := f.mvcc.(interface{ SetDurableAppliedIndex(uint64) error })
+	require.True(t, ok)
+	require.NoError(t, st.SetDurableAppliedIndex(2))
+	snap, err := f.mvcc.Snapshot()
+	require.NoError(t, err)
+	var image bytes.Buffer
+	_, err = snap.WriteTo(&image)
+	require.NoError(t, err)
+	require.NoError(t, snap.Close())
+	_, err = InspectMVCCSnapshot(t.Context(), &image, 2)
+	require.ErrorIs(t, err, ErrInventorySnapshotEncryption)
+}

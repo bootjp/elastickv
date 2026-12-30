@@ -90,6 +90,8 @@ func TestInventorySuccessOutput(t *testing.T) {
 			Declared bool `json:"format_marker"`
 		} `json:"files"`
 		WAL struct {
+			CommittedDigest    string   `json:"committed_sha256"`
+			PhysicalDigest     string   `json:"wal_sha256"`
 			Term               string   `json:"term"`
 			Commit             string   `json:"commit"`
 			LastIndex          string   `json:"last_index"`
@@ -111,6 +113,12 @@ func TestInventorySuccessOutput(t *testing.T) {
 	assertExternalChecks(t, report.ExternalChecks)
 	require.True(t, report.Files.Declared)
 	require.Equal(t, "9007199254740993", report.WAL.Term)
+	reference := clusterbootstrap.InspectStoppedMVCC(t.Context(), dir)
+	require.NotNil(t, reference.WAL)
+	require.NotEmpty(t, report.WAL.CommittedDigest)
+	require.NotEqual(t, report.WAL.CommittedDigest, report.WAL.PhysicalDigest)
+	require.Equal(t, reference.WAL.CommittedDigest, report.WAL.CommittedDigest)
+	require.Equal(t, reference.WAL.PhysicalDigest, report.WAL.PhysicalDigest)
 	require.Equal(t, "2", report.WAL.Commit)
 	require.Equal(t, "3", report.WAL.LastIndex)
 	require.Equal(t, "0", report.WAL.SnapshotIndex)

@@ -56,7 +56,7 @@ func InspectStoppedMVCC(ctx context.Context, root string) MVCCInventory {
 		report.block("invalid_directory")
 		return report
 	}
-	if err = bootstrapOfflineCheckDirectory(dir); err != nil {
+	if err = bootstrapOfflineCheckDirectory(dir); err != nil || !sameInventoryDirectory(root, dir) {
 		report.block("directory_unavailable")
 		return report
 	}
@@ -345,4 +345,15 @@ func (r *MVCCInventory) inspectSnapshot(ctx context.Context, payload io.Reader, 
 	}
 	format, err := store.InspectMVCCSnapshot(ctx, reader, index)
 	return format, errors.WithStack(err)
+}
+
+// Getwd may use a logical PWD. A leading ".." must still resolve from
+// the physical working directory used by the kernel.
+func sameInventoryDirectory(root, dir string) bool {
+	requested, err := os.Stat(root)
+	if err != nil {
+		return false
+	}
+	resolved, err := os.Stat(dir)
+	return err == nil && os.SameFile(requested, resolved)
 }

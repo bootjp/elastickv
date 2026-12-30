@@ -55,15 +55,15 @@ func inventoryFixtureWithPrefix(t *testing.T, applied uint64, format string, ret
 	}
 	require.NoError(t, st.Close())
 	require.NoError(t, os.WriteFile(filepath.Join(dbDir, "LOCK"), []byte("retain this lock file"), 0o600))
-	inventoryFixtureWAL(t, dir, body.Bytes(), retained)
+	inventoryFixtureWAL(t, dir, body.Bytes(), retained, nil)
 	return dir
 }
 
-func inventoryFixtureWAL(t *testing.T, dir string, data []byte, retained bool) {
+func inventoryFixtureWAL(t *testing.T, dir string, data []byte, retained bool, metadata []byte) {
 	t.Helper()
 	change, err := proto.Marshal(&raftpb.ConfChange{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(7)})
 	require.NoError(t, err)
-	w, err := wal.Create(zap.NewNop(), filepath.Join(dir, "wal"), nil)
+	w, err := wal.Create(zap.NewNop(), filepath.Join(dir, "wal"), metadata)
 	require.NoError(t, err)
 	entries := []*raftpb.Entry{
 		{Index: proto.Uint64(1), Term: proto.Uint64(3), Type: raftpb.EntryConfChange.Enum(), Data: change},
@@ -543,4 +543,39 @@ func TestMVCCInventoryUnpublishedSnapshot(t *testing.T) {
 	r := inspectInventoryCopy(t, dir)
 	require.Contains(t, r.Blockers, "pending_publication")
 	require.Nil(t, r.WAL)
+}
+
+func TestMVCCInventoryLogicalWorkingDirectory(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	physical := t.TempDir()
+	work := filepath.Join(physical, "work")
+	require.NoError(t, os.Mkdir(work, 0o700))
+	link := filepath.Join(filepath.Dir(dir), "logical")
+	require.NoError(t, os.Symlink(work, link))
+	require.NoError(t, os.Mkdir(filepath.Join(physical, filepath.Base(dir)), 0o700))
+	t.Chdir(work)
+	t.Setenv("PWD", link)
+	report := InspectStoppedMVCC(t.Context(), "../"+filepath.Base(dir))
+	require.NotEmpty(t, report.Blockers)
+	require.Nil(t, report.WAL)
+}
+
+func TestMVCCInventoryBoundWALAlone(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	require.NoError(t, os.Rename(filepath.Join(dir, "wal"), filepath.Join(filepath.Dir(dir), "previous")))
+	inventoryFixtureWAL(t, dir, nil, true, []byte("EKVWID01"))
+	report := inspectInventoryCopy(t, dir)
+	require.NotNil(t, report.WAL)
+	require.True(t, report.WAL.BoundIdentity)
+	require.Equal(t, []string{"verify_protection"}, report.Blockers)
+}
+
+func TestMVCCInventoryUnpublishedPayload(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	folder := filepath.Join(dir, "fsm-snap")
+	require.NoError(t, os.MkdirAll(folder, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(folder, "0000000000000002.fsm"), []byte("unpublished"), 0o600))
+	report := inspectInventoryCopy(t, dir)
+	require.Contains(t, report.Blockers, "pending_publication")
+	require.Nil(t, report.WAL)
 }
