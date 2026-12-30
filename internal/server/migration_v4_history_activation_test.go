@@ -100,6 +100,40 @@ func TestV4HistoryFencesDeadlineDuringRetry(t *testing.T) {
 	}
 }
 
+func TestV4HistoryFencesExhaustedRetryBlocksPublication(t *testing.T) {
+	// The final error still matches a transient refusal. Only the readiness
+	// loop can retry it. Its caller must not proceed to an existing route.
+	for _, refusal := range []error{
+		raftengine.ErrNotLeader, raftengine.ErrLeadershipLost, raftengine.ErrLeadershipTransferInProgress,
+		raftengine.ErrStaleAdmissionTerm, raftengine.ErrVersionCASUnavailable,
+		raftadmission.ErrStale, raftadmission.ErrClosed,
+	} {
+		t.Run(refusal.Error(), func(t *testing.T) {
+			for i, stage := range []string{"commit timestamp fence", "migration version identity"} {
+				synctest.Test(t, func(t *testing.T) {
+					start := time.Now()
+					calls := 0
+					engine := &raftenginetest.StubEngine{ProposeFunc: func(ctx context.Context, _ []byte) (*raftengine.ProposalResult, error) {
+						calls++
+						if calls <= i {
+							return &raftengine.ProposalResult{CommitIndex: 1}, nil
+						}
+						time.Sleep(15*time.Second - 10*time.Millisecond)
+						require.NoError(t, ctx.Err())
+						return nil, refusal
+					}}
+					err := checkV4HistoryPublicationBlocked(t, engine)
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.ErrorIs(t, err, refusal)
+					require.ErrorContains(t, err, stage)
+					require.Equal(t, 15*time.Second, time.Since(start))
+					require.Equal(t, i+1, calls)
+				})
+			}
+		})
+	}
+}
+
 func TestV4HistoryFencesDeadlineAfterMixedRefusals(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// The second refusal leaves less than one retry interval.
