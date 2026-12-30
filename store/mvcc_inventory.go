@@ -239,6 +239,9 @@ func (s *pebbleStore) countPendingInventoryReclamations(states []mvccReclamation
 }
 
 func (s *pebbleStore) offlineMigrationPending(ctx context.Context) (bool, error) {
+	if _, err := s.readMigrationOwnershipPartitions(); err != nil {
+		return false, err
+	}
 	acks, err := s.readMigrationImportAcks()
 	if err != nil {
 		return false, err
@@ -263,15 +266,20 @@ func InspectMVCCSnapshot(ctx context.Context, input io.Reader, index uint64) (st
 	return InspectMVCCSnapshotRange(ctx, input, index, index)
 }
 
-// InspectMVCCSnapshotRange allows a lower embedded watermark only when
-// the caller established an uninterrupted tail of empty Raft entries.
+// InspectMVCCSnapshotRange accepts the embedded applied index within the
+// caller's bounds. Native restore pins the frozen FSM to the Raft cut.
 func InspectMVCCSnapshotRange(ctx context.Context, input io.Reader, minimum, index uint64) (string, error) {
 	format, _, err := InspectMVCCSnapshotEvidence(ctx, input, minimum, index, false)
 	return format, err
 }
 
-// InspectMVCCSnapshotEvidence also returns the activation record of a verified v2 image.
-func InspectMVCCSnapshotEvidence(ctx context.Context, input io.Reader, minimum, index uint64, external bool) (string, *OfflineMVCCActivation, error) {
+type OfflineMVCCSnapshotEvidence struct {
+	Activation           *OfflineMVCCActivation
+	ConfigurationMembers []uint64
+}
+
+// InspectMVCCSnapshotEvidence also returns control evidence of a verified v2 image.
+func InspectMVCCSnapshotEvidence(ctx context.Context, input io.Reader, minimum, index uint64, external bool) (string, *OfflineMVCCSnapshotEvidence, error) {
 	magic, watermark, err := readPebbleNativeHeader(input)
 	if err != nil {
 		return "", nil, err
@@ -301,7 +309,7 @@ type inventorySnapshotRows struct {
 	appliedKey, activationKey, holdKey, reclamationKey []byte
 	applied                                            uint64
 	configurationKey                                   []byte
-	configurationIndex                                 uint64
+	configuration                                      MigrationNamespaceConfiguration
 	configurationSeen                                  bool
 	activation                                         MVCCActivation
 	hold                                               *MVCCHistoryHold
@@ -310,7 +318,7 @@ type inventorySnapshotRows struct {
 	encrypted, protection                              bool
 }
 
-func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, minimum, index uint64, external bool) (*OfflineMVCCActivation, error) {
+func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, minimum, index uint64, external bool) (*OfflineMVCCSnapshotEvidence, error) {
 	activation, err := raftControlKey(mvccActivationKey)
 	if err != nil {
 		return nil, err
@@ -345,7 +353,10 @@ func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, mi
 	if err := rows.verifyAppliedMetadata(metadataIndex); err != nil {
 		return nil, err
 	}
-	return offlineInventoryActivation(rows.activation), rows.unsupportedEvidence()
+	return &OfflineMVCCSnapshotEvidence{
+		Activation:           offlineInventoryActivation(rows.activation),
+		ConfigurationMembers: rows.configuration.Members,
+	}, rows.unsupportedEvidence()
 }
 
 func (r *inventorySnapshotRows) unsupportedEvidence() error {
@@ -360,7 +371,7 @@ func (r *inventorySnapshotRows) unsupportedEvidence() error {
 }
 
 func (r *inventorySnapshotRows) verifyAppliedMetadata(index uint64) error {
-	if r.configurationIndex > index {
+	if r.configuration.Index > index {
 		return errors.New("snapshot configuration is ahead of the Raft cut")
 	}
 	if r.activation.Index > index {
@@ -407,7 +418,7 @@ func (r *inventorySnapshotRows) visitSnapshotProjection(raw, value []byte, encry
 			r.configurationSeen = true
 			if !encrypted {
 				cfg, err := decodeInventoryConfiguration(value)
-				r.configurationIndex = cfg.Index
+				r.configuration = cfg
 				return err
 			}
 		}
@@ -434,6 +445,12 @@ func (r *inventorySnapshotRows) visitRetentionMetadata(key, value []byte) error 
 		r.minRetained, err = baselineUint64(value)
 	case bytes.Equal(raw, metaPendingMinRetainedTSBytes):
 		r.pendingRetained, err = baselineUint64(value)
+	case bytes.Equal(raw, mvccRebasedLogicalRulesKey):
+		if !validMVCCRebasedLogicalRulesValue(value) {
+			return errors.New("invalid rebased MVCC logical-rules marker")
+		}
+	case bytes.Equal(raw, migrationOwnershipPartitionMetaKey):
+		_, err = decodeMigrationOwnershipPartitions(value)
 	}
 	return err
 }

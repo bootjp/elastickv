@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -17,6 +18,31 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestMVCCInventorySnapshotVerificationCancellation(t *testing.T) {
+	dir := t.TempDir()
+	data := bytes.Repeat([]byte{'x'}, int(fsmSnapshotCRCReadBufferSize)+1)
+	crc, path := writeFSMFileForTest(t, dir, 3, data)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cut := &inventoryPayloadCancelContext{Context: ctx, cancel: cancel}
+	require.ErrorIs(t, verifyFSMSnapshotFileWithContext(cut, path, crc, true), context.Canceled)
+	require.GreaterOrEqual(t, cut.reads, 2)
+}
+
+type inventoryPayloadCancelContext struct {
+	context.Context
+	cancel context.CancelFunc
+	reads  int
+}
+
+func (c *inventoryPayloadCancelContext) Err() error {
+	c.reads++
+	if c.reads == 2 {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
 
 func TestMVCCInventoryWAL(t *testing.T) {
 	for _, retained := range []bool{false, true} {
@@ -277,7 +303,7 @@ func TestMVCCInventorySnapshotSelectionOrder(t *testing.T) {
 			baseline, err := selectBaselineSnapshot(o.DataDir, image)
 			require.NoError(t, err)
 			require.Equal(t, uint64(3), baseline.GetMetadata().GetIndex())
-			selected, err := selectInventorySnapshot(o.DataDir, image)
+			selected, err := selectInventorySnapshot(t.Context(), o.DataDir, image)
 			if tc.reject {
 				require.Error(t, err)
 				require.Nil(t, selected)

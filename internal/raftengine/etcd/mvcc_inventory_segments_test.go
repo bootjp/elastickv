@@ -187,7 +187,7 @@ func TestMVCCInventorySegmentCompaction(t *testing.T) {
 		o, _ := offlineBaselineFixture(t, retained)
 		image, err := readInventoryWAL(t.Context(), filepath.Join(o.DataDir, walDirName))
 		require.NoError(t, err)
-		snapshot, err := selectInventorySnapshot(o.DataDir, image)
+		snapshot, err := selectInventorySnapshot(t.Context(), o.DataDir, image)
 		require.NoError(t, err)
 		require.NoError(t, validateInventorySegmentStart(image, snapshot))
 		boundary, _, err := readMVCCWALRecoveryBoundary(t.Context(), o.DataDir)

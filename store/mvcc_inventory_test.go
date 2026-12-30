@@ -562,6 +562,32 @@ func TestMVCCInventorySnapshotReportsStandaloneRouteActivation(t *testing.T) {
 	require.ErrorIs(t, err, ErrInventorySnapshotProtection)
 }
 
+func TestMVCCInventorySnapshotValidatesRebasedLogicalRulesMarker(t *testing.T) {
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, st.SetDurableAppliedIndex(4))
+	key := st.keys.meta(mvccRebasedLogicalRulesKey)
+	for _, value := range []byte{1, 2} {
+		require.NoError(t, st.db.Set(key, encodeValue([]byte{value}, false, 0, encStateCleartext), pebble.Sync))
+		_, err := InspectMVCCSnapshot(t.Context(), bytes.NewReader(inventorySnapshotBytes(t, st)), 4)
+		if value == 1 {
+			require.NoError(t, err)
+		} else {
+			require.ErrorContains(t, err, "invalid rebased MVCC logical-rules marker")
+		}
+	}
+}
+
+func TestMVCCInventoryRejectsMalformedOwnershipPartitions(t *testing.T) {
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, st.SetDurableAppliedIndex(4))
+	key := st.keys.meta(migrationOwnershipPartitionMetaKey)
+	require.NoError(t, st.db.Set(key, []byte("invalid"), pebble.Sync))
+	_, err := InspectOfflineMVCC(t.Context(), st.dir, st.db, 4)
+	require.Error(t, err)
+	_, err = InspectMVCCSnapshot(t.Context(), bytes.NewReader(inventorySnapshotBytes(t, st)), 4)
+	require.Error(t, err)
+}
+
 func inventorySnapshotBytes(t *testing.T, st *pebbleStore) []byte {
 	t.Helper()
 	image, err := st.Snapshot()

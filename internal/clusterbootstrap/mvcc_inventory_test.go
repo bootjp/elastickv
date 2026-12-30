@@ -628,6 +628,46 @@ func TestMVCCInventoryConfigurationMembers(t *testing.T) {
 	require.Equal(t, []string{"configuration_members_mismatch"}, r.Blockers)
 }
 
+func TestMVCCInventoryChecksSelectedSnapshotConfigurationMembers(t *testing.T) {
+	for _, member := range []uint64{7, 8} {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(raftbootstrap.MarkerLegacyFenced), 0o600))
+		writeInventoryNamespaceFixture(t, filepath.Join(dir, BootstrapOfflineDataPath), 7)
+		snapshot := writeInventoryNamespaceFixture(t, filepath.Join(t.TempDir(), "snapshot"), member)
+		inventoryFixtureWAL(t, dir, snapshot, true, nil, nil)
+
+		report := inspectInventoryCopy(t, dir)
+		require.NotNil(t, report.FSM)
+		require.Equal(t, []uint64{7}, report.FSM.ConfigurationMembers)
+		if member == 7 {
+			require.Empty(t, report.Blockers)
+		} else {
+			require.Equal(t, []string{"snapshot_configuration_members_mismatch"}, report.Blockers)
+		}
+	}
+}
+
+func writeInventoryNamespaceFixture(t *testing.T, path string, member uint64) []byte {
+	t.Helper()
+	st, err := store.NewPebbleStore(path)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, st.Close()) }()
+	value, err := store.EncodeMigrationNamespaceConfiguration(store.MigrationNamespaceConfiguration{
+		Index: 1, Version: store.MigrationNamespaceVersion, ActivatedAt: 1, Members: []uint64{member},
+	})
+	require.NoError(t, err)
+	mutation := &store.KVPairMutation{Op: store.OpTypePut, Key: store.MigrationConfigurationIndexKey(), Value: value}
+	require.NoError(t, st.ApplyMutationsRaftAt(t.Context(), []*store.KVPairMutation{mutation}, nil, 1, 1, 2))
+	image, err := st.Snapshot()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, image.Close()) }()
+	var payload bytes.Buffer
+	_, err = image.WriteTo(&payload)
+	require.NoError(t, err)
+	header := binary.BigEndian.AppendUint64([]byte("EKVTHLC1"), 1)
+	return append(header, payload.Bytes()...)
+}
+
 func TestMVCCInventoryHistoricalActivation(t *testing.T) {
 	r := MVCCInventory{WAL: &etcd.OfflineMVCCWAL{Commit: 4}, FSM: &store.OfflineMVCCInventory{AppliedIndex: 4, Activation: &store.OfflineMVCCActivation{Index: 2}, History: &store.OfflineMVCCHistory{}}}
 	r.checkFSM()

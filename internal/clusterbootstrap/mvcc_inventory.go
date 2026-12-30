@@ -34,6 +34,7 @@ type MVCCInventory struct {
 	FSM                *store.OfflineMVCCInventory `json:"fsm,omitempty"`
 	snapshotActivation *store.OfflineMVCCActivation
 	snapshotNativeV2   bool
+	snapshotMembers    []uint64
 }
 
 type MVCCInventoryFiles struct {
@@ -355,6 +356,9 @@ func (r *MVCCInventory) checkRaft() {
 	if r.WAL.SnapshotIndex != 0 && r.WAL.SnapshotFormat != "EKVPBBL2" {
 		r.block("legacy_or_unknown_snapshot")
 	}
+	if len(r.snapshotMembers) != 0 && !slices.Equal(r.snapshotMembers, r.WAL.SnapshotMembers) {
+		r.block("snapshot_configuration_members_mismatch")
+	}
 	if r.WAL.ExternalOrigin {
 		r.block("verify_external_receipt")
 	}
@@ -439,10 +443,11 @@ func (r *MVCCInventory) inspectSnapshot(ctx context.Context, payload io.Reader, 
 	}
 	// Native restore accepts an earlier frozen FSM index and pins it to
 	// the Raft snapshot cut. The receiver WAL cannot prove sender effects.
-	format, activation, err := store.InspectMVCCSnapshotEvidence(ctx, reader, 0, index, external)
+	format, evidence, err := store.InspectMVCCSnapshotEvidence(ctx, reader, 0, index, external)
 	if !external && format == "EKVPBBL2" && err == nil {
 		r.snapshotNativeV2 = true
-		r.snapshotActivation = activation
+		r.snapshotActivation = evidence.Activation
+		r.snapshotMembers = evidence.ConfigurationMembers
 	}
 	return format, errors.WithStack(err)
 }

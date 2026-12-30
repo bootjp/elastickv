@@ -1,6 +1,7 @@
 package etcd
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -34,7 +35,7 @@ func selectBaselineSnapshot(dir string, image *baselineWALImage) (*raftpb.Snapsh
 	if err != nil {
 		return nil, err
 	}
-	if err := validateSelectedBaselineSnapshot(dir, image, selected); err != nil {
+	if err := validateSelectedBaselineSnapshot(context.Background(), dir, image, selected); err != nil {
 		return nil, err
 	}
 	return selected, nil
@@ -75,7 +76,7 @@ func readBaselineSnapshotCandidate(path string, image *baselineWALImage) (*raftp
 	return candidate, matches, err
 }
 
-func validateSelectedBaselineSnapshot(dir string, image *baselineWALImage, selected *raftpb.Snapshot) error {
+func validateSelectedBaselineSnapshot(ctx context.Context, dir string, image *baselineWALImage, selected *raftpb.Snapshot) error {
 	if selected.GetMetadata().GetIndex() == 0 {
 		for _, marker := range image.snapshots {
 			if marker.GetIndex() != 0 {
@@ -91,7 +92,7 @@ func validateSelectedBaselineSnapshot(dir string, image *baselineWALImage, selec
 		if token.Index != selected.GetMetadata().GetIndex() {
 			return errors.Wrap(ErrOfflineBaseline, "snapshot token index mismatch")
 		}
-		if err := verifyFSMSnapshotFileWithToken(fsmSnapPath(filepath.Join(dir, fsmSnapDirName), token.Index), token.CRC32C, true); err != nil {
+		if err := verifyFSMSnapshotFileWithContext(ctx, fsmSnapPath(filepath.Join(dir, fsmSnapDirName), token.Index), token.CRC32C, true); err != nil {
 			return err
 		}
 	}

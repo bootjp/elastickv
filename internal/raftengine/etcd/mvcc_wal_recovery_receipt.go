@@ -481,7 +481,7 @@ func digestMVCCWALBaseWithProbe(ctx context.Context, dir string, walMetadata []b
 		return digest, errors.WithStack(err)
 	}
 	hashMVCCWALField(h, metadata)
-	payload, err := openBaselineSnapshotPayload(dir, snapshot)
+	payload, err := openBaselineSnapshotPayloadContext(ctx, dir, snapshot)
 	if err != nil {
 		return digest, err
 	}

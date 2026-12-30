@@ -3,6 +3,7 @@ package etcd
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"hash"
@@ -356,10 +357,14 @@ func verifySnapshotDescriptor(file *os.File, path string, tokenCRC uint32) error
 }
 
 func computeFSMSnapshotPayloadCRC(f *os.File, fileSize int64) (uint32, error) {
+	return computeFSMSnapshotPayloadCRCContext(context.Background(), f, fileSize)
+}
+
+func computeFSMSnapshotPayloadCRCContext(ctx context.Context, f *os.File, fileSize int64) (uint32, error) {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return 0, errors.WithStack(err)
 	}
-	payload := &io.LimitedReader{R: f, N: fileSize - fsmFooterSize}
+	payload := &io.LimitedReader{R: migrationContextReader{ctx: ctx, r: f}, N: fileSize - fsmFooterSize}
 	h := crc32.New(crc32cTable)
 	bufSize := min(fsmSnapshotCRCReadBufferSize, max(1, payload.N))
 	if _, err := io.CopyBuffer(h, payload, make([]byte, bufSize)); err != nil {
@@ -378,6 +383,10 @@ func verifyFSMSnapshotFile(path string, tokenCRC uint32) error {
 }
 
 func verifyFSMSnapshotFileWithToken(path string, tokenCRC uint32, checkToken bool) error {
+	return verifyFSMSnapshotFileWithContext(context.Background(), path, tokenCRC, checkToken)
+}
+
+func verifyFSMSnapshotFileWithContext(ctx context.Context, path string, tokenCRC uint32, checkToken bool) error {
 	// Open before stat to eliminate the TOCTOU window between path lookup
 	// and file open (consistent with openAndRestoreFSMSnapshot).
 	f, err := os.Open(path)
@@ -395,7 +404,7 @@ func verifyFSMSnapshotFileWithToken(path string, tokenCRC uint32, checkToken boo
 			"file too small: %d bytes (minimum %d)", info.Size(), fsmMinFileSize)
 	}
 
-	computed, err := computeFSMSnapshotPayloadCRC(f, info.Size())
+	computed, err := computeFSMSnapshotPayloadCRCContext(ctx, f, info.Size())
 	if err != nil {
 		return err
 	}
