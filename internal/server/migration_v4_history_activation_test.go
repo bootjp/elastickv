@@ -341,7 +341,7 @@ func TestV4HistoryFencesRefreshAdmission(t *testing.T) {
 		{"revoked", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			checkV4HistoryAdmissionRetry(t, tc.refusal)
+			synctest.Test(t, func(t *testing.T) { checkV4HistoryAdmissionRetry(t, tc.refusal) })
 		})
 	}
 }
@@ -353,6 +353,7 @@ func checkV4HistoryAdmissionRetry(t *testing.T, refusal error) {
 	parent, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	deadline, _ := parent.Deadline()
+	start := time.Now()
 	var calls []context.Context
 	engine.ProposeFunc = func(ctx context.Context, data []byte) (*raftengine.ProposalResult, error) {
 		requireV4HistoryDataAdmission(t, rt, ctx)
@@ -375,6 +376,7 @@ func checkV4HistoryAdmissionRetry(t *testing.T, refusal error) {
 				bootstrapTransportRepublish(t, &clusterbootstrap.StartupPublicKVGate{Domain: rt.BootstrapDomain})
 				return nil, ctx.Err()
 			}
+			require.Equal(t, 35*time.Millisecond, time.Since(start))
 			require.ErrorIs(t, calls[0].Err(), context.Canceled)
 			engine.StatusValue = raftengine.Status{Term: 7, ConfigurationIndex: 3}
 			return &raftengine.ProposalResult{CommitIndex: 4}, nil
@@ -391,12 +393,23 @@ func checkV4HistoryAdmissionRetry(t *testing.T, refusal error) {
 }
 
 func TestV4HistoryFencesRetryVersionCASWithinOneBudget(t *testing.T) {
-	t.Run("CAS refusal", func(t *testing.T) { checkV4HistoryFinalRetry(t, false, raftengine.ErrVersionCASUnavailable) })
-	t.Run("leadership transfer", func(t *testing.T) {
-		checkV4HistoryFinalRetry(t, false, raftengine.ErrLeadershipTransferInProgress)
-	})
-	t.Run("revoked after success", func(t *testing.T) { checkV4HistoryFinalRetry(t, true, nil) })
-	t.Run("revoked during second proposal", func(t *testing.T) { checkV4HistoryFinalRetry(t, true, context.Canceled) })
+	for _, tc := range []struct {
+		name   string
+		revoke bool
+		err    error
+	}{
+		{"CAS refusal", false, raftengine.ErrVersionCASUnavailable},
+		{"leadership transfer", false, raftengine.ErrLeadershipTransferInProgress},
+		{"leader lost", false, raftengine.ErrLeadershipLost},
+		{"not leader", false, raftengine.ErrNotLeader},
+		{"stale term", false, raftengine.ErrStaleAdmissionTerm},
+		{"revoked after success", true, nil},
+		{"revoked during second proposal", true, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { checkV4HistoryFinalRetry(t, tc.revoke, tc.err) })
+		})
+	}
 }
 
 func checkV4HistoryFinalRetry(t *testing.T, revoke bool, resultErr error) {
@@ -409,7 +422,8 @@ func checkV4HistoryFinalRetry(t *testing.T, revoke bool, resultErr error) {
 	var deadline time.Time
 	var admission context.Context
 	calls := 0
-	earliest := time.Now().Add(15 * time.Second)
+	start := time.Now()
+	earliest := start.Add(15 * time.Second)
 	engine.ProposeFunc = func(ctx context.Context, data []byte) (*raftengine.ProposalResult, error) {
 		calls++
 		requireV4HistoryDataAdmission(t, rt, ctx)
@@ -427,6 +441,7 @@ func checkV4HistoryFinalRetry(t *testing.T, revoke bool, resultErr error) {
 			require.Equal(t, kv.EncodeCommitTSFenceActivation(), data)
 			require.False(t, attached)
 			if calls == 3 {
+				require.Equal(t, 35*time.Millisecond, time.Since(start))
 				require.NotEqual(t, admission.Done(), ctx.Done())
 				require.ErrorIs(t, admission.Err(), context.Canceled)
 			}
