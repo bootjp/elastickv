@@ -33,6 +33,7 @@ func TestResolveDynamoAttemptHistory(t *testing.T) {
 	require.NoError(t, st.PutAt(ctx, primary, req.Elems[0].Value, 20, 0))
 	// An identical value is not an attempt receipt.
 	check([]uint64{20}, false, true)
+	check([]uint64{20, 21, 22}, false, true)
 	check([]uint64{21}, false, false)
 	check([]uint64{0}, false, true)
 	check([]uint64{10}, false, true)

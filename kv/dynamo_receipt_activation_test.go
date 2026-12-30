@@ -355,6 +355,14 @@ func TestDynamoReceiptFollowerReadFence(t *testing.T) {
 	found, err := ResolveDynamoAttempt(ctx, shards, req, nil)
 	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
 	require.False(t, found)
+
+	g.leaderRead = func(context.Context) (leaseReadResult, error) { return leaseReadResult{appliedIndex: 21}, nil }
+	wait, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	found, err = ResolveDynamoAttempt(wait, shards, req, nil)
+	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
+	require.False(t, found, "local receipt is behind the healthy owner's read index")
+
 	g.leaderRead = func(context.Context) (leaseReadResult, error) { return leaseReadResult{appliedIndex: 20}, nil }
 	found, err = ResolveDynamoAttempt(ctx, shards, req, nil)
 	require.NoError(t, err)
