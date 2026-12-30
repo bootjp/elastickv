@@ -140,12 +140,17 @@ func (s *v4HistoryRouteProbe) ReadRaftControlMetadata(context.Context, []byte) (
 	return s.record, nil
 }
 
-func TestV4HistoryFencesGateRoutePublication(t *testing.T) {
+func newV4HistoryRouteProbe(t *testing.T) *v4HistoryRouteProbe {
+	t.Helper()
 	logical := store.MVCCActivation{Group: 1, Index: 2, Term: 1, ConfigurationIndex: 1, Lineage: [16]byte{1}, EntryDigest: [32]byte{1}}
 	record := store.RouteActivationRecord{Logical: logical, Entry: logical, Attempt: [32]byte{1}}
 	record.Entry.Index, record.Entry.EntryDigest = 4, [32]byte{2}
 	raw, err := record.MarshalBinary()
 	require.NoError(t, err)
+	return &v4HistoryRouteProbe{record: raw}
+}
+
+func TestV4HistoryFencesGateRoutePublication(t *testing.T) {
 	fence := kv.EncodeCommitTSFenceActivation()
 	identity := kv.EncodeMigrationVersionIdentityActivation()
 	for _, tc := range []struct {
@@ -166,7 +171,7 @@ func TestV4HistoryFencesGateRoutePublication(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				probe := &v4HistoryRouteProbe{record: raw}
+				probe := newV4HistoryRouteProbe(t)
 				// Capture Done while the operation is live. Already-canceled contexts
 				// may return the same preclosed channel on their first Done call.
 				var calls []<-chan struct{}
@@ -225,6 +230,18 @@ func TestV4HistoryFencesGateRoutePublication(t *testing.T) {
 	}
 }
 
+// A valid route record would allow the caller to report success if it
+// continued past a failed fence. Even the first metadata read must be gated.
+func checkV4HistoryPublicationBlocked(t *testing.T, engine *raftenginetest.StubEngine) error {
+	t.Helper()
+	probe := newV4HistoryRouteProbe(t)
+	rt := newV4HistoryTarget(t, engine)
+	rt.Engine, rt.Store = v4HistoryQuorumEngine{engine}, probe
+	err := enableV4HistoryQuorum(t, rt, nil, mvccActivationTrust{})
+	require.Zero(t, probe.reads)
+	return err
+}
+
 func TestV4HistoryFencesRejectInvalidAcknowledgement(t *testing.T) {
 	for stage, name := range []string{"commit timestamp fence", "migration version identity"} {
 		for _, tc := range []struct {
@@ -250,7 +267,7 @@ func TestV4HistoryFencesRejectInvalidAcknowledgement(t *testing.T) {
 						}
 						return &raftengine.ProposalResult{CommitIndex: 1}, nil
 					}}
-					err := waitV4HistoryFences(t.Context(), newV4HistoryTarget(t, engine))
+					err := checkV4HistoryPublicationBlocked(t, engine)
 					require.ErrorContains(t, err, name+": "+tc.reason)
 					require.Equal(t, stage+1, calls)
 					require.Zero(t, time.Since(start))
@@ -574,12 +591,6 @@ func TestV4HistoryFencesDeadlineDuringProposal(t *testing.T) {
 		for _, budget := range []time.Duration{15 * time.Second, 250 * time.Millisecond} {
 			t.Run(stage+"/"+budget.String(), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					parent := t.Context()
-					if budget < 15*time.Second {
-						var cancel context.CancelFunc
-						parent, cancel = context.WithTimeout(parent, budget)
-						defer cancel()
-					}
 					start := time.Now()
 					calls := 0
 					engine := &raftenginetest.StubEngine{ProposeFunc: func(ctx context.Context, _ []byte) (*raftengine.ProposalResult, error) {
@@ -590,7 +601,14 @@ func TestV4HistoryFencesDeadlineDuringProposal(t *testing.T) {
 						}
 						return &raftengine.ProposalResult{CommitIndex: uint64(calls)}, nil
 					}}
-					err := waitV4HistoryFences(parent, newV4HistoryTarget(t, engine))
+					var err error
+					if budget == 15*time.Second {
+						err = checkV4HistoryPublicationBlocked(t, engine)
+					} else {
+						parent, cancel := context.WithTimeout(t.Context(), budget)
+						defer cancel()
+						err = waitV4HistoryFences(parent, newV4HistoryTarget(t, engine))
+					}
 					require.ErrorIs(t, err, context.DeadlineExceeded)
 					require.ErrorContains(t, err, stage)
 					require.NotErrorIs(t, err, raftadmission.ErrStale)
