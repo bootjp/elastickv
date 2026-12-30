@@ -153,8 +153,15 @@ first and later attempts so a stale admission cannot mask a later loss.
 
 An earlier request can apply while a successful retry is already running.
 If a disconnect remains unresolved, compare the reply's previous floor
-with the pre-disconnect allocation and the validated Phase D marker.
-A value above both makes the earlier outcome ambiguous. Fail the split
+with the pre-disconnect allocation, the validated Phase D marker and
+the data commits observed before the initial cutover. The group-zero
+snapshot holds 42 even when the data groups already contain much newer
+commits. Before the first RPC, take the maximum of the data-store commit
+times across all peers, excluding group zero. Use it only to check that
+first cutover reply, never as a substitute for the allocator's leader
+fences. Keep the separate TSO sample unchanged across interruptions.
+An intervening allocation observed before a retry still blocks dispatch.
+A previous floor above all three bounds makes the outcome ambiguous. Fail the split
 test with the original interruption even though the retry succeeded.
 This conservative check can also reject an unrelated higher term floor.
 A new marker alone, a jump in the issued HLC or a later allocation
