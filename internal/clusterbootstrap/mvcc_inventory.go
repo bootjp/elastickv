@@ -71,7 +71,7 @@ func InspectStoppedMVCC(ctx context.Context, root string) MVCCInventory {
 }
 
 func (r *MVCCInventory) inspectWithOwnership(ctx context.Context, dir string) {
-	owner, err := etcd.AcquireOfflineBaselineOwnership(dir)
+	owner, err := etcd.AcquireOfflineMVCCInventoryOwnership(dir)
 	if err != nil {
 		if !r.inspectBeforeWALPublication(dir) {
 			r.block("directory_or_wal_unavailable")

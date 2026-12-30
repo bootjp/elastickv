@@ -54,7 +54,7 @@ func InspectOfflineMVCCWAL(ctx context.Context, dir string, owner io.Closer, cla
 		return nil, errors.WithStack(err)
 	}
 	opts := OfflineBaselineOptions{DataDir: dir, Ownership: owner}
-	if _, err := verifyBaselineOwnership(opts); err != nil {
+	if _, err := verifyOfflineWALOwnership(opts, true); err != nil {
 		return nil, err
 	}
 	if err := checkInventorySnapshotFiles(dir); err != nil {
@@ -68,7 +68,7 @@ func InspectOfflineMVCCWAL(ctx context.Context, dir string, owner io.Closer, cla
 	if err != nil {
 		return nil, err
 	}
-	_, err = verifyBaselineOwnership(opts)
+	_, err = verifyOfflineWALOwnership(opts, true)
 	return result, err
 }
 
@@ -469,5 +469,9 @@ func inventoryMinimumApplied(image *baselineWALImage, index uint64) uint64 {
 }
 
 func inventoryVolatileEntry(data []byte) bool {
-	return len(data) == 0 || raftengine.IsHLCLeaseFrame(data)
+	if len(data) == 0 {
+		return true
+	}
+	_, payload, valid := decodeProposalEnvelope(data)
+	return valid && raftengine.IsHLCLeaseFrame(payload)
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/internal/testutil"
+	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/stretchr/testify/require"
@@ -223,6 +224,14 @@ func TestMVCCInventoryRejectsIncompleteEvidence(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMVCCInventoryIgnoresUnpublishedWALPreallocation(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	before := inspectInventoryCopy(t, dir)
+	require.Empty(t, before.Blockers)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "wal", "0.tmp"), nil, 0o600))
+	require.Equal(t, before, inspectInventoryCopy(t, dir))
 }
 
 func TestMVCCInventoryLearnerWALPublication(t *testing.T) {
@@ -704,7 +713,14 @@ func TestMVCCInventoryOuterCutover(t *testing.T) {
 	v2 := binary.BigEndian.AppendUint16([]byte("EKVTHLC2"), 16)
 	v2 = binary.BigEndian.AppendUint64(v2, 1)
 	v2 = binary.BigEndian.AppendUint64(v2, 1)
-	for i, hdr := range [][]byte{v1, v2} {
+	checkpoint := binary.BigEndian.AppendUint16([]byte("EKVTHLC2"), 64)
+	checkpoint = binary.BigEndian.AppendUint64(checkpoint, 1)
+	checkpoint = binary.BigEndian.AppendUint64(checkpoint, 0)
+	checkpoint = append(checkpoint, "EKVENCP1"...)
+	checkpoint = binary.BigEndian.AppendUint64(checkpoint, 2)
+	digest := [32]byte{1}
+	checkpoint = append(checkpoint, digest[:]...)
+	for i, hdr := range [][]byte{v1, v2, checkpoint} {
 		var report MVCCInventory
 		format, err := report.inspectSnapshot(t.Context(), io.MultiReader(bytes.NewReader(hdr), bytes.NewReader(image.Bytes())), 2, 2, false)
 		require.NoError(t, err)
@@ -720,9 +736,13 @@ func TestMVCCInventoryOuterCutover(t *testing.T) {
 func TestMVCCInventoryEmptySnapshotTail(t *testing.T) {
 	testInventoryEmptySnapshotTail(t, 1, []byte{}, false)
 	testInventoryEmptySnapshotTail(t, 2, []byte{}, true)
-	lease := binary.BigEndian.AppendUint64([]byte{raftengine.HLCLeaseTag}, 12)
+	envelope := binary.BigEndian.AppendUint64([]byte{1}, 1)
+	lease := binary.BigEndian.AppendUint64(append(bytes.Clone(envelope), raftengine.HLCLeaseTag), 12)
 	testInventoryEmptySnapshotTail(t, 2, lease, true)
 	testInventoryEmptySnapshotTail(t, 2, lease[:len(lease)-1], false)
+	// A framed payload of the same size can change durable state.
+	other := append(bytes.Clone(envelope), kv.EncodeWatermarkAdvance(12)...)
+	testInventoryEmptySnapshotTail(t, 2, other, false)
 }
 
 func testInventoryEmptySnapshotTail(t *testing.T, applied uint64, tail []byte, valid bool) {
@@ -861,7 +881,7 @@ func TestMVCCInventorySnapshotActivationMatchesFSM(t *testing.T) {
 	applier := testutil.RequireType[store.RaftEntryApplier](t, st)
 	activator := testutil.RequireType[store.MVCCActivationStore](t, st)
 	require.NoError(t, applier.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
-		return activator.StageMVCCActivation(tx, store.MVCCActivation{Group: 1, Index: 2, Term: 3, ConfigurationIndex: 1, Lineage: [16]byte{1}, EntryDigest: [32]byte{2}})
+		return activator.StageMVCCActivation(tx, store.MVCCActivation{Group: 1<<53 + 1, Index: 2, Term: 3, ConfigurationIndex: 1, Lineage: [16]byte{1}, EntryDigest: [32]byte{2}})
 	}))
 	image, err := st.Snapshot()
 	require.NoError(t, err)
@@ -875,6 +895,19 @@ func TestMVCCInventorySnapshotActivationMatchesFSM(t *testing.T) {
 	require.NotNil(t, report.FSM)
 	require.NotNil(t, report.FSM.Activation)
 	require.NotContains(t, report.Blockers, "snapshot_activation_mismatch")
+	encoded, err := json.Marshal(report)
+	require.NoError(t, err)
+	var wire struct {
+		FSM struct {
+			Activation struct {
+				Group string `json:"group"`
+				Term  string `json:"term"`
+			} `json:"activation"`
+		} `json:"fsm"`
+	}
+	require.NoError(t, json.Unmarshal(encoded, &wire))
+	require.Equal(t, "9007199254740993", wire.FSM.Activation.Group)
+	require.Equal(t, "3", wire.FSM.Activation.Term)
 	replacement := inventoryFixture(t, 2, "")
 	require.NoError(t, os.Rename(dbPath, filepath.Join(t.TempDir(), "original")))
 	require.NoError(t, os.Rename(filepath.Join(replacement, BootstrapOfflineDataPath), dbPath))
@@ -887,7 +920,7 @@ func TestMVCCInventorySnapshotActivationMatchesFSM(t *testing.T) {
 	applier = testutil.RequireType[store.RaftEntryApplier](t, st)
 	activator = testutil.RequireType[store.MVCCActivationStore](t, st)
 	require.NoError(t, applier.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
-		return activator.StageMVCCActivation(tx, store.MVCCActivation{Group: 1, Index: 2, Term: 3, ConfigurationIndex: 1, Lineage: [16]byte{3}, EntryDigest: [32]byte{2}})
+		return activator.StageMVCCActivation(tx, store.MVCCActivation{Group: 1<<53 + 1, Index: 2, Term: 3, ConfigurationIndex: 1, Lineage: [16]byte{3}, EntryDigest: [32]byte{2}})
 	}))
 	require.NoError(t, st.Close())
 	report = inspectInventoryCopy(t, dir)

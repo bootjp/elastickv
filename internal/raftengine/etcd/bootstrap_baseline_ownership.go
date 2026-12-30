@@ -14,13 +14,14 @@ import (
 )
 
 type baselineOfflineOwnership struct {
-	mu       sync.Mutex
-	root     *os.File
-	rootInfo os.FileInfo
-	files    []*fileutil.LockedFile
-	infos    []os.FileInfo
-	closed   bool
-	sets     map[string]baselinePinnedWAL
+	mu            sync.Mutex
+	root          *os.File
+	rootInfo      os.FileInfo
+	files         []*fileutil.LockedFile
+	infos         []os.FileInfo
+	closed        bool
+	sets          map[string]baselinePinnedWAL
+	ignoreScratch bool
 }
 
 type baselinePinnedWAL struct {
@@ -33,6 +34,16 @@ type baselinePinnedWAL struct {
 // current engine startup across WAL exchange; retained segment locks also reject
 // a running legacy engine. The caller must separately own offline Store access.
 func AcquireOfflineBaselineOwnership(dir string) (io.Closer, error) {
+	return acquireOfflineWALOwnership(dir, false)
+}
+
+// AcquireOfflineMVCCInventoryOwnership pins published WAL segments. Native
+// preallocation files are outside the segment set observed by inventory.
+func AcquireOfflineMVCCInventoryOwnership(dir string) (io.Closer, error) {
+	return acquireOfflineWALOwnership(dir, true)
+}
+
+func acquireOfflineWALOwnership(dir string, ignoreScratch bool) (io.Closer, error) {
 	root, err := baselineLockDirectory(dir)
 	if err != nil {
 		return nil, err
@@ -42,7 +53,7 @@ func AcquireOfflineBaselineOwnership(dir string) (io.Closer, error) {
 		_ = root.Close()
 		return nil, errors.WithStack(err)
 	}
-	o := &baselineOfflineOwnership{root: root, rootInfo: info, sets: make(map[string]baselinePinnedWAL)}
+	o := &baselineOfflineOwnership{root: root, rootInfo: info, sets: make(map[string]baselinePinnedWAL), ignoreScratch: ignoreScratch}
 	if err := o.retainWAL(filepath.Join(dir, walDirName)); err != nil {
 		_ = o.Close()
 		return nil, err
@@ -71,9 +82,9 @@ func (o *baselineOfflineOwnership) retainWAL(dir string) error {
 		return errors.Wrap(ErrOfflineBaseline, "offline ownership closed")
 	}
 	if pinned, ok := o.sets[dir]; ok {
-		return verifyBaselinePinnedWAL(dir, pinned)
+		return o.verifyBaselinePinnedWAL(dir, pinned)
 	}
-	names, err := baselineWALNames(dir)
+	names, err := scanWALSegmentNames(dir, o.ignoreScratch)
 	if err != nil {
 		return err
 	}
@@ -92,7 +103,7 @@ func (o *baselineOfflineOwnership) retainWAL(dir string) error {
 
 func (o *baselineOfflineOwnership) pinBaselineWALSet(dir string, names []string) (baselinePinnedWAL, error) {
 	var zero baselinePinnedWAL
-	after, err := baselineWALNames(dir)
+	after, err := scanWALSegmentNames(dir, o.ignoreScratch)
 	if err != nil {
 		return zero, err
 	}
@@ -131,7 +142,7 @@ func (o *baselineOfflineOwnership) hasPinnedFile(info os.FileInfo) bool {
 	return false
 }
 
-func verifyBaselinePinnedWAL(dir string, pinned baselinePinnedWAL) error {
+func (o *baselineOfflineOwnership) verifyBaselinePinnedWAL(dir string, pinned baselinePinnedWAL) error {
 	info, err := atomicdir.Lstat(dir)
 	if err != nil {
 		return errors.WithStack(err)
@@ -139,7 +150,7 @@ func verifyBaselinePinnedWAL(dir string, pinned baselinePinnedWAL) error {
 	if !os.SameFile(info, pinned.directory) {
 		return errors.Wrap(ErrOfflineBaseline, "WAL directory replaced while owned")
 	}
-	names, err := baselineWALNames(dir)
+	names, err := scanWALSegmentNames(dir, o.ignoreScratch)
 	if err != nil {
 		return err
 	}
@@ -164,10 +175,10 @@ func (o *baselineOfflineOwnership) exchangeWAL(a, b string) error {
 	if o.closed {
 		return errors.Wrap(ErrOfflineBaseline, "offline ownership closed")
 	}
-	if err := verifyBaselinePinnedWAL(a, o.sets[a]); err != nil {
+	if err := o.verifyBaselinePinnedWAL(a, o.sets[a]); err != nil {
 		return err
 	}
-	if err := verifyBaselinePinnedWAL(b, o.sets[b]); err != nil {
+	if err := o.verifyBaselinePinnedWAL(b, o.sets[b]); err != nil {
 		return err
 	}
 	if err := baselineAtomicExchange(a, b); err != nil {
@@ -205,8 +216,12 @@ func (o *baselineOfflineOwnership) retainFile(path string) error {
 }
 
 func verifyBaselineOwnership(options OfflineBaselineOptions) (*baselineOfflineOwnership, error) {
+	return verifyOfflineWALOwnership(options, false)
+}
+
+func verifyOfflineWALOwnership(options OfflineBaselineOptions, inventory bool) (*baselineOfflineOwnership, error) {
 	o, ok := options.Ownership.(*baselineOfflineOwnership)
-	if !ok {
+	if !ok || o.ignoreScratch && !inventory {
 		return nil, errors.Wrap(ErrOfflineBaseline, "native offline ownership token required")
 	}
 	info, err := os.Lstat(options.DataDir)

@@ -94,7 +94,7 @@ func readBaselineWALInspected(dir string, keep bool, inspect func(*raftpb.Entry)
 }
 
 func readBaselineSegments(dir string, image *baselineWALImage) error {
-	names, err := baselineWALNames(dir)
+	names, err := scanWALSegmentNames(dir, image.inventory != nil)
 	if err != nil {
 		return err
 	}
