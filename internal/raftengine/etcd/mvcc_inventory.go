@@ -164,6 +164,17 @@ func inspectWALGeneration(ctx context.Context, image *baselineWALImage, snapshot
 // beside a replacement can be selected instead of the replacement on the
 // next boot. Omit the boundary even when the visible .snap is valid.
 func checkInventorySnapshotFiles(dir string) error {
+	origin, err := readExternalRestoreOrigin(dir)
+	if err != nil {
+		return err
+	}
+	if origin != nil && !origin.Completed {
+		return ErrExternalSnapshotRestoreOrigin
+	}
+	return checkInventoryPublications(dir)
+}
+
+func checkInventoryPublications(dir string) error {
 	for _, folder := range []string{".", snapDirName, fsmSnapDirName} {
 		entries, err := os.ReadDir(filepath.Join(dir, folder))
 		if os.IsNotExist(err) {

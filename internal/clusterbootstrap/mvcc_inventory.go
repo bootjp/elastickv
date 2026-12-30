@@ -272,7 +272,7 @@ func (r *MVCCInventory) checkRaft() {
 	}
 }
 
-func (r *MVCCInventory) checkFSM() {
+func (r *MVCCInventory) checkAppliedPosition() {
 	switch {
 	case r.FSM.AppliedIndex > r.WAL.Commit:
 		r.block("fsm_ahead_of_commit")
@@ -280,7 +280,13 @@ func (r *MVCCInventory) checkFSM() {
 		r.block("snapshot_ahead_of_fsm")
 	case r.FSM.AppliedIndex < r.WAL.Commit:
 		r.block("replay_required")
+	case r.FSM.ConfigurationIndex != 0 && r.WAL.ConfigurationIndex != 0 && r.FSM.ConfigurationIndex != r.WAL.ConfigurationIndex:
+		r.block("configuration_epoch_mismatch")
 	}
+}
+
+func (r *MVCCInventory) checkFSM() {
+	r.checkAppliedPosition()
 	if r.FSM.EncryptionCheckpoint {
 		r.block("verify_encryption")
 	}

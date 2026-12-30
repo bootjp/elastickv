@@ -30,6 +30,7 @@ const (
 )
 
 type baselineWALImage struct {
+	inventory      *inventoryReplay
 	lastCRC        uint32
 	metadataSeen   bool
 	metadata       []byte
@@ -101,6 +102,9 @@ func readBaselineSegments(dir string, image *baselineWALImage) error {
 	for _, name := range names {
 		path := filepath.Join(dir, name)
 		image.segmentPaths = append(image.segmentPaths, path)
+		if r := image.inventory; r != nil {
+			r.starts = append(r.starts, inventoryStart{len(r.indexes), len(image.snapshots)})
+		}
 		crc, err = readBaselineSegment(path, image, crc)
 		if err != nil {
 			return errors.Wrapf(err, "read offline WAL %s", name)

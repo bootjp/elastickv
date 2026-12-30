@@ -471,3 +471,32 @@ func TestMVCCInventoryUnknownConfigurationEpoch(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(body), `"configuration_index"`)
 }
+
+func TestMVCCInventoryHistoryBlockers(t *testing.T) {
+	for _, h := range []*store.OfflineMVCCHistory{{Held: true}, {UnfinishedMigration: true}} {
+		var r MVCCInventory
+		r.checkHistory(h)
+		require.Equal(t, []string{"history_or_export_pending"}, r.Blockers)
+	}
+}
+
+func TestMVCCInventoryConfigurationCut(t *testing.T) {
+	for _, index := range []uint64{1, 2} {
+		r := MVCCInventory{WAL: &etcd.OfflineMVCCWAL{Commit: 2, ConfigurationIndex: 1}, FSM: &store.OfflineMVCCInventory{AppliedIndex: 2, ConfigurationIndex: index, History: &store.OfflineMVCCHistory{}}}
+		r.checkFSM()
+		if index == 1 {
+			require.Empty(t, r.Blockers)
+		} else {
+			require.Equal(t, []string{"configuration_epoch_mismatch"}, r.Blockers)
+		}
+	}
+}
+
+func TestMVCCInventoryExternalOrigin(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	path := filepath.Join(dir, "external-restore-origin.json")
+	for _, raw := range []string{"{", `{"version":2,"index":7,"term":1,"fsm_payload_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}`} {
+		require.NoError(t, os.WriteFile(path, []byte(raw), 0o600))
+		require.Contains(t, InspectStoppedMVCC(t.Context(), dir).Blockers, "invalid_raft_generation")
+	}
+}

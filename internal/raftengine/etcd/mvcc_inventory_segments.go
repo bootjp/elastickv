@@ -15,11 +15,13 @@ import (
 func readInventoryWAL(dir string) (*baselineWALImage, error) {
 	image := newBaselineWALImage()
 	image.keepPayloads = true
+	image.inventory = &inventoryReplay{}
 	image.segmentWitness = sha256.New()
 	_, _ = image.segmentWitness.Write([]byte("elastickv/mvcc/wal-physical/v1\x00"))
 	retried := make(map[uint64]*raftpb.Entry)
 	image.inspectEntry = func(entry *raftpb.Entry) error {
 		index, commit := entry.GetIndex(), image.hardState.GetCommit()
+		image.inventory.indexes = append(image.inventory.indexes, index)
 		if index > commit {
 			return nil
 		}
@@ -38,17 +40,55 @@ func readInventoryWAL(dir string) (*baselineWALImage, error) {
 	return image, nil
 }
 
-// etcd's selectWALFiles needs a segment starting at or before the chosen
-// snapshot, including index zero when recovery starts without a snapshot.
+// Record physical order before rewrites. Native replay checks for gaps
+// before later entries can repair them, starting at the last eligible segment.
+type inventoryStart struct{ entries, snapshots int }
+type inventoryReplay struct {
+	starts  []inventoryStart
+	indexes []uint64
+}
+
 func validateInventorySegmentStart(image *baselineWALImage, snapshot *raftpb.Snapshot) error {
-	for _, path := range image.segmentPaths {
+	meta := snapshot.GetMetadata()
+	for i := len(image.segmentPaths) - 1; i >= 0; i-- {
 		var seq, index uint64
-		if _, err := fmt.Sscanf(filepath.Base(path), "%016x-%016x.wal", &seq, &index); err != nil {
+		if _, err := fmt.Sscanf(filepath.Base(image.segmentPaths[i]), "%016x-%016x.wal", &seq, &index); err != nil {
 			return errors.WithStack(err)
 		}
-		if index <= snapshot.GetMetadata().GetIndex() {
-			return nil
+		if index <= meta.GetIndex() {
+			return image.inventory.validateSuffix(image, i, meta)
 		}
 	}
 	return errors.New("no WAL segment covers the selected snapshot")
+}
+
+func (r *inventoryReplay) validateSuffix(image *baselineWALImage, segment int, meta *raftpb.SnapshotMetadata) error {
+	start := r.starts[segment]
+	found := false
+	for _, marker := range image.snapshots[start.snapshots:] {
+		if marker.GetIndex() != meta.GetIndex() {
+			continue
+		}
+		if marker.GetTerm() != meta.GetTerm() {
+			return errors.New("conflicting WAL snapshot term")
+		}
+		found = true
+	}
+	if !found {
+		return errors.New("snapshot missing from selected WAL segments")
+	}
+	last := meta.GetIndex()
+	for _, index := range r.indexes[start.entries:] {
+		if index <= meta.GetIndex() {
+			continue
+		}
+		if index-1 > last {
+			return errors.New("gap during WAL replay")
+		}
+		last = index
+	}
+	if last < image.hardState.GetCommit() {
+		return errors.New("selected WAL suffix omits committed entries")
+	}
+	return nil
 }

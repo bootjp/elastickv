@@ -112,3 +112,23 @@ func TestMVCCInventorySegmentCompaction(t *testing.T) {
 		require.Equal(t, boundary.Physical[:], image.segmentWitness.Sum(nil))
 	}
 }
+
+func TestMVCCInventoryPhysicalReplay(t *testing.T) {
+	dir := inventorySegmentFixture(t, 1, false, false)
+	image, err := readInventoryWAL(filepath.Join(dir, walDirName))
+	require.NoError(t, err)
+	require.NoError(t, validateInventorySegmentStart(image, nil))
+	r := image.inventory
+	r.indexes = []uint64{1, 3, 2, 3}
+	require.ErrorContains(t, validateInventorySegmentStart(image, nil), "gap")
+	r.indexes = []uint64{1, 2, 3, 2, 3}
+	require.NoError(t, validateInventorySegmentStart(image, nil))
+	image.segmentPaths = append(image.segmentPaths, "0000000000000001-0000000000000000.wal")
+	r.starts = append(r.starts, inventoryStart{entries: len(r.indexes), snapshots: len(image.snapshots)})
+	require.ErrorContains(t, validateInventorySegmentStart(image, nil), "snapshot missing")
+	image.snapshots = append(image.snapshots, &walpb.Snapshot{Index: proto.Uint64(2), Term: proto.Uint64(3)})
+	snap := &raftpb.Snapshot{Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(2), Term: proto.Uint64(3)}}
+	require.NoError(t, validateInventorySegmentStart(image, snap))
+	image.snapshots = append(image.snapshots, &walpb.Snapshot{Index: proto.Uint64(2), Term: proto.Uint64(2)})
+	require.ErrorContains(t, validateInventorySegmentStart(image, snap), "conflicting")
+}

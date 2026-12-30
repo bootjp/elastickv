@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -45,6 +46,10 @@ func TestInventoryFailureOutput(t *testing.T) {
 	require.Empty(t, entries)
 }
 
+type failedInventoryWriter struct{}
+
+func (failedInventoryWriter) Write([]byte) (int, error) { return 0, io.ErrShortWrite }
+
 func TestInventorySuccessOutput(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -73,6 +78,7 @@ func TestInventorySuccessOutput(t *testing.T) {
 
 	var out bytes.Buffer
 	require.Equal(t, 0, run(t.Context(), []string{"--raft-data-dir", dir}, &out))
+	require.Equal(t, 1, run(t.Context(), []string{"--raft-data-dir", dir}, failedInventoryWriter{}))
 	// Decode the wire contract independently of the producer's JSON tags.
 	var report struct {
 		Version        int      `json:"version"`
