@@ -159,6 +159,10 @@ func TestV4HistoryFencesGateRoutePublication(t *testing.T) {
 		{"migration version identity", 2, 0, [][]byte{fence, identity}},
 		{"leader change", 0, 1, [][]byte{fence, fence, identity}},
 		{"CAS refused", 0, 2, [][]byte{fence, identity, fence, identity}},
+		{"fence rejected after election", 2, 1, [][]byte{fence, fence}},
+		{"identity rejected after election", 3, 1, [][]byte{fence, fence, identity}},
+		{"fence rejected after CAS", 3, 2, [][]byte{fence, identity, fence}},
+		{"identity rejected after CAS", 4, 2, [][]byte{fence, identity, fence, identity}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -198,17 +202,23 @@ func TestV4HistoryFencesGateRoutePublication(t *testing.T) {
 				rt.Engine, rt.Store = v4HistoryQuorumEngine{engine}, probe
 				err := enableV4HistoryQuorum(t, rt, nil, mvccActivationTrust{})
 				require.Len(t, calls, len(tc.want))
+				if tc.retry != 0 {
+					require.NotEqual(t, calls[0], calls[tc.retry])
+					require.Equal(t, 35*time.Millisecond, starts[tc.retry].Sub(refusedAt))
+				}
 				if tc.reject != 0 {
-					require.ErrorContains(t, err, tc.name+": rejected on apply")
+					stage := "commit timestamp fence"
+					if tc.reject-tc.retry == 2 {
+						stage = "migration version identity"
+					}
+					require.ErrorContains(t, err, stage+": rejected on apply")
+					require.NotErrorIs(t, err, raftengine.ErrNotLeader)
+					require.NotErrorIs(t, err, raftengine.ErrVersionCASUnavailable)
 					require.Zero(t, probe.reads)
 					return
 				}
 				require.NoError(t, err)
 				require.Equal(t, 1, probe.reads)
-				if tc.retry != 0 {
-					require.NotEqual(t, calls[0], calls[tc.retry])
-					require.Equal(t, 35*time.Millisecond, starts[tc.retry].Sub(refusedAt))
-				}
 				require.Equal(t, calls[tc.retry], calls[tc.retry+1])
 			})
 		})
@@ -262,6 +272,7 @@ func TestV4HistoryFencesRefreshAdmission(t *testing.T) {
 		{"stale term", raftengine.ErrStaleAdmissionTerm},
 		{"leadership lost", raftengine.ErrLeadershipLost},
 		{"not leader", raftengine.ErrNotLeader},
+		{"leadership transfer", errors.WithStack(errors.Mark(errors.New("transferring"), raftengine.ErrLeadershipTransferInProgress))},
 		// The native engine marks a more specific error with the shared sentinel.
 		{"native follower", errors.WithStack(errors.Mark(errors.New("etcd raft engine is not leader"), raftengine.ErrNotLeader))},
 		{"temporarily closed", raftadmission.ErrClosed},
@@ -320,6 +331,9 @@ func checkV4HistoryAdmissionRetry(t *testing.T, refusal error) {
 
 func TestV4HistoryFencesRetryVersionCASWithinOneBudget(t *testing.T) {
 	t.Run("CAS refusal", func(t *testing.T) { checkV4HistoryFinalRetry(t, false, raftengine.ErrVersionCASUnavailable) })
+	t.Run("leadership transfer", func(t *testing.T) {
+		checkV4HistoryFinalRetry(t, false, raftengine.ErrLeadershipTransferInProgress)
+	})
 	t.Run("revoked after success", func(t *testing.T) { checkV4HistoryFinalRetry(t, true, nil) })
 	t.Run("revoked during second proposal", func(t *testing.T) { checkV4HistoryFinalRetry(t, true, context.Canceled) })
 }
@@ -536,6 +550,39 @@ func TestV4HistoryFencesParentCancelsProposal(t *testing.T) {
 				require.Equal(t, i+1, calls)
 			})
 		})
+	}
+}
+
+func TestV4HistoryFencesDeadlineDuringProposal(t *testing.T) {
+	for i, stage := range []string{"commit timestamp fence", "migration version identity"} {
+		for _, budget := range []time.Duration{15 * time.Second, 250 * time.Millisecond} {
+			t.Run(stage+"/"+budget.String(), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					parent := t.Context()
+					if budget < 15*time.Second {
+						var cancel context.CancelFunc
+						parent, cancel = context.WithTimeout(parent, budget)
+						defer cancel()
+					}
+					start := time.Now()
+					calls := 0
+					engine := &raftenginetest.StubEngine{ProposeFunc: func(ctx context.Context, _ []byte) (*raftengine.ProposalResult, error) {
+						calls++
+						if calls == i+1 {
+							<-ctx.Done()
+							return nil, ctx.Err()
+						}
+						return &raftengine.ProposalResult{CommitIndex: uint64(calls)}, nil
+					}}
+					err := waitV4HistoryFences(parent, newV4HistoryTarget(t, engine))
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.ErrorContains(t, err, stage)
+					require.NotErrorIs(t, err, raftadmission.ErrStale)
+					require.Equal(t, budget, time.Since(start))
+					require.Equal(t, i+1, calls)
+				})
+			})
+		}
 	}
 }
 

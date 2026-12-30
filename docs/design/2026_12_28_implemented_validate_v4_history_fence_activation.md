@@ -10,7 +10,7 @@ After restart, the protected split test sends two idempotent proposals
 before publishing the migration route. The test performs both operations
 inside an assertion poll. A rejected apply can disappear behind the next
 attempt and a missing commit index is never examined. An overlay on the
-existing fixture accepted a bad response or a zero index on either
+fixture before #1801 accepted a bad response or a zero index on either
 proposal. It also canceled every fence that took 1.1 seconds, despite
 the 15-second readiness window. A real split run reported cancellation
 during this step. The logs do not establish the cause of that cancellation.
@@ -48,7 +48,7 @@ cannot trigger a retry.
 A temporary overlay showed that the prior poll accepted an invalid
 response or a zero index at either step. The same four cases now stop
 at the first invalid reply. A 1.1-second first proposal completed
-without a restart. Focused tests cover both missing results, stale
+without a restart. This early probe preceded the timeout change in #1801. Focused tests cover both missing results, stale
 admission, the CAS proof, caller cancellation and the lifetime of each
 operation. The protected split and the full server suite passed with
 race detection.
@@ -99,3 +99,11 @@ clock to run each proposal for two seconds. The pair exceeds the
 3.75-second attempt limit introduced in #1801. Both deadlines stay
 at 15 seconds from entry, including a retry after a pre-append refusal.
 The split fixture retains the lease renewal pause around Phase D.
+
+An in-flight leadership transfer rejects proposals before append. Restart
+the pair with a fresh admission on that refusal at either step. Classify
+each attempt separately. After a temporary leader or CAS refusal, a new
+apply rejection at either step must still prevent route publication.
+The admission forwards a parent deadline as cancellation. Preserve the
+deadline and stage when a proposal is interrupted, including when an
+earlier parent deadline cuts the readiness window short.

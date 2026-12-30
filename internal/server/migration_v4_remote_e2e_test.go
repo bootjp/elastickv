@@ -1063,7 +1063,8 @@ func waitV4HistoryFences(parent context.Context, rt *clusterbootstrap.GroupRunti
 	for ctx.Err() == nil && time.Now().Before(deadline) {
 		last = enableV4HistoryFences(ctx, rt)
 		if last == nil || !errors.IsAny(last, raftadmission.ErrClosed, raftadmission.ErrStale, raftengine.ErrStaleAdmissionTerm,
-			raftengine.ErrLeadershipLost, raftengine.ErrNotLeader, raftengine.ErrVersionCASUnavailable) {
+			raftengine.ErrLeadershipLost, raftengine.ErrNotLeader, raftengine.ErrLeadershipTransferInProgress,
+			raftengine.ErrVersionCASUnavailable) {
 			break
 		}
 		// Begin also reports ErrClosed while a catalog is still loading.
