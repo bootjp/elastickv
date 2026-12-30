@@ -254,7 +254,7 @@ func (f *kvFSM) checkGenerationMutationSupport(ctx context.Context, req *pb.Requ
 	if len(view.Ownership)+len(view.Partitions.Partitions) == 0 || !requiresGenerationMutationRead(req) {
 		return ctx, nil
 	}
-	st, ok := f.store.(store.RaftControlMetadataStore)
+	st, ok := f.raftControlMetadata()
 	if !ok {
 		return ctx, nil
 	}
@@ -384,7 +384,7 @@ func requiresGenerationMutationRead(req *pb.Request) bool {
 var errAppliedGenerationUnavailable = errors.New("applied V4 generation unavailable")
 
 func (f *kvFSM) bindGenerationCAS(ctx context.Context, key []byte, floor uint64) (context.Context, error) {
-	st, ok := f.store.(store.RaftControlMetadataStore)
+	st, ok := f.raftControlMetadata()
 	if !ok || f.generationLookup == nil {
 		return nil, errAppliedGenerationUnavailable
 	}

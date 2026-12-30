@@ -94,7 +94,7 @@ func newTimestampAllocatorSlot(a TimestampAllocator) *timestampAllocatorSlot {
 	}
 	slot := &timestampAllocatorSlot{allocator: a, validation: bindTimestampValidation(a)}
 	slot.fresh, _ = a.(TSOFreshAdmissionTimestampIssuer)
-	slot.after, _ = a.(TimestampAfterAllocator)
+	slot.after = BindTimestampAfter(a)
 	slot.invalidator, _ = a.(timestampWindowInvalidator)
 	return slot
 }
@@ -102,7 +102,7 @@ func newTimestampAllocatorSlot(a TimestampAllocator) *timestampAllocatorSlot {
 type timestampAllocatorSlot struct {
 	validation  timestampValidationPorts
 	fresh       TSOFreshAdmissionTimestampIssuer
-	after       TimestampAfterAllocator
+	after       TimestampAfterSource
 	invalidator timestampWindowInvalidator
 	allocator   TimestampAllocator
 }
@@ -200,11 +200,8 @@ func (d *DynamicTimestampAllocator) NextAfter(ctx context.Context, min uint64) (
 	if slot == nil {
 		return 0, errors.WithStack(ErrTSOAllocatorRequired)
 	}
-	if after := slot.after; after != nil {
-		timestamp, err := after.NextAfter(ctx, min)
-		return timestamp, errors.Wrap(err, "dynamic tso next after")
-	}
-	return nextTimestampAfterFromAllocator(ctx, slot.allocator, min, "dynamic tso next after")
+	timestamp, err := slot.after.NextAfter(ctx, min)
+	return timestamp, errors.Wrap(err, "dynamic tso next after")
 }
 
 func (d *DynamicTimestampAllocator) ValidateDurableTimestamp(ctx context.Context, timestamp uint64) error {

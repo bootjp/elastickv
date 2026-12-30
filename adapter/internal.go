@@ -59,6 +59,7 @@ func WithInternalWriteGate(gate kv.MutationWriteGate) InternalOption {
 func WithInternalTimestampAllocator(alloc kv.TimestampAllocator) InternalOption {
 	return func(i *Internal) {
 		i.tsAllocator = alloc
+		i.tsAfter = kv.BindTimestampAfter(alloc)
 	}
 }
 
@@ -180,6 +181,7 @@ type Internal struct {
 	transactionManager              kv.Transactional
 	clock                           *kv.HLC
 	tsAllocator                     kv.TimestampAllocator
+	tsAfter                         kv.TimestampAfterSource
 	timestampAdmissionIssuer        kv.TSOPhysicalBandAllocator
 	timestampAdmissionToken         string
 	twoGroupPrepareGroupID          uint64
@@ -1711,12 +1713,12 @@ func (i *Internal) nextTimestampAfter(ctx context.Context, min uint64, label str
 		return 0, errors.Wrap(kv.ErrTxnCommitTSRequired, label)
 	}
 	if i.tsAllocator != nil {
-		ts, err := i.nextTimestampAfterFromAllocator(ctx, min, label)
+		ts, err := i.tsAfter.NextAfter(ctx, min)
 		if err == nil {
 			return ts, nil
 		}
 		if !errors.Is(err, kv.ErrTSOAllocatorRequired) {
-			return 0, err
+			return 0, errors.Wrap(err, label)
 		}
 	}
 	return i.nextLegacyTimestampAfter(min, label)
@@ -1730,24 +1732,6 @@ func (i *Internal) nextLegacyTimestampAfter(min uint64, label string) (uint64, e
 	ts, err := i.nextLegacyTimestamp(label)
 	if err != nil {
 		return 0, err
-	}
-	if ts <= min {
-		return 0, errors.Wrap(kv.ErrTxnCommitTSRequired, label)
-	}
-	return ts, nil
-}
-
-func (i *Internal) nextTimestampAfterFromAllocator(ctx context.Context, min uint64, label string) (uint64, error) {
-	if after, ok := i.tsAllocator.(kv.TimestampAfterAllocator); ok {
-		ts, err := after.NextAfter(ctx, min)
-		if err != nil {
-			return 0, errors.Wrap(err, label)
-		}
-		return ts, nil
-	}
-	ts, err := i.tsAllocator.Next(ctx)
-	if err != nil {
-		return 0, errors.Wrap(err, label)
 	}
 	if ts <= min {
 		return 0, errors.Wrap(kv.ErrTxnCommitTSRequired, label)

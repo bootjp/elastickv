@@ -175,11 +175,11 @@ func TestV4HistoryFencesGateRoutePublication(t *testing.T) {
 					require.Equal(t, tc.want[len(calls)], data)
 					starts = append(starts, time.Now())
 					calls = append(calls, ctx.Done())
-					// Each proposal outlasts the old one-second caller timeout.
+					// Together the two proposals outlast the old quarter-window cap.
 					until, ok := ctx.Deadline()
 					require.True(t, ok)
 					require.Equal(t, deadline, until)
-					time.Sleep(1100 * time.Millisecond)
+					time.Sleep(2 * time.Second)
 					require.NoError(t, ctx.Err())
 					if len(calls) == tc.retry {
 						refusedAt = time.Now()

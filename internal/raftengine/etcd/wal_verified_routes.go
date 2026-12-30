@@ -252,7 +252,7 @@ func appendWALRouteEntryIdentity(body []byte, entry raftengine.AppliedEntryIdent
 // Verified routes belong to the native WAL. During configuration its
 // storage is already attached, but the route state is still unset.
 func (e *Engine) nativeWALRouteStorage() *nativeRaftStorage {
-	native, _ := e.persist.(*nativeRaftStorage)
+	native, _ := nativeStorageFor(e.persist)
 	return native
 }
 

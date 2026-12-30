@@ -51,13 +51,7 @@ func sidecarGapStartFromSnapshot(engine encryptionGapEngine, sc *encryption.Side
 		// compacted gap needs a witness, so do not repeat its full CRC scan.
 		return start, nil
 	}
-	source, ok := engine.(interface {
-		EncryptionSnapshot() (io.ReadCloser, uint64, error)
-	})
-	if !ok {
-		return start, nil
-	}
-	payload, index, err := source.EncryptionSnapshot()
+	payload, index, err := openEncryptionHeader(engine)
 	if err != nil {
 		return 0, errors.Wrap(err, "encryption startup guard: verify snapshot checkpoint")
 	}
@@ -72,6 +66,22 @@ func sidecarGapStartFromSnapshot(engine encryptionGapEngine, sc *encryption.Side
 		return 0, errors.Wrap(encryption.ErrSidecarBehindRaftLog, "snapshot checkpoint exceeds applied index")
 	}
 	return verifySidecarSnapshotCheckpoint(payload, index, sc)
+}
+
+func openEncryptionHeader(engine encryptionGapEngine) (io.ReadCloser, uint64, error) {
+	if source, ok := engine.(interface {
+		EncryptionSnapshotHeader() (io.ReadCloser, uint64, error)
+	}); ok {
+		reader, index, err := source.EncryptionSnapshotHeader()
+		return reader, index, errors.WithStack(err)
+	}
+	if source, ok := engine.(interface {
+		EncryptionSnapshot() (io.ReadCloser, uint64, error)
+	}); ok {
+		reader, index, err := source.EncryptionSnapshot()
+		return reader, index, errors.WithStack(err)
+	}
+	return nil, 0, nil
 }
 
 func verifySidecarSnapshotCheckpoint(payload io.Reader, index uint64, sc *encryption.Sidecar) (uint64, error) {

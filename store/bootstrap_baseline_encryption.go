@@ -29,7 +29,7 @@ func (d *OfflineBaselineDecoder) canonical(key, value []byte) ([]byte, error) {
 		return nil, errors.WithStack(ErrBootstrapBaselineUnsupported)
 	}
 	raw := pebbleMemComparableKeys.rawMetadata(key)
-	if isPebbleWriterRegistryKey(raw) {
+	if encryption.IsRegistryKey(raw) {
 		if _, err := encryption.DecodeRegistryValue(value); err != nil {
 			return nil, errors.Wrap(err, "offline registry codec")
 		}

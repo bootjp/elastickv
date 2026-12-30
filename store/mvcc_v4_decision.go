@@ -23,7 +23,7 @@ func participantDecisionKey(job uint64) []byte {
 // participant log. The typed apply handler authenticates it before staging.
 // A decision alone never grants ownership or changes the read generation.
 func StageParticipantDecision(ctx context.Context, st RaftControlMetadataStore, job uint64, raw []byte) error {
-	if job == 0 || len(raw) == 0 || v4IndexedScope(ctx, st) == nil {
+	if job == 0 || len(raw) == 0 || !v4IndexedScope(ctx, st).active() {
 		return ErrMigrationOwnership
 	}
 	key := participantDecisionKey(job)
@@ -111,7 +111,7 @@ func StageV4TargetPreparation(ctx context.Context, st RaftControlMetadataStore, 
 }
 
 func stageV4PreparationReceipt(ctx context.Context, st RaftControlMetadataStore, job uint64, key, raw []byte) error {
-	if v4IndexedScope(ctx, st) == nil || len(raw) == 0 {
+	if !v4IndexedScope(ctx, st).active() || len(raw) == 0 {
 		return ErrRaftControlScopeRequired
 	}
 	if prior, err := readV4Metadata(ctx, st, key); !errors.Is(err, ErrKeyNotFound) {

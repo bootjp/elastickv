@@ -43,25 +43,36 @@ func writeCommandDocsFlagPair(w respWriter, keyValue, value any) bool {
 	if !ok || (key != "flags" && key != "doc_flags") {
 		return false
 	}
-	flags, ok := value.([]any)
-	return ok && writeCommandDocsFlags(w, key, flags)
-}
-
-// Return false without writing if the value is not a string-only flag set.
-// This leaves malformed or future non-string values to the normal writer.
-func writeCommandDocsFlags(w respWriter, key string, flags []any) bool {
-	strings := make([]string, len(flags))
-	for i, flag := range flags {
-		value, ok := flag.(string)
-		if !ok {
-			return false
-		}
-		strings[i] = value
+	flags, ok := commandStatusStrings(value)
+	if !ok {
+		return false
 	}
 	w.WriteBulkString(key)
-	w.WriteArray(len(flags))
-	for _, flag := range strings {
-		w.WriteString(flag)
-	}
+	writeCommandStatuses(w, flags)
 	return true
+}
+
+// Check the complete array before writing a key or header. A mixed array
+// must fall back to ordinary RESP encoding as a unit.
+func commandStatusStrings(value any) ([]string, bool) {
+	flags, ok := value.([]any)
+	if !ok {
+		return nil, false
+	}
+	items := make([]string, len(flags))
+	for i, flag := range flags {
+		item, ok := flag.(string)
+		if !ok {
+			return nil, false
+		}
+		items[i] = item
+	}
+	return items, true
+}
+
+func writeCommandStatuses(w respWriter, items []string) {
+	w.WriteArray(len(items))
+	for _, item := range items {
+		w.WriteString(item)
+	}
 }

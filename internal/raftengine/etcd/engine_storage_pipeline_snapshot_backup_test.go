@@ -51,6 +51,7 @@ func TestPipelineRecoveredSnapshotRestoresPriorFileAfterDestructiveSaveFailure(t
 	require.ErrorIs(t, err, os.ErrNotExist)
 	_, err = os.Stat(path + pipelineSnapshotBackupSuffix)
 	require.NoError(t, err)
+	assertRestartBackupPreflight(t, e, path, &source)
 	require.NoError(t, closePersist(e.persist))
 	reopened, err := openDiskState(OpenConfig{DataDir: e.dataDir, StateMachine: &testStateMachine{}}, nil)
 	require.NoError(t, err)
@@ -82,6 +83,7 @@ func TestPipelineRecoveredSnapshotRollsBackCrashBeforeBackupRetirement(t *testin
 	replacement.Data = encodeSnapshotToken(3, 1)
 	require.NoError(t, e.persist.SaveSnap(replacement))
 	require.NoError(t, e.persist.Sync())
+	assertRestartBackupPreflight(t, e, path, &source)
 	require.NoError(t, closePersist(e.persist))
 	reopened, err := openDiskState(OpenConfig{DataDir: e.dataDir, StateMachine: &testStateMachine{}}, nil)
 	require.NoError(t, err)
@@ -104,8 +106,36 @@ func TestPipelineSnapshotBackupRejectsCorruptionBeforeReplacement(t *testing.T) 
 	before, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(path+pipelineSnapshotBackupSuffix, []byte("partial backup"), 0o600))
+	_, err = preflightSnapshotPaths(dir)
+	require.Error(t, err)
 	require.Error(t, recoverPipelineSnapshotBackups(dir))
 	after, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Equal(t, before, after)
+}
+
+func assertRestartBackupPreflight(t *testing.T, e *Engine, path string, want *raftpb.Snapshot) {
+	t.Helper()
+	backup := path + pipelineSnapshotBackupSuffix
+	saved, err := os.ReadFile(backup)
+	require.NoError(t, err)
+	replacement, beforeErr := os.ReadFile(path)
+	selected, err := newestFSMSnapshot(e.dataDir)
+	require.NoError(t, err)
+	require.Equal(t, snapshotIndex(want), snapshotIndex(&selected))
+	prefix, found, err := ReadNewestFSMSnapshotHeader(e.dataDir, e.groupID, 0)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, want.Data, prefix, "preflight must see the generation that will win recovery")
+	after, err := os.ReadFile(backup)
+	require.NoError(t, err)
+	require.Equal(t, saved, after)
+	if os.IsNotExist(beforeErr) {
+		require.NoFileExists(t, path)
+		return
+	}
+	require.NoError(t, beforeErr)
+	after, err = os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, replacement, after)
 }

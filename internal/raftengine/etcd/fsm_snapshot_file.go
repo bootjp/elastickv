@@ -19,6 +19,7 @@ import (
 	"github.com/cockroachdb/errors"
 	etcdsnap "go.etcd.io/etcd/server/v3/etcdserver/api/snap"
 	"go.etcd.io/etcd/server/v3/storage/wal"
+	"go.etcd.io/raft/v3/raftpb"
 	"go.uber.org/zap"
 )
 
@@ -122,6 +123,17 @@ func encodeSnapshotToken(index uint64, crc32c uint32) []byte {
 	binary.BigEndian.PutUint64(token[5:13], index)
 	binary.BigEndian.PutUint32(token[13:17], crc32c)
 	return token
+}
+
+func snapshotTokenFor(snapshot *raftpb.Snapshot) (snapshotToken, error) {
+	token, err := decodeSnapshotToken(snapshot.GetData())
+	if err != nil {
+		return snapshotToken{}, err
+	}
+	if token.Index != snapshotIndex(snapshot) {
+		return snapshotToken{}, errors.WithStack(ErrFSMSnapshotTokenInvalid)
+	}
+	return token, nil
 }
 
 // decodeSnapshotToken parses the 17-byte token. Returns ErrFSMSnapshotTokenInvalid
@@ -314,16 +326,13 @@ func openAndRestoreFSMSnapshot(fsm StateMachine, path string, tokenCRC uint32, i
 	return restoreIndexedSnapshot(fsm, bufio.NewReaderSize(r, fsmRestoreReadAhead), index)
 }
 
-// readFSMFooter seeks to the last fsmFooterSize bytes and reads the stored CRC.
-func readFSMFooter(f *os.File, fileSize int64) (uint32, error) {
-	if _, err := f.Seek(fileSize-fsmFooterSize, io.SeekStart); err != nil {
+// readFSMFooter checks the stored CRC without moving the payload cursor.
+func readFSMFooter(f io.ReaderAt, fileSize int64) (uint32, error) {
+	var footer [fsmFooterSize]byte
+	if _, err := f.ReadAt(footer[:], fileSize-fsmFooterSize); err != nil {
 		return 0, errors.WithStack(err)
 	}
-	var footer uint32
-	if err := binary.Read(f, binary.BigEndian, &footer); err != nil {
-		return 0, errors.WithStack(err)
-	}
-	return footer, nil
+	return binary.BigEndian.Uint32(footer[:]), nil
 }
 
 func verifySnapshotDescriptor(file *os.File, path string, tokenCRC uint32) error {
@@ -406,17 +415,126 @@ func verifyFSMSnapshotFileWithToken(path string, tokenCRC uint32, checkToken boo
 	return nil
 }
 
-// OpenNewestFSMSnapshotPayload opens the FSM payload referenced by the
-// newest persisted Raft snapshot under dataDir. It performs no WAL repair
-// and mutates no files; callers use it for read-only startup preflight checks
-// that must run before the engine's normal open path.
-func OpenNewestFSMSnapshotPayload(dataDir string) (io.ReadCloser, bool, error) {
+func newestFSMSnapshot(dataDir string) (raftpb.Snapshot, error) {
 	walDir := filepath.Join(dataDir, walDirName)
 	if !wal.Exist(walDir) {
-		return nil, false, nil
+		return raftpb.Snapshot{}, nil
 	}
-	snapshotter := etcdsnap.New(zap.NewNop(), filepath.Join(dataDir, snapDirName))
-	snapshot, err := loadPersistedSnapshot(zap.NewNop(), walDir, snapshotter)
+	logger := zap.NewNop()
+	markers, err := wal.ValidSnapshotEntries(logger, walDir)
+	if err != nil {
+		return raftpb.Snapshot{}, errors.WithStack(err)
+	}
+	// Match Snapshotter.LoadNewestAvailable's reverse name order and
+	// fallback, without removing db.tmp files or renaming broken snapshots.
+	dir := filepath.Join(dataDir, snapDirName)
+	paths, err := preflightSnapshotPaths(dir)
+	if err != nil {
+		return raftpb.Snapshot{}, err
+	}
+	for i := len(paths) - 1; i >= 0; i-- {
+		candidate, err := etcdsnap.Read(logger, paths[i])
+		if err != nil {
+			continue
+		}
+		marker, err := matchingSnapshotMarker(candidate, markers)
+		if err != nil {
+			return raftpb.Snapshot{}, err
+		}
+		if marker != nil {
+			return *candidate, nil
+		}
+	}
+	return raftpb.Snapshot{}, nil
+}
+
+// Model prepareDataDirs without changing the directory. A normalization
+// backup replaces its original at startup, even when both files exist.
+// Use the original name for ordering, and the saved file for reading.
+func preflightSnapshotPaths(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	paths := make(map[string]string)
+	for _, entry := range entries {
+		name := entry.Name()
+		switch {
+		case strings.HasPrefix(name, snapshotStagePrefix):
+			continue
+		case strings.HasSuffix(name, pipelineSnapshotBackupSuffix):
+			original, err := pipelineBackupOriginal(dir, entry)
+			if err != nil {
+				return nil, err
+			}
+			// os.ReadDir returns sorted names. An original, if present,
+			// necessarily precedes the same name with a suffix.
+			paths[original] = filepath.Join(dir, name)
+		case strings.HasSuffix(name, snapFileExt) && !strings.HasPrefix(name, "db.tmp"):
+			paths[name] = filepath.Join(dir, name)
+		}
+	}
+	names := make([]string, 0, len(paths))
+	for name := range paths {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for i, name := range names {
+		names[i] = paths[name]
+	}
+	return names, nil
+}
+
+// ReadNewestFSMSnapshotHeader is the read-only preflight path for the
+// encryption cutover guard. Supply the offline Pebble applied index or
+// zero when uncertain. Validate the body before allocating an epoch if a
+// restore may consume it. Only the bounded prefix is safe to parse.
+func ReadNewestFSMSnapshotHeader(dataDir string, groupID, applied uint64) ([]byte, bool, error) {
+	snapshot, err := newestFSMSnapshot(dataDir)
+	if err != nil || len(snapshot.Data) == 0 {
+		return nil, false, err
+	}
+	if !isSnapshotToken(snapshot.Data) {
+		return snapshot.Data[:min(restartPrefixLimit, len(snapshot.Data))], true, nil
+	}
+	key, err := restartKey(groupID, &snapshot)
+	if err != nil {
+		return nil, false, err
+	}
+	mode := restartVerifyBody
+	if canReusePreflightFSM(dataDir, &snapshot, applied) {
+		mode = restartCheckHeader
+	}
+	prefix, err := key.read(filepath.Join(dataDir, fsmSnapDirName), mode)
+	return prefix, err == nil, err
+}
+
+// The engine makes its own decision after opening both stores. This
+// conservative probe only selects how much the earlier guard must verify.
+func canReusePreflightFSM(dir string, snapshot *raftpb.Snapshot, applied uint64) bool {
+	index := snapshotIndex(snapshot)
+	if applied == 0 || applied < index {
+		return false
+	}
+	// External restore and authenticated snapshot generation recovery
+	// have independent verification paths, even with current Pebble.
+	for _, path := range []string{externalRestoreOriginFile, filepath.Join("fsm.db", atomicdir.SnapshotGenerationFile)} {
+		if _, err := atomicdir.Lstat(filepath.Join(dir, path)); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	if applied == index {
+		// ValidSnapshotEntries already checked this marker is committed.
+		return true
+	}
+	state, err := wal.Verify(zap.NewNop(), filepath.Join(dir, walDirName), raftSnapshotMarker(snapshot))
+	return err == nil && applied <= state.GetCommit()
+}
+
+// OpenNewestFSMSnapshotPayload verifies the complete payload referenced by
+// the newest persisted Raft snapshot. It never repairs the WAL or FSM.
+func OpenNewestFSMSnapshotPayload(dataDir string) (io.ReadCloser, bool, error) {
+	snapshot, err := newestFSMSnapshot(dataDir)
 	if err != nil {
 		return nil, false, err
 	}
@@ -426,7 +544,7 @@ func OpenNewestFSMSnapshotPayload(dataDir string) (io.ReadCloser, bool, error) {
 	if !isSnapshotToken(snapshot.Data) {
 		return io.NopCloser(bytes.NewReader(snapshot.Data)), true, nil
 	}
-	tok, err := decodeSnapshotToken(snapshot.Data)
+	tok, err := snapshotTokenFor(&snapshot)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1007,7 +1125,8 @@ func removeFSMTmpOrphans(fsmSnapDir string) error {
 	}
 	var combined error
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), fsmTmpFileSuffix) {
+		stage := strings.HasSuffix(e.Name(), fsmTmpFileSuffix) || strings.HasPrefix(e.Name(), restartHeaderFile+".tmp-")
+		if !e.IsDir() && stage {
 			if removeErr := os.Remove(filepath.Join(fsmSnapDir, e.Name())); removeErr != nil && !os.IsNotExist(removeErr) {
 				combined = errors.CombineErrors(combined, errors.WithStack(removeErr))
 			}

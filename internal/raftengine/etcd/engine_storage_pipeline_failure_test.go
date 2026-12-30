@@ -375,23 +375,17 @@ func proposePipelineFailureWithoutFollower(t *testing.T, h *asyncStorageRuntime,
 	deadline := time.NewTimer(5 * time.Second)
 	defer deadline.Stop()
 	done := h.propose(payload)
-	for {
-		select {
-		case index := <-written:
-			return done, index
-		case result := <-done:
-			// This precise admission error precedes RawNode proposal. Never
-			// retry a request with a possibly replicated/unknown outcome.
-			require.ErrorIs(t, result.err, errStorageWorkBackpressure)
-			require.Nil(t, result.result)
-			runtime.Gosched()
-			done = h.propose(payload)
-		case <-h.engine.Done():
-			t.Fatalf("engine stopped before native batch proposal: %v", h.engine.Err())
-		case <-deadline.C:
-			t.Fatal("native batch proposal did not reach real WAL Save")
-		}
+	var index uint64
+	select {
+	case index = <-written:
+	case result := <-done:
+		t.Fatalf("proposal finished before WAL Save without follower: result=%v err=%v", result.result, result.err)
+	case <-h.engine.Done():
+		t.Fatalf("engine stopped before native batch proposal: %v", h.engine.Err())
+	case <-deadline.C:
+		t.Fatal("native batch proposal did not reach real WAL Save")
 	}
+	return done, index
 }
 
 func commitPipelineFailureBatch(t *testing.T, h *asyncStorageRuntime, tail uint64) {

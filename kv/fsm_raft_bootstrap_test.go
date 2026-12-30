@@ -194,3 +194,31 @@ func TestGuardedBootstrapCorruptReceiptIsConflict(t *testing.T) {
 	require.ErrorIs(t, err, ErrGuardedBootstrapReceiptConflict)
 	require.ErrorIs(t, err, raftbootstrap.ErrInvalid)
 }
+
+func TestGuardedBootstrapMetadataTracksStoreChanges(t *testing.T) {
+	t.Parallel()
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	f, payload, _, id := guardedBootstrapFixture(t, st)
+	ctx := t.Context()
+	_, found, err := f.readGuardedBootstrapReceipt(ctx, id)
+	require.NoError(t, err)
+	require.False(t, found)
+
+	f.store = struct{ store.MVCCStore }{st}
+	_, found, err = f.readGuardedBootstrapReceipt(ctx, id)
+	require.ErrorIs(t, err, ErrGuardedBootstrapApply)
+	require.False(t, found)
+	_, found, err = f.readBootstrapReceiptVariant(ctx, id, payload)
+	require.ErrorIs(t, err, ErrGuardedBootstrapApply)
+	require.False(t, found)
+	require.ErrorIs(t, f.checkCASMembership(ctx, raftbootstrap.Identity{}), ErrVersionCASUnavailable)
+	active, err := f.hasActiveOnlineMigration(ctx)
+	require.NoError(t, err)
+	require.False(t, active)
+
+	f.store = st
+	_, found, err = f.readGuardedBootstrapReceipt(ctx, id)
+	require.NoError(t, err)
+	require.False(t, found)
+}

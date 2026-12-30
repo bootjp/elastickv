@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/stretchr/testify/require"
@@ -29,17 +30,41 @@ func externalTestSnapshot(t *testing.T, s MVCCStore) []byte {
 	return snapshotBytes(t, snap)
 }
 
+func snapshotSourceForFormat(t *testing.T, format string) (MVCCStore, []PebbleStoreOption) {
+	t.Helper()
+	switch format {
+	case "mvcc":
+		return NewMVCCStore(), nil
+	case "encrypted-native":
+		fixture := newEncryptedStoreFixture(t, 7)
+		return fixture.mvcc, []PebbleStoreOption{WithEncryption(fixture.cipher, encryption.NewDeterministicNonceFactory(0xABCD, 2),
+			func() (uint32, bool) { return fixture.keyID, true })}
+	case "native":
+		source, err := NewPebbleStore(t.TempDir())
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, source.Close()) })
+		return source, nil
+	default:
+		t.Fatalf("unsupported snapshot fixture %q", format)
+		return nil, nil
+	}
+}
+
 func externalTestFormat(t *testing.T, source *mvccStore, format string) []byte {
 	t.Helper()
 	raw := externalTestSnapshot(t, source)
+	require.True(t, bytes.HasPrefix(raw, mvccSnapshotMagic[:]))
 	if format == "mvcc" {
 		return raw
 	}
+	require.Equal(t, "native", format, "unsupported snapshot conversion")
 	s, err := NewPebbleStore(t.TempDir())
 	require.NoError(t, err)
 	defer s.Close()
 	require.NoError(t, s.Restore(bytes.NewReader(raw)))
-	return externalTestSnapshot(t, s)
+	native := externalTestSnapshot(t, s)
+	require.True(t, bytes.HasPrefix(native, pebbleSnapshotV2Magic[:]))
+	return native
 }
 
 func externalTestDestination(t *testing.T, memory bool) MVCCStore {

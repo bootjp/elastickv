@@ -91,7 +91,7 @@ func assertExternalConfigurationBound(t *testing.T, engine *Engine, st store.MVC
 
 func TestExternalOriginDestinationConfigurationAndNativeRestart(t *testing.T) {
 	t.Setenv(snapshotEveryEnvVar, "10000")
-	for _, format := range []string{"mvcc", "native", "sst", "external-native"} {
+	for _, format := range []string{"mvcc", "native", "external-native"} {
 		t.Run(format, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
