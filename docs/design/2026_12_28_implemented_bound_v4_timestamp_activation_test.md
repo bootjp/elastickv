@@ -180,10 +180,26 @@ temporary probe refusal from a peer that actually lacks the protocol.
 During floor discovery a wrong-group or unfenced watermark reports both
 an unavailable floor and a protocol violation. Stop on that violation.
 When a watermark read fails, check the embedded peer refusal before
-retrying an unavailable floor. Malformed requests stay terminal.
+retrying an unavailable floor. A timeout remains terminal on ordinary
+cutover even if the outer status is Unavailable and the deadline is
+only present in the embedded peer error. Phase D may retry it while
+the caller is live. Malformed requests stay terminal.
 
 Membership inspection can be canceled on the receiver while the caller
 still has time. Retry that Phase D inspection and transient admission
 refusals from remote evidence peers. An empty membership with no error
-is terminal. A reservation refused before issuance because its local
-clock lease expired may retry while the split fixture renews the lease.
+is terminal.
+
+The split fixture pauses lease renewal throughout the first cutover and
+Phase D activation. Waiting alone cannot refresh an expired physical
+ceiling during this interval. A reservation refused before issuance
+can retry within the remaining budget, but must fail if the ceiling
+stays expired. Renewal resumes before the later leader revalidation.
+The virtual-clock stall cases test the RPC budget, not the availability
+of a live clock lease after two stalled calls.
+
+A local attempt deadline can precede a late commit. Apply it halfway
+through backoff and check that the next request is suppressed. A
+confirmed refusal before append is different. After an intervening
+allocation the retry must both accept a fresh window and reject a
+replay of the intervening one.

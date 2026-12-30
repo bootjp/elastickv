@@ -472,7 +472,7 @@ func retryableV4Unavailable(message string, phaseD bool) bool {
 	// unavailable floor. Keep the actual peer refusal authoritative.
 	if detail, floor := strings.CutSuffix(primary, ": "+kv.ErrTSOCommitFloorUnavailable.Error()); floor {
 		if _, peer, read := strings.Cut(detail, " watermark: "); read {
-			return retryableV4PeerProbe(peer)
+			return retryableV4PeerProbe(peer, phaseD)
 		}
 	}
 	return transientV4AllocatorCause(primary)
@@ -510,18 +510,23 @@ func retryableV4ProtocolCheck(detail string) bool {
 	if !ok {
 		_, reason, ok = strings.Cut(detail, " membership unavailable: ")
 	}
-	return ok && retryableV4PeerProbe(reason)
+	return ok && retryableV4PeerProbe(reason, true) // Only Phase D checks the protocol.
 }
 
-func retryableV4PeerProbe(reason string) bool {
-	for _, code := range []codes.Code{codes.DeadlineExceeded, codes.Canceled, codes.Unavailable, codes.ResourceExhausted, codes.Aborted} {
+func retryableV4PeerProbe(reason string, phaseD bool) bool {
+	// A remote watermark timeout is embedded in an Unavailable status.
+	// Preserve the same phase restriction as a direct timeout.
+	reason = strings.TrimPrefix(reason, "rpc error: code = Unknown desc = ")
+	if reason == context.DeadlineExceeded.Error() || strings.HasPrefix(reason, "rpc error: code = DeadlineExceeded desc = ") {
+		return phaseD
+	}
+	for _, code := range []codes.Code{codes.Canceled, codes.Unavailable, codes.ResourceExhausted, codes.Aborted} {
 		if strings.HasPrefix(reason, "rpc error: code = "+code.String()+" desc = ") {
 			return true
 		}
 	}
-	reason = strings.TrimPrefix(reason, "rpc error: code = Unknown desc = ")
 	switch reason {
-	case context.DeadlineExceeded.Error(), context.Canceled.Error(), raftadmission.ErrClosed.Error(), raftadmission.ErrStale.Error():
+	case context.Canceled.Error(), raftadmission.ErrClosed.Error(), raftadmission.ErrStale.Error():
 		return true
 	}
 	return false
@@ -831,6 +836,21 @@ func TestV4ReservationMembershipProbe(t *testing.T) {
 			refusal := status.Error(codes.Unavailable, prefix+tc.cause+": "+kv.ErrTSOProtocolUnsupported.Error())
 			checkV4ReservationRefusal(t, refusal, false, false)
 			checkV4ReservationRefusal(t, refusal, true, tc.retry)
+		})
+	}
+}
+
+func TestV4ReservationWatermarkDeadline(t *testing.T) {
+	const prefix = "reserve dedicated TSO window: tso initialize leader term commit floor: read data group 1 leader peer watermark: "
+	for _, timeout := range []string{
+		context.DeadlineExceeded.Error(),
+		status.Error(codes.DeadlineExceeded, context.DeadlineExceeded.Error()).Error(),
+		status.Error(codes.Unknown, context.DeadlineExceeded.Error()).Error(),
+	} {
+		t.Run(timeout, func(t *testing.T) {
+			refusal := status.Error(codes.Unavailable, prefix+timeout+": "+kv.ErrTSOCommitFloorUnavailable.Error())
+			checkV4ReservationRefusal(t, refusal, false, false)
+			checkV4ReservationRefusal(t, refusal, true, true)
 		})
 	}
 }
@@ -1347,10 +1367,11 @@ func TestV4ReservationLateApplyAfterDisconnect(t *testing.T) {
 		{"peer cancellation", status.Error(codes.Canceled, context.Canceled.Error())},
 		{"local cancellation", context.Canceled},
 		{"peer deadline", status.Error(codes.DeadlineExceeded, context.DeadlineExceeded.Error())},
+		{"local attempt deadline", context.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, phaseD := range []bool{false, true} {
-				if !phaseD && status.Code(tc.refusal) == codes.DeadlineExceeded {
+				if !phaseD && (status.Code(tc.refusal) == codes.DeadlineExceeded || errors.Is(tc.refusal, context.DeadlineExceeded)) {
 					continue // Already terminal on cutover.
 				}
 				for _, interrupted := range []int{1, 2, 3} {
@@ -1400,12 +1421,17 @@ func checkV4LateApply(t *testing.T, phaseD bool, refusal error, interrupted int)
 	applyV4ReservationEnd(t, state, 10)
 	applied := make(chan any, 1)
 	calls := 0
-	floor, err := runV4ReservationWithState(t, t.Context(), phaseD, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
+	floor, err := runV4ReservationWithState(t, t.Context(), phaseD, state, func(ctx context.Context, r *pb.GetTimestampResponse) (bool, error) {
 		calls++
 		if calls < interrupted {
 			return true, raftadmission.ErrStale
 		}
 		if calls == interrupted {
+			if errors.Is(refusal, context.DeadlineExceeded) {
+				<-ctx.Done()
+				require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+				refusal = ctx.Err()
+			}
 			time.AfterFunc(50*time.Millisecond, func() {
 				applied <- state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOF\x01"), 11))
 			})
@@ -1429,36 +1455,66 @@ func checkV4LateApply(t *testing.T, phaseD bool, refusal error, interrupted int)
 }
 
 func TestV4ReservationRefreshesAppliedWindow(t *testing.T) {
-	for _, phaseD := range []bool{false, true} {
-		synctest.Test(t, func(t *testing.T) {
-			state := newV4ReservationState(t, phaseD)
-			applyV4ReservationEnd(t, state, 10)
-			applied := make(chan any, 1)
-			calls := 0
-			floor, err := runV4ReservationWithState(t, t.Context(), phaseD, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
-				calls++
-				if calls == 1 {
-					// Commit after the refusal, halfway through the retry delay.
-					time.AfterFunc(50*time.Millisecond, func() {
-						applied <- state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOF\x01"), 11))
+	const proposal = "reserve dedicated TSO window: tso commit allocation floor: kv: dynamic wrapped propose: "
+	native := proposal + raftengine.ErrNativeAdmissionDenied.Error() + ": "
+	for _, tc := range []struct {
+		name    string
+		refusal error
+	}{
+		{"stale admission", raftadmission.ErrStale},
+		{"native refusal before append", status.Error(codes.Canceled, native+context.Canceled.Error())},
+		{"transfer before append", status.Error(codes.Unavailable, proposal+"etcd raft leadership transfer is in progress")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, phaseD := range []bool{false, true} {
+				for _, fresh := range []bool{false, true} {
+					synctest.Test(t, func(t *testing.T) {
+						checkV4ReservationAfterRefusal(t, tc.refusal, phaseD, fresh)
 					})
-					return true, raftadmission.ErrStale
 				}
-				select {
-				case result := <-applied:
-					require.Nil(t, result)
-				default:
-					t.Fatal("retry did not wait for the intervening allocation")
-				}
-				require.Equal(t, uint64(11), state.AllocationFloor())
-				r.PreviousAllocationFloor, r.Timestamp = 10, 11
-				return true, nil
-			})
-			require.Equal(t, 2, calls)
-			require.ErrorContains(t, err, "invalid timestamp reservation")
-			require.Zero(t, floor)
+			}
 		})
 	}
+}
+
+func checkV4ReservationAfterRefusal(t *testing.T, refusal error, phaseD, fresh bool) {
+	t.Helper()
+	state := newV4ReservationState(t, phaseD)
+	applyV4ReservationEnd(t, state, 10)
+	applied := make(chan any, 1)
+	calls := 0
+	floor, err := runV4ReservationWithState(t, t.Context(), phaseD, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
+		calls++
+		if calls == 1 {
+			// An unrelated reservation commits halfway through the retry delay.
+			time.AfterFunc(50*time.Millisecond, func() {
+				applied <- state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOF\x01"), 11))
+			})
+			return true, refusal
+		}
+		select {
+		case result := <-applied:
+			require.Nil(t, result)
+		default:
+			t.Fatal("retry did not wait for the intervening allocation")
+		}
+		require.Equal(t, uint64(11), state.AllocationFloor())
+		r.PreviousAllocationFloor, r.Timestamp = 10, 11
+		if fresh {
+			r.PreviousAllocationFloor, r.Timestamp = 11, 12
+			applyV4ReservationEnd(t, state, 12)
+		}
+		return true, nil
+	})
+	require.Equal(t, 2, calls)
+	if fresh {
+		require.NoError(t, err)
+		require.Equal(t, state.PhaseDFloor(), floor)
+		require.Equal(t, uint64(12), state.AllocationFloor())
+		return
+	}
+	require.ErrorContains(t, err, "invalid timestamp reservation")
+	require.Zero(t, floor)
 }
 
 func TestV4ReservationChecksAppliedMode(t *testing.T) {
