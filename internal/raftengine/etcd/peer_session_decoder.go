@@ -22,8 +22,8 @@ func PeerSessionMethods(group uint64, learners []uint64) []peersession.Method {
 	for _, id := range learners {
 		learner[id] = true
 	}
-	decode := func(raw []byte) (peersession.Message, error) {
-		return peerDecodeRoute(group, raw, func(id uint64) bool { return learner[id] })
+	decode := func(raw []byte, snapshotHeader bool) (peersession.Message, error) {
+		return peerDecodeRoute(group, raw, snapshotHeader, func(id uint64) bool { return learner[id] })
 	}
 	request := func(v any) (peersession.Message, error) {
 		return peerMessageRequest(v, decode)
@@ -39,10 +39,12 @@ func PeerSessionMethods(group uint64, learners []uint64) []peersession.Method {
 	}
 }
 
-func peerDecodeRoute(group uint64, raw []byte, learner func(uint64) bool) (peersession.Message, error) {
-	msg, err := peerDecodeRaft(raw)
+type peerRouteDecoder func(raw []byte, snapshotHeader bool) (peersession.Message, error)
+
+func peerDecodeRoute(group uint64, raw []byte, snapshotHeader bool, learner func(uint64) bool) (peersession.Message, error) {
+	msg, err := peerRouteHeader(group, raw, snapshotHeader)
 	if err != nil {
-		return peersession.Message{}, peersession.ErrFormat
+		return peersession.Message{}, err
 	}
 	traffic, err := peerRaftTraffic(msg.GetType())
 	if err != nil {
@@ -58,19 +60,41 @@ func peerDecodeRoute(group uint64, raw []byte, learner func(uint64) bool) (peers
 		RaftTerm: msg.GetTerm(), SnapshotIndex: msg.GetSnapshot().GetMetadata().GetIndex()}, nil
 }
 
+func peerRouteHeader(group uint64, raw []byte, snapshotHeader bool) (*raftpb.Message, error) {
+	// The transport independently enforces whether this process is in
+	// required mode. Inspect the inner canonical route for both formats.
+	if bytes.HasPrefix(raw, []byte(receiptWireMagic)) {
+		inner, err := unframeReceiptMessage(group, raw)
+		if err != nil {
+			return nil, peersession.ErrFormat
+		}
+		raw = inner
+	}
+	msg, err := peerDecodeRaft(raw)
+	if err != nil {
+		return nil, peersession.ErrFormat
+	}
+	// Bind the stream to the same canonical inner message as the route.
+	if snapshotHeader && (msg.GetType() != raftpb.MsgSnap || len(msg.GetSnapshot().GetData()) != 0) {
+		return nil, peersession.ErrFormat
+	}
+	return msg, nil
+}
+
 // PeerSessionMethodsForOwner reads the same applied projection used by session
 // generation invalidation. No learner roster survives a decode. Session handles
 // still validate generation at authorization/enqueue boundaries.
 func PeerSessionMethodsForOwner(group uint64, owner *peersession.Owner) []peersession.Method {
-	decode := func(v any) (peersession.Message, error) {
+	route := func(raw []byte, snapshotHeader bool) (peersession.Message, error) {
 		g, err := peerAppliedProjection(owner, group)
 		if err != nil {
 			return peersession.Message{}, err
 		}
 		learners := peerProjectionLearners(g, owner.LocalMember())
-		return peerMessageRequest(v, func(raw []byte) (peersession.Message, error) {
-			return peerDecodeRoute(group, raw, func(id uint64) bool { return slices.Contains(learners, id) })
-		})
+		return peerDecodeRoute(group, raw, snapshotHeader, func(id uint64) bool { return slices.Contains(learners, id) })
+	}
+	decode := func(v any) (peersession.Message, error) {
+		return peerMessageRequest(v, route)
 	}
 	ack := func(req peersession.Message, v any) (peersession.Message, error) {
 		m, err := peerRaftAck(req, v)
@@ -86,9 +110,7 @@ func PeerSessionMethodsForOwner(group uint64, owner *peersession.Owner) []peerse
 			return peerDynamicStream(owner, group, s), err
 		}},
 		{Name: pb.EtcdRaft_SendSnapshot_FullMethodName, Stream: func(b peersession.Binding) (peersession.StreamDecoders, error) {
-			s, err := peerSnapshotStream(group, b, func(raw []byte) (peersession.Message, error) {
-				return decode(&pb.EtcdRaftMessage{Message: raw})
-			})
+			s, err := peerSnapshotStream(group, b, route)
 			return peerDynamicStream(owner, group, s), err
 		}},
 		redisFenceGCPeerMethod(group),
@@ -159,12 +181,12 @@ func peerDynamicStream(owner *peersession.Owner, group uint64, s peersession.Str
 	}}
 }
 
-func peerMessageRequest(v any, decode func([]byte) (peersession.Message, error)) (peersession.Message, error) {
+func peerMessageRequest(v any, decode peerRouteDecoder) (peersession.Message, error) {
 	msg, ok := v.(*pb.EtcdRaftMessage)
 	if !ok || msg == nil || !peerKnownFields(msg.ProtoReflect()) {
 		return peersession.Message{}, peersession.ErrFormat
 	}
-	return decode(msg.Message)
+	return decode(msg.Message, false)
 }
 
 func peerDecodeRaft(raw []byte) (*raftpb.Message, error) {
@@ -291,7 +313,7 @@ func peerSameStreamRoute(last, next peersession.Message) bool {
 	return last.From == 0 || (last.From == next.From && last.To == next.To)
 }
 
-func peerSnapshotStream(group uint64, b peersession.Binding, decode func([]byte) (peersession.Message, error)) (peersession.StreamDecoders, error) {
+func peerSnapshotStream(group uint64, b peersession.Binding, decode peerRouteDecoder) (peersession.StreamDecoders, error) {
 	if !peerValidBinding(group, b) {
 		return peersession.StreamDecoders{}, peersession.ErrFormat
 	}
@@ -338,13 +360,9 @@ func peerSnapshotChunk(v any) (*pb.EtcdRaftSnapshotChunk, error) {
 	return chunk, nil
 }
 
-func peerSnapshotRoute(b peersession.Binding, raw []byte, decode func([]byte) (peersession.Message, error)) (peersession.Message, error) {
-	m, err := decode(raw)
+func peerSnapshotRoute(b peersession.Binding, raw []byte, decode peerRouteDecoder) (peersession.Message, error) {
+	m, err := decode(raw, true)
 	if err != nil || !peerBoundRoute(b, m) {
-		return peersession.Message{}, peersession.ErrFormat
-	}
-	var header raftpb.Message
-	if proto.Unmarshal(raw, &header) != nil || header.GetType() != raftpb.MsgSnap || len(header.Snapshot.Data) != 0 {
 		return peersession.Message{}, peersession.ErrFormat
 	}
 	return m, nil

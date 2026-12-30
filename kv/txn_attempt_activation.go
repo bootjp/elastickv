@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
+	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 )
@@ -58,7 +59,11 @@ func (g *ShardGroup) attemptCut() (raftengine.NativeConfiguration, uint64, bool)
 		return raftengine.NativeConfiguration{}, 0, false
 	}
 	n, term, ok := reader.NativeConfigurationSnapshot()
-	return n, term, ok && n.Index != 0 && term != 0 && len(n.Voters) > 0 && len(n.VotersOutgoing) == 0 && len(n.LearnersNext) == 0 && !n.AutoLeave
+	return n, term, ok && term != 0 && stableAttemptConfiguration(n)
+}
+
+func stableAttemptConfiguration(n raftengine.NativeConfiguration) bool {
+	return n.Index != 0 && len(n.Voters) > 0 && len(n.VotersOutgoing) == 0 && len(n.LearnersNext) == 0 && !n.AutoLeave
 }
 
 func (g *ShardGroup) CheckTxnAttempt(ctx context.Context) error {
@@ -79,13 +84,26 @@ func (g *ShardGroup) CheckTxnAttempt(ctx context.Context) error {
 // RunTxnAttemptActivation never waits for a peer on the user proposal path.
 // A new configuration invalidates the old proof, including after snapshot restore.
 func (g *ShardGroup) RunTxnAttemptActivation(ctx context.Context, group uint64, hook OperationAdmission, probe func(context.Context, string) error) error {
+	return g.RunAttemptActivations(ctx, group, hook, probe, nil)
+}
+
+// RunAttemptActivations certifies V4 before the optional item-format cut.
+func (g *ShardGroup) RunAttemptActivations(ctx context.Context, group uint64, hook OperationAdmission, probe func(context.Context, string) error, itemProbe DynamoReceiptProbe) error {
 	const retryInterval, probeTimeout = 3 * time.Second, 5 * time.Second
 	ticker := time.NewTicker(retryInterval)
 	defer ticker.Stop()
 	for {
 		if g.Engine.State() == raftengine.StateLeader {
 			bounded, cancel := context.WithTimeout(ctx, probeTimeout)
-			_, err := admittedOperation(bounded, hook, group, AdmissionMaintenance, func(owned context.Context) (struct{}, error) { return struct{}{}, g.activateAttempts(owned, probe) })
+			_, err := admittedOperation(bounded, hook, group, AdmissionMaintenance, func(owned context.Context) (struct{}, error) {
+				if err := g.activateAttempts(owned, probe); err != nil {
+					return struct{}{}, err
+				}
+				if itemProbe != nil && g.RequiresDynamoItemReceipts() {
+					return struct{}{}, g.activateDynamoReceipts(owned, itemProbe)
+				}
+				return struct{}{}, nil
+			})
 			if err != nil && ctx.Err() == nil {
 				slog.Warn("transaction receipt activation deferred", "group_id", group, "error", err)
 			}
@@ -107,19 +125,8 @@ func (g *ShardGroup) activateAttempts(ctx context.Context, probe func(context.Co
 	if active, err := attemptRecorded(ctx, g.Store, g.attemptGroupID(), n); err != nil || active {
 		return err
 	}
-	addresses := map[uint64]string{}
-	for _, m := range n.Members {
-		addresses[m.ID] = m.Address
-	}
-	for _, ids := range [][]uint64{n.Voters, n.Learners} {
-		for _, id := range ids {
-			if addresses[id] == "" {
-				return ErrTxnAttemptInactive
-			}
-			if err := probe(ctx, addresses[id]); err != nil {
-				return errors.WithStack(err)
-			}
-		}
+	if err := probeAttemptMembers(ctx, n, func(c context.Context, address string, _ uint64) error { return probe(c, address) }); err != nil {
+		return err
 	}
 	p, ok := g.Proposer().(raftengine.TermFencedProposer)
 	if !ok {
@@ -129,6 +136,27 @@ func (g *ShardGroup) activateAttempts(ctx context.Context, probe func(context.Co
 	ctx = context.WithValue(raftengine.WithProposalConfigurationFence(ctx, n.Index), attemptProofKey{}, marker)
 	_, err := p.ProposeIfTerm(ctx, term, marker)
 	return errors.WithStack(err)
+}
+
+func probeAttemptMembers(ctx context.Context, n raftengine.NativeConfiguration, probe func(context.Context, string, uint64) error) error {
+	addresses := map[uint64]string{}
+	for _, m := range n.Members {
+		if _, ok := addresses[m.ID]; ok {
+			return ErrTxnAttemptInactive
+		}
+		addresses[m.ID] = m.Address
+	}
+	for _, ids := range [][]uint64{n.Voters, n.Learners} {
+		for _, id := range ids {
+			if id == 0 || addresses[id] == "" {
+				return ErrTxnAttemptInactive
+			}
+			if err := probe(ctx, addresses[id], id); err != nil {
+				return errors.WithStack(err)
+			}
+		}
+	}
+	return nil
 }
 
 func (f *kvFSM) applyAttemptActivation(ctx context.Context, data []byte) any {
@@ -145,6 +173,9 @@ func (f *kvFSM) applyAttemptActivation(ctx context.Context, data []byte) any {
 // ValidateAttemptProposal runs on the destination Raft owner before append.
 // It must also cover forwarded requests and bypasses of the Redis adapter.
 func (f *kvFSM) ValidateAttemptProposal(ctx context.Context, group uint64, data []byte, native func() *raftengine.NativeConfiguration) error {
+	if raftengine.IsDynamoReceiptFrame(data) {
+		return f.validateDynamoReceiptProposal(ctx, group, data, native())
+	}
 	if err := f.validateTxnAttemptProposal(ctx, group, data, native); err != nil {
 		return err
 	}
@@ -159,14 +190,13 @@ func (f *kvFSM) validateTxnAttemptProposal(ctx context.Context, group uint64, da
 		return nil
 	}
 	if data[0] == raftEncodeTxnAttemptActivation {
-		proof, _ := ctx.Value(attemptProofKey{}).([]byte)
-		n := native()
-		if n == nil || !bytes.Equal(proof, data) || !bytes.Equal(data, attemptMarker(group, *n)) {
-			return ErrTxnAttemptInactive
-		}
-		return nil
+		return validateAttemptMarker(ctx, group, data, native())
 	}
-	if !attemptPayload(data) {
+	reqs, _ := decodeRaftRequests(data)
+	if hasDynamoItemAttempt(reqs) {
+		return ErrDynamoReceiptInactive
+	}
+	if !attemptPayload(reqs) {
 		return nil
 	}
 	n := native()
@@ -183,10 +213,17 @@ func (f *kvFSM) validateTxnAttemptProposal(ctx context.Context, group uint64, da
 	return nil
 }
 
-func attemptPayload(data []byte) bool {
+func validateAttemptMarker(ctx context.Context, group uint64, data []byte, n *raftengine.NativeConfiguration) error {
+	proof, _ := ctx.Value(attemptProofKey{}).([]byte)
+	if n == nil || !bytes.Equal(proof, data) || !bytes.Equal(data, attemptMarker(group, *n)) {
+		return ErrTxnAttemptInactive
+	}
+	return nil
+}
+
+func attemptPayload(reqs []*pb.Request) bool {
 	// The FSM accepts both tagged commands and legacy untagged protobuf.
 	// Inspect both with the same decoder, including forwarded batches.
-	reqs, _ := decodeRaftRequests(data)
 	for _, req := range reqs {
 		if req.GetObservedRouteVersion() == ObservedRouteVersionZero {
 			return true

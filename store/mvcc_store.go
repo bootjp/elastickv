@@ -38,10 +38,9 @@ const (
 	mvccSnapshotVersionV8 = uint32(8)
 	maxSnapshotKeySize    = 1 << 20 // 1 MiB per logical key
 	// maxSnapshotInternalKeyEnvelope reserves snapshot headroom for internal
-	// stored-key envelopes such as migration staging. Logical source keys keep
-	// the full maxSnapshotKeySize budget so existing snapshot-valid rows remain
-	// migratable.
-	maxSnapshotInternalKeyEnvelope = 32
+	// stored-key envelopes. A V5 receipt can wrap a maximum-size item
+	// primary and then be wrapped again by migration staging.
+	maxSnapshotInternalKeyEnvelope = 32 + dynamoItemReceiptKeyEnvelope
 	maxSnapshotStoredKeySize       = maxSnapshotKeySize + maxSnapshotInternalKeyEnvelope
 
 	// MaxSnapshotKeySize is the largest logical/source key size guaranteed to

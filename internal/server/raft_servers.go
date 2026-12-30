@@ -159,7 +159,8 @@ func startRaftServers(
 	)
 	catalogGroup, _ := distribution.CatalogGroupID(routeEngine)
 	for _, rt := range runtimes {
-		gs := newRaftRuntimeServer(ctx, rt, runtimes, catalogGroup, adminGRPCOpts)
+		auth := withRuntimeReceiptCapabilities(adminGRPCOpts, rt, raftID)
+		gs := newRaftRuntimeServer(ctx, rt, runtimes, catalogGroup, auth)
 		trx := forwardTransactionForGroup(rt, shardGroups, observerForGroup(proposalObserverForGroup, rt.Spec.ID))
 		grpcSvc := adapter.NewGRPCServer(shardStore, coordinate, adapter.WithGRPCActiveTimestampTracker(readTracker))
 		pb.RegisterRawKVServer(gs, grpcSvc)

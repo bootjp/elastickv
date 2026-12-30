@@ -148,6 +148,10 @@ func classifyProposalConditions(reqs []*pb.Request) proposalConditions {
 }
 
 func (c proposalConditions) validate(reqs []*pb.Request) error {
+	// Validate before commitSequential splits the input into singletons.
+	if len(reqs) > 1 && hasDynamoItemAttempt(reqs) {
+		return ErrInvalidRequest
+	}
 	if c.cas {
 		// The standalone CAS shape also forbids require_absent.
 		return validateCASProposalShape(reqs)
@@ -707,6 +711,10 @@ func extractTxnMeta(muts []*pb.Mutation) (TxnMeta, []*pb.Mutation, error) {
 	return meta, muts[1:], nil
 }
 
+func (m TxnMeta) canDropAttemptID() bool {
+	return !m.DynamoItemReceipt && len(m.AttemptID) != 0 && m.PrevCommitTS == 0
+}
+
 // Both local and forwarded writes reach this boundary. Only a definitive
 // refusal before append permits changing the wire encoding of a first write.
 func submitAttemptCompatible(ctx context.Context, proposer raftengine.Proposer, reqs []*pb.Request, data []byte) (*raftengine.ProposalResult, error) {
@@ -715,7 +723,7 @@ func submitAttemptCompatible(ctx context.Context, proposer raftengine.Proposer, 
 		return result, err
 	}
 	meta, _, decodeErr := extractTxnMeta(reqs[0].Mutations)
-	if decodeErr != nil || len(meta.AttemptID) == 0 || meta.PrevCommitTS != 0 {
+	if decodeErr != nil || !meta.canDropAttemptID() {
 		return nil, err
 	}
 	legacy := proto.CloneOf(reqs[0])

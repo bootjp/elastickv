@@ -15,8 +15,9 @@ import (
 )
 
 type removalNotification struct {
-	peer     Peer
-	messages []raftpb.Message
+	receiptGroup uint64
+	peer         Peer
+	messages     []raftpb.Message
 }
 
 // sendReadyMessages preserves Raft's final commit notification across the
@@ -102,6 +103,7 @@ func recordCommittedRemovals(entry *raftpb.Entry, removed map[uint64]uint64) err
 }
 
 func (e *Engine) startRemovalNotification(notification removalNotification) {
+	notification.receiptGroup = e.dynamoReceiptGroup
 	ctx := e.dispatchCtx
 	if ctx == nil {
 		ctx = context.Background()
@@ -134,7 +136,7 @@ func dispatchRemovalNotification(ctx context.Context, notification removalNotifi
 	}()
 	client := pb.NewEtcdRaftClient(conn)
 	for _, msg := range notification.messages {
-		raw, err := proto.Marshal(&msg)
+		raw, err := marshalRaftMessage(notification.receiptGroup, &msg)
 		if err != nil {
 			return errors.WithStack(err)
 		}

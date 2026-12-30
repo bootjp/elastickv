@@ -109,5 +109,8 @@ func migrationMembershipInterceptor(runtime *clusterbootstrap.GroupRuntime, shar
 	protocols := adapter.NewMigrationMembershipGate(runtime.Store, adapter.MigrationMemberProtocolsConfigured(),
 		adapter.NewMigrationMemberProtocolProbe(token, dialOptions), prepare)
 	namespace := adapter.NewMigrationNamespaceMembershipGate(runtime.Store, clusterbootstrap.RuntimeCore(runtime).SnapshotEngine(), proposer, token, protocols, etcdraftengine.DeriveNodeID, dialOptions)
+	if receiptRequired(clusterbootstrap.RuntimeCore(runtime).SnapshotEngine()) {
+		return receiptMembershipGate(runtime.Spec.ID, dialOptions, namespace)
+	}
 	return adapter.NewTxnAttemptMembershipGate(probeAttempt, namespace)
 }

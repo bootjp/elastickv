@@ -117,7 +117,7 @@ func startServersAfterStartupRotation(waitRotateOnStartup encryptionwiring.Start
 		return err
 	}
 	roleStore := startupRoleStoreFromFlags(in.adminHTTP)
-	publicKVGate := &clusterbootstrap.StartupPublicKVGate{BlockRuntime: func() bool { return clusterbootstrap.ProtectedRuntimesBlocked(in.runtimes) }}
+	publicKVGate := &clusterbootstrap.StartupPublicKVGate{Joining: in.raftJoining, BlockRuntime: func() bool { return clusterbootstrap.ProtectedRuntimesBlocked(in.runtimes) }}
 	publicKVGate.Domain = clusterbootstrap.BootstrapDomainForRuntimes(in.runtimes)
 	clusterbootstrap.StartBootstrapReadinessReconciler(in.ctx, in.eg, in.runtimes, in.distCatalog, in.cfg.Engine)
 	if in.distServer != nil {
@@ -609,7 +609,10 @@ func (r *runtimeServerRunner) startTxnAttemptActivationWorkers() {
 		}
 		for id, group := range r.shardGroups {
 			if id != 0 && group != nil && group.Engine != nil {
-				r.eg.Go(func() error { return group.RunTxnAttemptActivation(r.ctx, id, hook, probe) })
+				probeItem := func(ctx context.Context, address string, group, member uint64) error {
+					return adapter.ProbeDynamoReceiptPeer(ctx, address, group, member, clusterbootstrap.BootstrapRuntimeDialOptions(r.runtimes))
+				}
+				r.eg.Go(func() error { return group.RunAttemptActivations(r.ctx, id, hook, probe, probeItem) })
 			}
 		}
 	})

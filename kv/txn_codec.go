@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"math"
+	"strconv"
 
 	"github.com/cockroachdb/errors"
 )
@@ -15,6 +16,7 @@ const (
 	txnMetaVersionV2   byte = 2
 	txnMetaVersionV3   byte = 3
 	txnMetaVersionV4   byte = 4
+	txnMetaVersionV5   byte = 5
 	txnLockVersion     byte = 1
 	txnIntentVersion   byte = 1
 	txnCommitVersion   byte = 1
@@ -58,12 +60,21 @@ type TxnMeta struct {
 	// AttemptID identifies one Redis retry chain. A receipt for this ID is
 	// committed in the same batch as the first successful one-phase write.
 	AttemptID []byte
+	// DynamoItemReceipt is legal only inside the dedicated one-phase
+	// frame. V4 must keep using its original table-scoped receipt.
+	DynamoItemReceipt bool
 	// PrepareCommitTS binds a PREPARE to its chosen commit timestamp. V3 is
 	// emitted only after all replicas support durable prepare evidence.
 	PrepareCommitTS uint64
 }
 
 func EncodeTxnMeta(m TxnMeta) []byte {
+	if m.DynamoItemReceipt {
+		if !validDynamoItemMeta(m) {
+			return nil
+		}
+		return encodeDynamoItemMeta(m)
+	}
 	if len(m.AttemptID) != 0 {
 		encoded := encodeTxnMetaV2(m)
 		encoded[0] = txnMetaVersionV4
@@ -79,6 +90,12 @@ func EncodeTxnMeta(m TxnMeta) []byte {
 		return encodeTxnMetaV2(m)
 	}
 	return encodeTxnMetaV1(m)
+}
+
+func encodeDynamoItemMeta(m TxnMeta) []byte {
+	encoded := encodeTxnMetaV2(m)
+	encoded[0] = txnMetaVersionV5
+	return append(encoded, m.AttemptID...)
 }
 
 func encodeTxnMetaV1(m TxnMeta) []byte {
@@ -140,6 +157,13 @@ func DecodeTxnMeta(b []byte) (TxnMeta, error) {
 		return decodeTxnMetaV3(b)
 	case txnMetaVersionV4:
 		return decodeTxnMetaV4(b)
+	case txnMetaVersionV5:
+		m, err := decodeTxnMetaV4(b)
+		if err != nil || !validDynamoItemMeta(m) {
+			return TxnMeta{}, errors.Join(ErrTxnInvalidMeta, err)
+		}
+		m.DynamoItemReceipt = true
+		return m, nil
 	default:
 		return TxnMeta{}, errors.WithStack(errors.Newf("txn meta: unsupported version %d", b[0]))
 	}
@@ -170,6 +194,33 @@ func decodeTxnMetaV4(b []byte) (TxnMeta, error) {
 	}
 	meta.AttemptID = bytes.Clone(b[len(b)-txnAttemptIDSize:])
 	return meta, nil
+}
+
+func validDynamoItemMeta(m TxnMeta) bool {
+	return m.PrevCommitTS < m.CommitTS && validDynamoItemIdentity(m)
+}
+
+func validDynamoItemIdentity(m TxnMeta) bool {
+	_, ok := dynamoPhysicalGeneration(m.PrimaryKey, dynamoItemPrefixBytes)
+	return ok && len(m.AttemptID) == txnAttemptIDSize && m.LockTTLms == 0 && m.PrepareCommitTS == 0
+}
+
+// The item suffix is binary and can itself contain a separator.
+func dynamoPhysicalGeneration(key, prefix []byte) (uint64, bool) {
+	body, ok := bytes.CutPrefix(key, prefix)
+	if !ok {
+		return 0, false
+	}
+	table, rest, ok := bytes.Cut(body, []byte("|"))
+	if !ok || len(table) == 0 {
+		return 0, false
+	}
+	generation, tail, ok := bytes.Cut(rest, []byte("|"))
+	if !ok || (len(generation) > 1 && generation[0] == '0') || !validDynamoPhysicalTail(prefix, tail) {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(string(generation), 10, 64)
+	return v, err == nil
 }
 
 func txnMetaFlags(m TxnMeta) byte {

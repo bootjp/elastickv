@@ -50,9 +50,8 @@ var ErrEncodeDuplicateKey = errors.New("backup: duplicate encoded key in snapsho
 // maxEncodedLogicalKeySize caps the keys the encoder writes: a logical key
 // up to store.MaxSnapshotKeySize (1 MiB), the largest key guaranteed to
 // round-trip through a snapshot, plus the timestamp suffix. The reader's
-// MaxSnapshotEncodedKeySize is larger by the store's 32-byte internal
-// envelope, which only the store's own staging keys use; the encoder
-// writes user keys, so it keeps the logical cap.
+// MaxSnapshotEncodedKeySize includes headroom for internal staging and
+// receipt keys. The encoder writes logical keys, so it keeps their cap.
 const maxEncodedLogicalKeySize = maxSnapshotUserKeySize + snapshotTSSize
 
 // ErrEncodeKeyTooLarge / ErrEncodeValueTooLarge enforce

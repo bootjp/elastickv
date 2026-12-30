@@ -61,9 +61,9 @@ func TestSnapshotRejectsLearnerHeaderBeforeReceiveSlotAndSpool(t *testing.T) {
 		Participation: mvccPeerParticipation{From: f.request.Participation}, Payload: [32]byte{1},
 	})
 	require.NoError(t, err)
-	header, err := snapshotMessageHeader(wire)
-	require.NoError(t, err)
 	transport := NewGRPCTransport(nil)
+	header, err := transport.snapshotMessageHeader(wire)
+	require.NoError(t, err)
 	spoolDir := t.TempDir()
 	transport.SetSpoolDir(spoolDir)
 	transport.SetFSMSnapDir(t.TempDir())
@@ -114,13 +114,23 @@ func TestSplitSnapshotMessageReusesClonedPayload(t *testing.T) {
 		},
 	}
 
-	header, payload, err := splitSnapshotMessage(msg)
+	transport := &GRPCTransport{}
+	header, payload, err := transport.splitSnapshotMessage(msg)
 	require.NoError(t, err)
 	require.NotEmpty(t, header)
 	require.Equal(t, []byte("snapshot"), payload)
 
 	payload[0] = 'S'
 	require.Equal(t, byte('S'), msg.Snapshot.Data[0])
+}
+
+func TestSplitSnapshotMessageRejectsMissingSnapshot(t *testing.T) {
+	t.Parallel()
+	transport := &GRPCTransport{}
+	header, payload, err := transport.splitSnapshotMessage(raftpb.Message{})
+	require.ErrorIs(t, err, errSnapshotMessageNil)
+	require.Nil(t, header)
+	require.Nil(t, payload)
 }
 
 func TestNewSnapshotSpoolUsesConfiguredDir(t *testing.T) {
@@ -1767,6 +1777,14 @@ func TestSendSnapshotReaderChunksTrailingPartialChunk(t *testing.T) {
 // (3) is the real acceptance criterion — (1) and (2) are stepping stones.
 func TestStreamFSMSnapshotOverGRPCRestoresFollowerFSM(t *testing.T) {
 	t.Parallel()
+	t.Run("legacy", func(t *testing.T) { checkFileSnapshotRestore(t, 0, false, false) })
+	t.Run("required", func(t *testing.T) { checkFileSnapshotRestore(t, 7, false, false) })
+	t.Run("required with routes", func(t *testing.T) { checkFileSnapshotRestore(t, 7, true, false) })
+	t.Run("required buffered", func(t *testing.T) { checkFileSnapshotRestore(t, 7, true, true) })
+}
+
+func checkFileSnapshotRestore(t *testing.T, group uint64, withRoutes, buffered bool) {
+	t.Helper()
 	// Seed a sender-side state machine with known entries and serialize it
 	// through its own Snapshot() codec so the payload format matches what
 	// Restore expects.
@@ -1800,6 +1818,8 @@ func TestStreamFSMSnapshotOverGRPCRestoresFollowerFSM(t *testing.T) {
 
 	recvTransport := NewGRPCTransport(nil)
 	recvTransport.snapshotChunkSize = chunkSize
+	recvTransport.dynamoReceiptGroup = group
+	recvTransport.setSnapshotRoutesRequired(withRoutes)
 	recvTransport.SetSpoolDir(t.TempDir())
 
 	receiverFSM := &testStateMachine{}
@@ -1820,6 +1840,8 @@ func TestStreamFSMSnapshotOverGRPCRestoresFollowerFSM(t *testing.T) {
 
 	sendTransport := NewGRPCTransport([]Peer{{NodeID: 2, Address: lis.Addr().String()}})
 	sendTransport.snapshotChunkSize = chunkSize
+	sendTransport.dynamoReceiptGroup = group
+	sendTransport.setSnapshotRoutesRequired(withRoutes)
 	t.Cleanup(func() { require.NoError(t, sendTransport.Close()) })
 
 	openFn := func(index uint64) (io.ReadCloser, error) {
@@ -1832,7 +1854,12 @@ func TestStreamFSMSnapshotOverGRPCRestoresFollowerFSM(t *testing.T) {
 			Metadata: testSnapshotMetadata(77, 5, nil),
 		},
 	}
-	require.NoError(t, sendTransport.streamFSMSnapshot(context.Background(), msg, openFn))
+	if buffered {
+		msg.Snapshot.Data = payload
+		require.NoError(t, sendTransport.sendSnapshot(t.Context(), msg))
+	} else {
+		require.NoError(t, sendTransport.streamFSMSnapshot(t.Context(), msg, openFn))
+	}
 
 	restoreErr := testutil.Recv(t, restoredCh, 5*time.Second, "receiver never ran Restore")
 	require.NoError(t, restoreErr,

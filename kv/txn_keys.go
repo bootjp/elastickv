@@ -23,7 +23,7 @@ const (
 	txnMetaPrefix     = TxnKeyPrefix + "meta|"
 	// Old binaries already reserve txnMetaPrefix; a new top-level prefix
 	// would reinterpret valid user keys while replaying an old WAL.
-	txnAttemptPrefix = txnMetaPrefix + "attempt|"
+	txnAttemptPrefix = store.TxnAttemptReceiptPrefix
 	// txnBackupPrefix namespaces the backup control records that ride in the
 	// transaction keyspace. Only the exact keys built from it are reserved --
 	// see isTxnInternalKey. Reserving the prefix itself would swallow an
@@ -124,7 +124,7 @@ func txnRouteKey(key []byte) ([]byte, bool) {
 	case bytes.HasPrefix(key, txnIntentPrefixBytes):
 		return key[len(txnIntentPrefixBytes):], true
 	case bytes.HasPrefix(key, txnMetaPrefixBytes):
-		return key[len(txnMetaPrefixBytes):], true
+		return txnMetadataRouteKey(key), true
 	case bytes.HasPrefix(key, txnCommitPrefixBytes):
 		rest := key[len(txnCommitPrefixBytes):]
 		if len(rest) < txnStartTSSuffixLen {
@@ -142,6 +142,13 @@ func txnRouteKey(key []byte) ([]byte, bool) {
 	default:
 		return nil, false
 	}
+}
+
+func txnMetadataRouteKey(key []byte) []byte {
+	if primary := store.DynamoItemReceiptPrimary(key); primary != nil {
+		return primary
+	}
+	return key[len(txnMetaPrefixBytes):]
 }
 
 // ExtractTxnUserKey returns the logical user key embedded in a transaction-

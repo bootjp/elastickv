@@ -383,7 +383,7 @@ func (t *leaseRefreshingTxn) stampLeaderIssuedTxnForVerifiedLocalCommit(ctx cont
 	if r == nil {
 		return 0, nil
 	}
-	meta, err := DecodeTxnMeta(metaMutation.Value)
+	meta, err := DecodeTxnMetaForLeaderStamp(r)
 	if err != nil {
 		return 0, errors.WithStack(err)
 	}
@@ -1117,7 +1117,7 @@ func (c *ShardedCoordinator) dispatchAdmitted(ctx context.Context, reqs *Operati
 		ctx = context.Background()
 	}
 
-	if err := validateOperationGroupForDispatch(reqs); err != nil {
+	if err := validateShardedDispatch(ctx, reqs); err != nil {
 		return nil, err
 	}
 
@@ -1873,7 +1873,7 @@ func (c *ShardedCoordinator) dispatchTxn(ctx context.Context, req *OperationGrou
 	if !matchesTimedParticipant(ctx, req, singleShard, gids) {
 		return nil, errors.WithStack(ErrReadSnapshotScope)
 	}
-	if err := c.validateCallerSuppliedTxnStart(ctx, req.StartTS, singleShard, callerSuppliedStartTS); err != nil {
+	if err := c.validateTxnStart(ctx, req, singleShard, callerSuppliedStartTS); err != nil {
 		return nil, err
 	}
 	commitTS, err := c.settleTxnCommitTimestamp(ctx, singleShard, req.StartTS, req.CommitTS, req.Elems, grouped, bypassKeysByGroup)
@@ -1886,7 +1886,7 @@ func (c *ShardedCoordinator) dispatchTxn(ctx context.Context, req *OperationGrou
 		gid := gids[0]
 		return c.dispatchSingleShardTxn(ctx, gid, singleShardTxn{
 			startTS: req.StartTS, mutations: grouped[gid], readKeys: req.ReadKeys,
-			meta:                 TxnMeta{PrimaryKey: primaryKey, CommitTS: commitTS, PrevCommitTS: req.PrevCommitTS, AttemptID: req.TxnAttemptID},
+			meta:                 TxnMeta{PrimaryKey: primaryKey, CommitTS: commitTS, PrevCommitTS: req.PrevCommitTS, AttemptID: req.TxnAttemptID, DynamoItemReceipt: req.DynamoItemReceipt},
 			observedRouteVersion: observedRouteVersion, bypassKeys: bypassKeysByGroup[gid],
 		})
 	}
@@ -1946,6 +1946,13 @@ func (c *ShardedCoordinator) settleTxnCommitTimestamp(
 		return 0, err
 	}
 	return settled, nil
+}
+
+func (c *ShardedCoordinator) validateTxnStart(ctx context.Context, req *OperationGroup[OP], singleShard, callerSupplied bool) error {
+	if req.DynamoItemReceipt && !singleShard {
+		return errors.WithStack(ErrDynamoReceiptInactive)
+	}
+	return c.validateCallerSuppliedTxnStart(ctx, req.StartTS, singleShard, callerSupplied)
 }
 
 func (c *ShardedCoordinator) validateCallerSuppliedTxnStart(ctx context.Context, startTS uint64, singleShard, callerSupplied bool) error {
@@ -3485,6 +3492,16 @@ func maxStagedVisibilityLatestCommitTS(liveTS uint64, liveExists bool, stagedTS 
 
 var _ Coordinator = (*ShardedCoordinator)(nil)
 
+func validateShardedDispatch(ctx context.Context, reqs *OperationGroup[OP]) error {
+	if err := validateOperationGroupForDispatch(reqs); err != nil {
+		return err
+	}
+	if reqs.DynamoItemReceipt && reqs.CommitTS == 0 && ctx.Value(leaderIssuedCommitTSContextKey{}) != true {
+		return ErrInvalidRequest
+	}
+	return nil
+}
+
 func validateOperationGroupForDispatch(reqs *OperationGroup[OP]) error {
 	if err := validateOperationGroup(reqs); err != nil {
 		return err
@@ -3521,6 +3538,9 @@ func validateOperationGroup(reqs *OperationGroup[OP]) error {
 }
 
 func validOperationAttempt(reqs *OperationGroup[OP]) bool {
+	if reqs.DynamoItemReceipt {
+		return validItemAttemptOperation(reqs)
+	}
 	return len(reqs.TxnAttemptID) == 0 || (reqs.IsTxn && len(reqs.TxnAttemptID) == txnAttemptIDSize)
 }
 
