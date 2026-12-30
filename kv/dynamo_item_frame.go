@@ -3,11 +3,10 @@ package kv
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 
-	"github.com/bootjp/elastickv/internal/memcomparable"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 )
@@ -243,35 +242,10 @@ func validDynamoIndexTail(tail []byte) bool {
 func validDynamoPhysicalTail(prefix, tail []byte) bool {
 	switch {
 	case bytes.Equal(prefix, dynamoItemPrefixBytes):
-		return validDynamoItemTail(tail)
+		return store.ValidDynamoItemKeySuffix(tail)
 	case bytes.Equal(prefix, dynamoGSIPrefixBytes):
 		return validDynamoIndexTail(tail)
 	default:
 		return false
 	}
-}
-
-// An ordered item has a complete hash segment and an optional range segment.
-// Legacy items have two canonical URL-base64 segments and retain the separator
-// even if there is no range key.
-func validDynamoItemTail(tail []byte) bool {
-	if bytes.IndexByte(tail, 0) >= 0 {
-		var scratch [128]byte
-		_, rest, ok := memcomparable.ConsumeSegment(scratch[:0], tail)
-		if !ok || len(rest) == 0 {
-			return ok
-		}
-		_, rest, ok = memcomparable.ConsumeSegment(scratch[:0], rest)
-		return ok && len(rest) == 0
-	}
-	hash, rangeKey, ok := bytes.Cut(tail, []byte("|"))
-	return ok && validDynamoLegacyKeySegment(hash) && validDynamoLegacyKeySegment(rangeKey)
-}
-
-func validDynamoLegacyKeySegment(segment []byte) bool {
-	if bytes.ContainsAny(segment, "\r\n") {
-		return false
-	}
-	_, err := base64.RawURLEncoding.Strict().DecodeString(string(segment))
-	return err == nil
 }

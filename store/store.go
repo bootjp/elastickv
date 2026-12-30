@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"io"
 
+	"github.com/bootjp/elastickv/internal/memcomparable"
 	"github.com/cockroachdb/errors"
 )
 
@@ -45,6 +47,32 @@ func DynamoItemReceiptPrimary(key []byte) []byte {
 		return nil
 	}
 	return primary
+}
+
+// ValidDynamoItemKeySuffix checks the physical hash and range key encoding.
+// An ordered item has a complete hash segment and an optional range segment.
+// Legacy items have two canonical URL-base64 segments and retain the separator
+// even if there is no range key.
+func ValidDynamoItemKeySuffix(tail []byte) bool {
+	if bytes.IndexByte(tail, 0) >= 0 {
+		var scratch [128]byte
+		_, rest, ok := memcomparable.ConsumeSegment(scratch[:0], tail)
+		if !ok || len(rest) == 0 {
+			return ok
+		}
+		_, rest, ok = memcomparable.ConsumeSegment(scratch[:0], rest)
+		return ok && len(rest) == 0
+	}
+	hash, rangeKey, ok := bytes.Cut(tail, []byte("|"))
+	return ok && validDynamoLegacyKeySegment(hash) && validDynamoLegacyKeySegment(rangeKey)
+}
+
+func validDynamoLegacyKeySegment(segment []byte) bool {
+	if bytes.ContainsAny(segment, "\r\n") {
+		return false
+	}
+	_, err := base64.RawURLEncoding.Strict().DecodeString(string(segment))
+	return err == nil
 }
 
 func isTxnAttemptReceipt(key []byte) bool {
