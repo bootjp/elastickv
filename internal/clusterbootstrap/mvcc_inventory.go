@@ -227,10 +227,19 @@ func (r *MVCCInventory) inspectInventoryFiles(dir string) bool {
 	if pending {
 		files.Pending = append(files.Pending, "baseline")
 	}
+	if !validMarker {
+		// An invalid engine marker leaves the file inventory unverified.
+		// Report only explicit evidence of an interrupted publication.
+		if len(files.Pending) != 0 {
+			r.Files = &MVCCInventoryFiles{Pending: files.Pending}
+			r.block("pending_publication")
+		}
+		return false
+	}
 	files.boundBaseline = bound
 	r.Files = files
 	r.checkFiles(files)
-	return validMarker
+	return true
 }
 
 func (r *MVCCInventory) inspectEngineMarker(dir string, files *MVCCInventoryFiles) bool {
