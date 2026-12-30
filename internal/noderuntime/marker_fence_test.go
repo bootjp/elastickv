@@ -10,6 +10,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const fencedRaftEngineMarker = "etcd+m1b\n"
+
 func TestReadRaftEngineMarkerFence(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -20,7 +22,7 @@ func TestReadRaftEngineMarkerFence(t *testing.T) {
 	}{
 		{name: "legacy", content: "etcd\n", want: RaftEngineMarker{Engine: RaftEngineEtcd}},
 		{name: "legacy whitespace", content: " ETCD \n", want: RaftEngineMarker{Engine: RaftEngineEtcd}},
-		{name: "fenced", content: "etcd+m1b\n", want: RaftEngineMarker{Engine: RaftEngineEtcd, Fenced: true}},
+		{name: "fenced", content: fencedRaftEngineMarker, want: RaftEngineMarker{Engine: RaftEngineEtcd, Fenced: true}},
 		{name: "malformed fence", content: "etcd+m1b+unknown\n", bad: true},
 		{name: "partial fence", content: "etcd+m1b", bad: true},
 		{name: "other engine", content: "hashicorp\n", bad: true},

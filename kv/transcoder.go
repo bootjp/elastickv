@@ -85,6 +85,8 @@ type OperationGroup[T OP] struct {
 	// and its retries. It never enters the raw timestamp-binding path used by
 	// OperationID.
 	TxnAttemptID []byte
+	// DynamoItemReceipt pins the receipt format for a single-item attempt.
+	DynamoItemReceipt bool
 	// PrimaryKey optionally selects a written key as the transaction's
 	// primary. Empty preserves the lexicographically smallest-key default.
 	// Callers that use it must keep the same key across every attempt.

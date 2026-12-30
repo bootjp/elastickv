@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
@@ -67,6 +68,10 @@ func TestPublishAndRestorePhysicalSnapshotRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(len(payload)), result.PayloadBytes)
 	require.Equal(t, manifest.Payload.SHA256, result.PayloadSHA256)
+	required, err := raftbootstrap.DynamoReceiptFence(restoreDataDir)
+	require.NoError(t, err)
+	require.False(t, required)
+	require.NoError(t, raftbootstrap.NewStore(restoreDataDir).RequireDynamoReceipts(nil))
 
 	export, ok, err := etcdraftengine.OpenPersistedSnapshotExport(restoreDataDir)
 	require.NoError(t, err)
@@ -78,6 +83,56 @@ func TestPublishAndRestorePhysicalSnapshotRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(len(payload)), n)
 	require.Equal(t, payload, restored.Bytes())
+}
+
+func TestPhysicalSnapshotPreservesDynamoReceiptFence(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	root := t.TempDir()
+	source := seedPhysicalSnapshot(t, root, []byte("EKVTHLC1receipt-fence-fixture"), 17, 4, singlePeer())
+	objects := newTestLocalStore(t, filepath.Join(root, "objects"))
+	opts := PublishOptions{Store: objects, DataDir: source, GroupID: 7, SourceCluster: "cluster-a"}
+	first, err := PublishPersistedSnapshot(ctx, opts)
+	require.NoError(t, err)
+	require.False(t, first.DynamoReceipts)
+
+	marker := filepath.Join(source, raftbootstrap.MarkerFile)
+	require.NoError(t, os.WriteFile(marker, []byte("etcd+ddi1\n"), 0o600))
+	enrolled, err := PublishPersistedSnapshot(ctx, opts)
+	require.NoError(t, err)
+	require.True(t, enrolled.DynamoReceipts)
+	require.Equal(t, first.ManifestKey, enrolled.ManifestKey)
+	require.Equal(t, first.Payload, enrolled.Payload)
+
+	tso := *enrolled
+	tso.GroupID = 0
+	require.ErrorIs(t, validateManifest(tso), ErrInvalidOptions)
+	tso.DynamoReceipts = false
+	require.NoError(t, validateManifest(tso))
+	tsoPublish := opts
+	tsoPublish.GroupID = 0
+	_, err = PublishPersistedSnapshot(ctx, tsoPublish)
+	require.ErrorContains(t, err, "the TSO group cannot require DynamoDB item receipts")
+
+	unfenced := seedPhysicalSnapshot(t, t.TempDir(), []byte("EKVTHLC1receipt-fence-fixture"), 17, 4, singlePeer())
+	opts.DataDir = unfenced
+	reused, err := PublishPersistedSnapshot(ctx, opts)
+	require.NoError(t, err)
+	require.True(t, reused.DynamoReceipts)
+
+	dest := filepath.Join(root, "restored")
+	_, err = RestorePhysicalSnapshot(ctx, RestoreOptions{
+		Store:               objects,
+		ManifestKey:         reused.ManifestKey,
+		DataDir:             dest,
+		Peers:               singlePeer(),
+		ExpectGroupID:       expectGroup(7),
+		ExpectSourceCluster: "cluster-a",
+	})
+	require.NoError(t, err)
+	required, err := raftbootstrap.DynamoReceiptFence(dest)
+	require.NoError(t, err)
+	require.True(t, required)
 }
 
 func TestRestoreRejectsCorruptPayloadAndLeavesDestinationAbsent(t *testing.T) {
@@ -502,10 +557,14 @@ func TestPutManifestReusesExistingManifestAfterCreateConflict(t *testing.T) {
 
 	candidate = existing
 	candidate.CreatedAt = time.Unix(401, 0).UTC()
+	candidate.DynamoReceipts = true
 	racingStore := &headMissOnceStore{PublishStore: store, key: key}
 	require.NoError(t, putManifest(ctx, racingStore, &candidate, true, nil))
 	require.Equal(t, existing.CreatedAt.Add(time.Nanosecond), candidate.CreatedAt)
 	require.NotEmpty(t, candidate.ManifestSHA256)
+	reused, err := LoadManifest(ctx, store, key)
+	require.NoError(t, err)
+	require.True(t, reused.DynamoReceipts)
 }
 
 func TestDecodeManifestRejectsInvalidConfStateMembership(t *testing.T) {

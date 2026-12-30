@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bootjp/elastickv/internal/raftengine"
 	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/cockroachdb/errors"
 )
@@ -143,14 +144,19 @@ func buildManifest(
 	if createdAt.IsZero() {
 		createdAt = time.Now().UTC()
 	}
+	required, err := raftengine.ReadDynamoReceiptFence(opts.DataDir)
+	if err != nil {
+		return nil, errors.Wrap(err, "read source DynamoDB item receipt fence")
+	}
 	return &Manifest{
-		SchemaVersion: ManifestSchemaVersion,
-		CreatedAt:     createdAt.UTC(),
-		SourceCluster: stringsTrim(opts.SourceCluster),
-		GroupID:       opts.GroupID,
-		SnapshotIndex: metadata.Index,
-		SnapshotTerm:  metadata.Term,
-		ConfState:     manifestConfState(metadata.ConfState),
+		SchemaVersion:  ManifestSchemaVersion,
+		CreatedAt:      createdAt.UTC(),
+		SourceCluster:  stringsTrim(opts.SourceCluster),
+		GroupID:        opts.GroupID,
+		DynamoReceipts: required,
+		SnapshotIndex:  metadata.Index,
+		SnapshotTerm:   metadata.Term,
+		ConfState:      manifestConfState(metadata.ConfState),
 		Payload: PayloadDescriptor{
 			Key:          payloadObjectKey,
 			Bytes:        metadata.PayloadBytes,
@@ -183,13 +189,14 @@ func putManifest(
 	}
 	size := int64(len(data))
 	objectSHA := hexSHA256Bytes(data)
+	required := manifest.DynamoReceipts
 	if exists, err := verifyExistingManifest(ctx, store, manifest, reuseExistingCreatedAt); err != nil {
 		return err
 	} else if exists {
 		if err := verifyPublishLeadership(ctx, verifyLeader, "manifest reuse"); err != nil {
 			return err
 		}
-		return refreshExistingManifest(ctx, store, manifest)
+		return refreshExistingManifest(ctx, store, manifest, required)
 	}
 	// §4: leadership must hold at the instant the manifest is created,
 	// not merely before the absence probe above. That probe is a remote
@@ -221,10 +228,13 @@ func verifyPublishLeadership(ctx context.Context, verify func(context.Context) e
 // manifest while preserving its canonical bytes. The manifest is small, and
 // the refresh makes a retention scan taken before this publish skip the object
 // after it acquires the shared claim and revalidates the listed state.
-func refreshExistingManifest(ctx context.Context, store PublishStore, manifest *Manifest) error {
+func refreshExistingManifest(ctx context.Context, store PublishStore, manifest *Manifest, required bool) error {
+	// Enrollment can follow publication of the same snapshot. Its durable
+	// fence is monotonic across subsequent publishes of the same payload.
+	manifest.DynamoReceipts = manifest.DynamoReceipts || required
 	// CreatedAt is part of schema v1's canonical self-hash. Advancing the
-	// stored value produces a distinct object version without adding a field
-	// that older restore binaries would omit when recomputing that hash.
+	// stored value produces a distinct object version even when the
+	// contents of a previously published manifest are unchanged.
 	manifest.CreatedAt = manifest.CreatedAt.Add(time.Nanosecond)
 	data, manifestSHA, err := manifest.MarshalCanonical()
 	if err != nil {
@@ -282,13 +292,14 @@ func handleManifestPutError(
 	if !errors.Is(err, ErrIntegrity) {
 		return errors.Wrap(err, "put snapshot manifest")
 	}
+	required := manifest.DynamoReceipts
 	if exists, verifyErr := verifyExistingManifest(ctx, store, manifest, reuseExistingCreatedAt); verifyErr != nil {
 		return errors.Wrap(verifyErr, "verify conflicting snapshot manifest")
 	} else if exists {
 		if err := verifyPublishLeadership(ctx, verifyLeader, "conflicting manifest reuse"); err != nil {
 			return err
 		}
-		return refreshExistingManifest(ctx, store, manifest)
+		return refreshExistingManifest(ctx, store, manifest, required)
 	}
 	return errors.Wrap(err, "put snapshot manifest")
 }
@@ -299,10 +310,14 @@ func verifyCommittedManifest(
 	manifest *Manifest,
 	reuseExistingCreatedAt bool,
 ) error {
+	required := manifest.DynamoReceipts
 	if exists, err := verifyExistingManifest(ctx, store, manifest, reuseExistingCreatedAt); err != nil {
 		return errors.Wrap(err, "verify committed snapshot manifest")
 	} else if !exists {
 		return errors.Wrapf(ErrIntegrity, "manifest object %s missing after put", manifest.ManifestKey)
+	}
+	if required && !manifest.DynamoReceipts {
+		return errors.Wrapf(ErrIntegrity, "manifest object %s lost the DynamoDB item receipt fence", manifest.ManifestKey)
 	}
 	return nil
 }
@@ -333,6 +348,7 @@ func verifyExistingManifest(
 }
 
 func manifestMatchesCandidate(existing Manifest, candidate Manifest, reuseExistingCreatedAt bool) bool {
+	candidate.DynamoReceipts = existing.DynamoReceipts
 	if reuseExistingCreatedAt {
 		return sameManifestExceptCreation(existing, candidate)
 	}

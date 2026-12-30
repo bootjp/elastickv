@@ -198,6 +198,10 @@ func validateBootstrapDataPayload(payload []byte) error {
 	if bytes.Equal(payload, kv.EncodeMigrationVersionIdentityActivation()) {
 		return nil
 	}
+	if raftengine.IsDynamoItemFrame(payload) {
+		_, err := kv.DecodeDynamoItemRaftPayload(payload)
+		return errors.WithStack(err)
+	}
 	if raftengine.IsVersionCASRaftPayload(payload) {
 		return validateBootstrapVersionCASPayload(payload)
 	}
@@ -269,7 +273,7 @@ func validateBootstrapKVBatch(payload []byte) error {
 }
 
 func validateBootstrapKVRequest(request *pb.Request) error {
-	if request == nil || request.Ts == 0 || request.Ts == ^uint64(0) || len(request.Mutations) == 0 ||
+	if kv.HasDynamoItemMeta(request) || request == nil || request.Ts == 0 || request.Ts == ^uint64(0) || len(request.Mutations) == 0 ||
 		(!request.IsTxn && request.Phase != pb.Phase_NONE) {
 		return errors.WithStack(ErrBootstrapAdmissionPayload)
 	}
@@ -392,6 +396,12 @@ func bootstrapAdmissionKnownValue(field protoreflect.FieldDescriptor, value prot
 func validateMaintenancePayload(payload []byte) error {
 	if _, matched, err := kv.V4ParticipantPayloadScope(payload); matched {
 		return errors.WithStack(err)
+	}
+	if _, ok := raftengine.DynamoReceiptActivationGroup(payload); ok {
+		return nil
+	}
+	if raftengine.IsDynamoReceiptFrame(payload) {
+		return errors.WithStack(ErrBootstrapAdmissionPayload)
 	}
 	if kv.IsTxnAttemptActivation(payload) {
 		return nil

@@ -212,6 +212,11 @@ elastickv-snapshot-offload restore \
 # 3. Repeat for every group the node hosts, then start it normally.
 ```
 
+For a data group enrolled in DynamoDB item receipts, use snapshot-offload
+binaries that support item receipts to publish and restore the backup. The
+manifest records the group's requirement, and restore installs it before the
+server opens the restored directory.
+
 Legacy catalog values can resemble encrypted values. If restore validation
 rejects such a value, obtain the payload SHA-256 from an independent trusted
 record and pass `--approve-catalog-payload-sha256=<verified digest>` on a fresh

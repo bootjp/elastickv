@@ -344,6 +344,7 @@ type Engine struct {
 	beforeAdmissionChange    func(raftengine.AppliedEntryIdentity, []byte) error
 	nativeAdmission          raftengine.NativeAdmission
 	groupID                  uint64
+	dynamoReceiptGroup       uint64
 	nativeConfigurationIndex uint64 // actual native configuration, owned by the loop
 	// Published with status under mu; never read RawNode from an RPC goroutine.
 	nativeConfigurationView         *raftengine.NativeConfiguration
@@ -835,6 +836,10 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 		_ = closePersist(prepared.disk.Persist)
 		return nil, err
 	}
+	if err := engine.configureReceiptWire(); err != nil {
+		_ = closePersist(prepared.disk.Persist)
+		return nil, err
+	}
 	engine.prepareStartupTransport(prepared)
 	engine.initTransport(prepared.cfg)
 	engine.initSnapshotWorker()
@@ -1198,7 +1203,7 @@ func (e *Engine) prepareStartupTransport(prepared preparedOpenState) {
 		if prepared.cfg.factoryTransport || prepared.recoveredPeers {
 			e.transport.replaceStartupPeers(prepared.peers)
 		}
-	} else if prepared.cfg.factoryTransport && (len(prepared.peers) > 1 || e.hasPendingConfChange()) {
+	} else if prepared.cfg.factoryTransport && (len(prepared.peers) > 1 || e.hasPendingConfChange() || e.RequiresDynamoItemReceipts()) {
 		// Open restored the configuration replay fence from the WAL. A
 		// pending entry can add a peer before startup publishes the roster.
 		e.transport = NewGRPCTransport(prepared.peers)
@@ -1213,6 +1218,7 @@ func (e *Engine) initTransport(cfg OpenConfig) {
 	if e.transport == nil {
 		return
 	}
+	e.transport.dynamoReceiptGroup = e.dynamoReceiptGroup
 	e.transport.setSnapshotRoutesRequired(e.requiresMVCCSnapshotRoutes())
 	for id, update := range e.snapshotAddressUpdates {
 		if peer, ok := e.peers[id]; ok {
@@ -2480,7 +2486,7 @@ func (e *Engine) replaySynchronousStartup() error {
 		}
 
 	}
-	return nil
+	return validateReceiptRecovery(e.fsm, e.groupID, e.RequiresDynamoItemReceipts())
 }
 
 func (e *Engine) campaignSingleNodeOnStartup() error {

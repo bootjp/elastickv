@@ -293,7 +293,7 @@ func (c *LocalCoordinator) applyOCC(ctx context.Context, req *kv.OperationGroup[
 		}
 	}
 	if req.IsTxn && len(req.TxnAttemptID) != 0 {
-		receipt, err := kv.TxnAttemptReceiptMutation(req.TxnAttemptID, kv.PrimaryKeyForElems(req.Elems))
+		receipt, err := localAttemptReceipt(req, ts)
 		if err != nil {
 			return err
 		}
@@ -304,6 +304,16 @@ func (c *LocalCoordinator) applyOCC(ctx context.Context, req *kv.OperationGroup[
 		reads = req.ReadKeys
 	}
 	return errors.Wrap(c.st.ApplyMutations(ctx, mutations, reads, req.StartTS, ts), "apply local OCC group")
+}
+
+func localAttemptReceipt(req *kv.OperationGroup[kv.OP], ts uint64) (*store.KVPairMutation, error) {
+	primary := kv.PrimaryKeyForElems(req.Elems)
+	if req.DynamoItemReceipt {
+		primary = req.PrimaryKey
+	}
+	meta := kv.TxnMeta{AttemptID: req.TxnAttemptID, PrimaryKey: primary, DynamoItemReceipt: req.DynamoItemReceipt, CommitTS: ts}
+	mutation, err := meta.AttemptReceiptMutation()
+	return mutation, errors.WithStack(err)
 }
 
 func (c *LocalCoordinator) applySequential(ctx context.Context, elems []*kv.Elem[kv.OP], ts uint64) error {

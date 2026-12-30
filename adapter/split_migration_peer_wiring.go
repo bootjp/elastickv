@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -124,6 +125,22 @@ func ProbeSplitMigrationCapabilityPeerWithDial(ctx context.Context, address stri
 }
 
 func ProbeTxnAttemptCapabilityPeerWithDial(ctx context.Context, address string, providers ...kv.GRPCDialOptionsForAddress) error {
+	return probeAttemptCapabilities(ctx, address, "", providers...)
+}
+
+// DynamoReceiptCapability binds the capability to a native listener and node.
+func DynamoReceiptCapability(group, member uint64) string {
+	return fmt.Sprintf("cap_dynamodb_item_receipt_v1/%d/%d", group, member)
+}
+
+func ProbeDynamoReceiptPeer(ctx context.Context, address string, group, member uint64, providers ...kv.GRPCDialOptionsForAddress) error {
+	if group == 0 || member == 0 {
+		return kv.ErrDynamoReceiptInactive
+	}
+	return probeAttemptCapabilities(ctx, address, DynamoReceiptCapability(group, member), providers...)
+}
+
+func probeAttemptCapabilities(ctx context.Context, address, extra string, providers ...kv.GRPCDialOptionsForAddress) error {
 	if strings.TrimSpace(address) == "" {
 		return errors.New("empty transaction attempt capability peer address")
 	}
@@ -138,6 +155,9 @@ func ProbeTxnAttemptCapabilityPeerWithDial(ctx context.Context, address string, 
 	}
 	if resp == nil || !slices.Contains(resp.GetCapabilities(), TxnAttemptCapabilityV1) {
 		return errors.Errorf("peer does not advertise %s", TxnAttemptCapabilityV1)
+	}
+	if extra != "" && !slices.Contains(resp.GetCapabilities(), extra) {
+		return errors.Wrapf(kv.ErrDynamoReceiptInactive, "peer does not advertise %s", extra)
 	}
 	return nil
 }

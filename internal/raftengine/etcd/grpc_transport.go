@@ -121,6 +121,9 @@ func (s *peerStream) disabledErr() error {
 type GRPCTransport struct {
 	pb.UnimplementedEtcdRaftServer
 
+	// Immutable once startup opens ingress. Zero is the legacy wire.
+	dynamoReceiptGroup uint64
+
 	mu                      sync.RWMutex
 	closed                  bool
 	lifecycleCtx            context.Context
@@ -552,7 +555,7 @@ func (t *GRPCTransport) streamFSMSnapshot(ctx context.Context, msg raftpb.Messag
 		}
 	}()
 
-	header, err := snapshotMessageHeader(msg)
+	header, err := t.snapshotMessageHeader(msg)
 	if err != nil {
 		return err
 	}
@@ -658,7 +661,7 @@ func (t *GRPCTransport) dispatchRegular(ctx context.Context, msg raftpb.Message)
 	ctx, cancel := transportContext(ctx, defaultDispatchTimeout)
 	defer cancel()
 
-	raw, err := proto.Marshal(&msg)
+	raw, err := marshalRaftMessage(t.dynamoReceiptGroup, &msg)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -710,7 +713,7 @@ func (t *GRPCTransport) dispatchElectionReply(ctx context.Context, msg raftpb.Me
 		return err
 	}
 	peer.Address = address
-	raw, err := proto.Marshal(&msg)
+	raw, err := marshalRaftMessage(t.dynamoReceiptGroup, &msg)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -1111,7 +1114,7 @@ func (t *GRPCTransport) checkSnapshotIngress(withRoutes bool) error {
 func (t *GRPCTransport) preflightSnapshotStream(stream pb.EtcdRaft_SendSnapshotServer) (raftpb.Message,
 	*pb.EtcdRaftSnapshotChunk, error,
 ) {
-	metadata, firstPayloadChunk, err := receiveSnapshotMetadata(stream)
+	metadata, firstPayloadChunk, err := t.receiveSnapshotMetadata(stream)
 	if err != nil {
 		return raftpb.Message{}, nil, err
 	}
@@ -1233,7 +1236,7 @@ func (t *GRPCTransport) checkStartupIngress() error {
 
 func (t *GRPCTransport) handleRaftRequest(ctx context.Context, req *pb.EtcdRaftMessage) error {
 	var msg raftpb.Message
-	if err := proto.Unmarshal(req.Message, &msg); err != nil {
+	if err := t.decodeRaftMessage(req.Message, &msg); err != nil {
 		return errors.WithStack(err)
 	}
 	if isSnapshotMsg(msg) && t.snapshotRoutesRequired() {
@@ -1251,7 +1254,7 @@ func (t *GRPCTransport) sendSnapshot(ctx context.Context, msg raftpb.Message) er
 		return err
 	}
 
-	header, payload, err := splitSnapshotMessage(msg)
+	header, payload, err := t.splitSnapshotMessage(msg)
 	if err != nil {
 		return err
 	}
@@ -1359,11 +1362,8 @@ func (t *GRPCTransport) chunkSize() int {
 	return defaultSnapshotChunkSize
 }
 
-func splitSnapshotMessage(msg raftpb.Message) ([]byte, []byte, error) {
-	if msg.Snapshot == nil {
-		return nil, nil, errors.WithStack(errSnapshotMessageNil)
-	}
-	header, err := snapshotMessageHeader(msg)
+func (t *GRPCTransport) splitSnapshotMessage(msg raftpb.Message) ([]byte, []byte, error) {
+	header, err := t.snapshotMessageHeader(msg)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1378,16 +1378,12 @@ func snapshotMetadataOnly(snapshot *raftpb.Snapshot) *raftpb.Snapshot {
 	return metadata
 }
 
-func snapshotMessageHeader(msg raftpb.Message) ([]byte, error) {
+func (t *GRPCTransport) snapshotMessageHeader(msg raftpb.Message) ([]byte, error) {
 	if msg.Snapshot == nil {
 		return nil, errors.WithStack(errSnapshotMessageNil)
 	}
 	msg.Snapshot = snapshotMetadataOnly(msg.Snapshot)
-	header, err := proto.Marshal(&msg)
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	return header, nil
+	return marshalRaftMessage(t.dynamoReceiptGroup, &msg)
 }
 
 // sendSnapshotChunk returns io.EOF unchanged when the receiver has already
@@ -1670,7 +1666,7 @@ func copySnapshotPayload(stream pb.EtcdRaft_SendSnapshotServer, chunk *pb.EtcdRa
 
 // receiveSnapshotMetadata leaves payload bytes in the header for the body
 // reader. No FSM file is touched before validation and admission.
-func receiveSnapshotMetadata(stream pb.EtcdRaft_SendSnapshotServer) (raftpb.Message, *pb.EtcdRaftSnapshotChunk, error) {
+func (t *GRPCTransport) receiveSnapshotMetadata(stream pb.EtcdRaft_SendSnapshotServer) (raftpb.Message, *pb.EtcdRaftSnapshotChunk, error) {
 	for {
 		chunk, err := recvSnapshotChunk(stream)
 		if err != nil {
@@ -1683,7 +1679,7 @@ func receiveSnapshotMetadata(stream pb.EtcdRaft_SendSnapshotServer) (raftpb.Mess
 			continue
 		}
 		var metadata raftpb.Message
-		if err := proto.Unmarshal(chunk.Metadata, &metadata); err != nil {
+		if err := t.decodeRaftMessage(chunk.Metadata, &metadata); err != nil {
 			return raftpb.Message{}, nil, errors.WithStack(err)
 		}
 		return metadata, &pb.EtcdRaftSnapshotChunk{Chunk: chunk.Chunk, Final: chunk.Final}, nil

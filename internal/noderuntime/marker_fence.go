@@ -3,20 +3,19 @@ package noderuntime
 import (
 	"os"
 	"path/filepath"
-	"strings"
 
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 )
 
-const fencedRaftEngineMarker = "etcd+m1b\n"
-
 type RaftEngineMarker struct {
-	Engine RaftEngineType
-	Fenced bool
+	Engine         RaftEngineType
+	Fenced         bool
+	DynamoReceipts bool
 }
 
-// ReadRaftEngineMarkerFence accepts both the legacy marker and the M1b fence.
-// The legacy engine parser deliberately does not accept the fenced form.
+// ReadRaftEngineMarkerFence accepts legacy names and canonical unprotected
+// markers. The name parser deliberately rejects all extensions.
 func ReadRaftEngineMarkerFence(path string) (RaftEngineMarker, bool, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -25,10 +24,10 @@ func ReadRaftEngineMarkerFence(path string) (RaftEngineMarker, bool, error) {
 		}
 		return RaftEngineMarker{}, false, errors.WithStack(err)
 	}
-	if string(data) == fencedRaftEngineMarker {
-		return RaftEngineMarker{Engine: RaftEngineEtcd, Fenced: true}, true, nil
+	if m, ok := raftengine.ParseEtcdDirectoryMarker(string(data)); ok {
+		return RaftEngineMarker{Engine: RaftEngineEtcd, Fenced: m.Fenced, DynamoReceipts: m.DynamoReceipts}, true, nil
 	}
-	engineType, err := ParseRaftEngineType(strings.TrimSpace(string(data)))
+	engineType, err := ParseRaftEngineType(string(data))
 	if err != nil {
 		return RaftEngineMarker{}, false, errors.Wrapf(err, "invalid raft engine marker %s", path)
 	}
@@ -81,7 +80,7 @@ func writeNewRaftEngineFence(path string) error {
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	if _, err := file.WriteString(fencedRaftEngineMarker); err != nil {
+	if _, err := file.WriteString(raftengine.EtcdDirectoryMarker{}.FencedMarker()); err != nil {
 		_ = file.Close()
 		return errors.WithStack(err)
 	}

@@ -616,6 +616,7 @@ func startBootstrapE2ENode(
 		runCtx,
 		eg,
 		cancel,
+		ep.id,
 		runtimes,
 		shardStore,
 		coordinate,
@@ -706,6 +707,7 @@ func startBootstrapE2EMultiGroupNode(
 		runCtx,
 		eg,
 		cancel,
+		ep.id,
 		runtimes,
 		shardStore,
 		coordinate,
@@ -789,6 +791,7 @@ func startRuntimeServersWithBoundListeners(
 	ctx context.Context,
 	eg *errgroup.Group,
 	cancel context.CancelFunc,
+	raftID string,
 	runtimes []*clusterbootstrap.GroupRuntime,
 	shardStore *kv.ShardStore,
 	coordinate kv.Coordinator,
@@ -806,7 +809,7 @@ func startRuntimeServersWithBoundListeners(
 	if err := startBoundRedisServer(ctx, eg, listeners.redis, shardStore, coordinate, leaderRedis, redisAddr, relay); err != nil {
 		return waitErrgroupAfterStartupFailure(cancel, eg, err)
 	}
-	if err := startBoundGRPCServer(ctx, eg, rt, shardStore, coordinate, distServer, relay, nil, listeners.grpc); err != nil {
+	if err := startBoundGRPCServer(ctx, eg, raftID, rt, shardStore, coordinate, distServer, relay, nil, listeners.grpc); err != nil {
 		return waitErrgroupAfterStartupFailure(cancel, eg, err)
 	}
 	if err := startBoundDynamoDBServer(ctx, eg, listeners.dynamo, shardStore, coordinate); err != nil {
@@ -819,6 +822,7 @@ func startRuntimeServersWithBoundMultiGroupListeners(
 	ctx context.Context,
 	eg *errgroup.Group,
 	cancel context.CancelFunc,
+	raftID string,
 	runtimes []*clusterbootstrap.GroupRuntime,
 	shardStore *kv.ShardStore,
 	coordinate kv.Coordinator,
@@ -838,7 +842,7 @@ func startRuntimeServersWithBoundMultiGroupListeners(
 		}
 	}
 	for _, rt := range runtimes {
-		if err := startBoundGRPCServer(ctx, eg, rt, shardStore, coordinate, distServer, relay, nil, listeners.grpc[rt.Spec.ID], migration...); err != nil {
+		if err := startBoundGRPCServer(ctx, eg, raftID, rt, shardStore, coordinate, distServer, relay, nil, listeners.grpc[rt.Spec.ID], migration...); err != nil {
 			return waitErrgroupAfterStartupFailure(cancel, eg, err)
 		}
 	}
@@ -851,9 +855,20 @@ func startRuntimeServersWithBoundMultiGroupListeners(
 	return nil
 }
 
+func bootstrapBoundGRPCOptions(rt *clusterbootstrap.GroupRuntime, raftID string, migration []bootstrapE2EMigrationConfig) []grpc.ServerOption {
+	var auth nodeauth.AdminGRPCInterceptors
+	if len(migration) != 0 {
+		auth = migration[0].auth
+	} else if !receiptRequired(rt.Engine) {
+		return nil
+	}
+	return raftGRPCServerOptions(withRuntimeReceiptCapabilities(auth, rt, raftID))
+}
+
 func startBoundGRPCServer(
 	ctx context.Context,
 	eg *errgroup.Group,
+	raftID string,
 	rt *clusterbootstrap.GroupRuntime,
 	shardStore *kv.ShardStore,
 	coordinate kv.Coordinator,
@@ -870,13 +885,11 @@ func startBoundGRPCServer(
 		return fmt.Errorf("grpc listener is required")
 	}
 
-	serverOpts := []grpc.ServerOption{}
 	var trx kv.Transactional = kv.NewTransactionWithProposer(rt.Engine)
 	if len(migration) != 0 {
-		serverOpts = raftGRPCServerOptions(migration[0].auth)
 		trx = forwardTransactionForGroup(rt, migration[0].groups, nil)
 	}
-	gs := grpc.NewServer(serverOpts...)
+	gs := grpc.NewServer(bootstrapBoundGRPCOptions(rt, raftID, migration)...)
 	grpcSvc := adapter.NewGRPCServer(shardStore, coordinate)
 	pb.RegisterRawKVServer(gs, grpcSvc)
 	pb.RegisterTransactionalKVServer(gs, grpcSvc)

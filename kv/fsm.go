@@ -484,6 +484,11 @@ func (f *kvFSM) applyReplicatedFrame(ctx context.Context, data []byte) any {
 	if IsMigrationVersionIdentityActivation(data) {
 		return f.applyMigrationVersionIdentityActivation(ctx, data)
 	}
+	// Item receipts share an opcode byte with encryption controls. Classify
+	// the complete frame first so item writes use normal route capture.
+	if raftengine.IsDynamoReceiptFrame(data) {
+		return f.applyDynamoReceiptFrame(ctx, data)
+	}
 	if err := f.invalidateOnlineMigrationControl(ctx, data); err != nil {
 		if errors.Is(err, store.ErrOnlineMigrationSealed) {
 			return err
@@ -509,6 +514,9 @@ func (f *kvFSM) applyRaftDataRequests(ctx context.Context, data []byte) any {
 }
 
 func (f *kvFSM) applyDecodedRaftData(ctx context.Context, data []byte, reqs []*pb.Request) (response any) {
+	if !raftengine.IsDynamoItemFrame(data) && hasDynamoItemAttempt(reqs) {
+		return haltErr(ErrDynamoReceiptInactive)
+	}
 	if HasCASMutation(reqs) {
 		return haltErr(errors.Mark(errors.New("version CAS mutation outside its Raft frame"), ErrRaftEntryApply))
 	}
@@ -862,12 +870,11 @@ func decodeRaftRequests(data []byte) ([]*pb.Request, error) {
 		return nil, errors.WithStack(ErrInvalidRequest)
 	}
 
+	if raftengine.IsDynamoItemFrame(data) {
+		return singleDecodedRequest(DecodeDynamoItemRaftPayload(data))
+	}
 	if raftengine.IsGenerationOnePhaseFrame(data) {
-		req, err := DecodeGenerationOnePhaseRaftPayload(data)
-		if err != nil {
-			return nil, err
-		}
-		return []*pb.Request{req}, nil
+		return singleDecodedRequest(DecodeGenerationOnePhaseRaftPayload(data))
 	}
 
 	switch data[0] {
@@ -889,6 +896,13 @@ func decodeRaftRequests(data []byte) ([]*pb.Request, error) {
 	default:
 		return decodeLegacyRaftRequest(data)
 	}
+}
+
+func singleDecodedRequest(r *pb.Request, err error) ([]*pb.Request, error) {
+	if err != nil {
+		return nil, err
+	}
+	return []*pb.Request{r}, nil
 }
 
 func decodeLegacyRaftRequest(data []byte) ([]*pb.Request, error) {
@@ -2493,7 +2507,7 @@ func (f *kvFSM) recordAndApplyOnePhase(ctx context.Context, meta TxnMeta, uniq [
 		if meta.PrepareCommitTS != 0 {
 			return errors.WithStack(ErrTxnInvalidMeta)
 		}
-		receipt, err := TxnAttemptReceiptMutation(meta.AttemptID, meta.PrimaryKey)
+		receipt, err := meta.AttemptReceiptMutation()
 		if err != nil {
 			return err
 		}
@@ -2708,7 +2722,7 @@ func (f *kvFSM) dedupProbeOnePhase(ctx context.Context, meta TxnMeta, startTS ui
 	// floors advance independently on replicas, so consulting a local floor
 	// here could make the same Raft entry no-op on one replica and reject on
 	// another. The exact receipt alone establishes the prior apply.
-	return txnAttemptReceiptLatestForRetry(ctx, f.store, meta.AttemptID, startTS, meta.PrimaryKey)
+	return meta.receiptLatestForRetry(ctx, f.store, startTS)
 }
 
 func (f *kvFSM) dedupProbeOnePhaseLegacy(ctx context.Context, meta TxnMeta, readKeys [][]byte, muts []*pb.Mutation) (bool, error) {
