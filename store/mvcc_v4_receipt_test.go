@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"testing"
 
@@ -13,6 +14,28 @@ func TestV4RejectUnmappedAttemptReceipt(t *testing.T) {
 	for _, prefix := range []string{"!txn|meta|attempt|", "!txn|meta|ddb-item|"} {
 		t.Run(prefix, func(t *testing.T) { checkUnmappedAttemptReceipt(t, prefix) })
 	}
+}
+
+func TestV4SelectsMappedItemReceiptByPrimary(t *testing.T) {
+	t.Parallel()
+	receipt := DynamoItemReceiptKey([]byte("!ddb|item|table|1|item"))
+	projection := &v4AliasProjection{
+		start: []byte("!txn|meta|"), end: PrefixScanEnd([]byte("!txn|meta|")), cut: 10,
+		selectKey: func(key []byte) (bool, error) {
+			require.Equal(t, receipt, key)
+			return false, nil
+		},
+	}
+	owned, _, err := projection.selectedRoutes(receipt, 10)
+	require.NoError(t, err)
+	require.False(t, owned)
+	projection.selectKey = func(key []byte) (bool, error) { return bytes.Equal(receipt, key), nil }
+	owned, _, err = projection.selectedRoutes(receipt, 10)
+	require.NoError(t, err)
+	require.True(t, owned)
+	receipt[len(receipt)-1] ^= 1
+	_, _, err = projection.selectedRoutes(receipt, 10)
+	require.ErrorIs(t, err, ErrMigrationOwnership)
 }
 
 func checkUnmappedAttemptReceipt(t *testing.T, prefix string) {

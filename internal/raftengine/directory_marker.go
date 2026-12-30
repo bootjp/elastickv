@@ -21,6 +21,12 @@ type EtcdDirectoryMarker struct {
 	RequiredFeatures
 }
 
+// ReadDynamoReceiptFence reports the persisted protocol requirement for backup export.
+func ReadDynamoReceiptFence(dir string) (bool, error) {
+	required, err := raftbootstrap.DynamoReceiptFence(dir)
+	return required, errors.WithStack(err)
+}
+
 // ParseEtcdDirectoryMarker accepts only canonical on-disk forms. Legacy
 // engine names without extensions still use the runtime's name parser.
 func ParseEtcdDirectoryMarker(raw string) (EtcdDirectoryMarker, bool) {

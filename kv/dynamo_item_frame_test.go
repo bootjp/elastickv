@@ -43,6 +43,7 @@ func TestDynamoItemFrameShape(t *testing.T) {
 	index := []byte(DynamoGSIPrefix + "table|2|idx|a")
 	valid := itemReceiptRequest(key, 10, 20, 0, "v")
 	valid.Mutations = append(valid.Mutations, &pb.Mutation{Op: pb.Op_DEL, Key: other}, &pb.Mutation{Op: pb.Op_PUT, Key: index, Value: key})
+	valid.Mutations = append(valid.Mutations, &pb.Mutation{Op: pb.Op_DEL, Key: []byte(DynamoGSIPrefix + "table|1|idx|a")})
 	data, err := marshalDynamoItemFrame(valid)
 	require.NoError(t, err)
 	got, err := DecodeDynamoItemRaftPayload(data)

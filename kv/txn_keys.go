@@ -124,7 +124,7 @@ func txnRouteKey(key []byte) ([]byte, bool) {
 	case bytes.HasPrefix(key, txnIntentPrefixBytes):
 		return key[len(txnIntentPrefixBytes):], true
 	case bytes.HasPrefix(key, txnMetaPrefixBytes):
-		return key[len(txnMetaPrefixBytes):], true
+		return txnMetadataRouteKey(key), true
 	case bytes.HasPrefix(key, txnCommitPrefixBytes):
 		rest := key[len(txnCommitPrefixBytes):]
 		if len(rest) < txnStartTSSuffixLen {
@@ -142,6 +142,13 @@ func txnRouteKey(key []byte) ([]byte, bool) {
 	default:
 		return nil, false
 	}
+}
+
+func txnMetadataRouteKey(key []byte) []byte {
+	if primary := store.DynamoItemReceiptPrimary(key); primary != nil {
+		return primary
+	}
+	return key[len(txnMetaPrefixBytes):]
 }
 
 // ExtractTxnUserKey returns the logical user key embedded in a transaction-

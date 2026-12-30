@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"log/slog"
 	"math"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
@@ -130,10 +131,19 @@ func (c groupFormat) activate(ctx context.Context, g *ShardGroup, probe GroupFor
 	if !ok {
 		return c.inactive
 	}
+	return c.proposeActivation(ctx, p, term, group, n)
+}
+
+func (c groupFormat) proposeActivation(ctx context.Context, p raftengine.TermFencedProposer, term, group uint64, n raftengine.NativeConfiguration) error {
 	marker := c.marker(group, n)
 	ctx = context.WithValue(raftengine.WithProposalConfigurationFence(ctx, n.Index), activationProofKey(c.frame), marker)
-	_, err = p.ProposeIfTerm(ctx, term, marker)
-	return errors.WithStack(err)
+	if _, err := p.ProposeIfTerm(ctx, term, marker); err != nil {
+		return errors.WithStack(err)
+	}
+	if c.frame == raftengine.DynamoReceiptActivationFrame {
+		slog.InfoContext(ctx, "DynamoDB item receipts activated", "group", group, "configuration_index", n.Index)
+	}
+	return nil
 }
 
 func (g *ShardGroup) activateGroupFormats(ctx context.Context, probe GroupFormatProbe) error {

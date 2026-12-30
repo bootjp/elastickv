@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -75,9 +76,7 @@ func TestDynamoReceiptRollingUpgrade(t *testing.T) {
 		c.start(i, "", true)
 	}
 	leader = c.waitLeader()
-	// Allow a full capability retry after all voters have started. The
-	// offline check below requires V5 receipts for leader and follower ingress.
-	time.Sleep(6 * time.Second)
+	c.waitItemReceiptActivation()
 	c.put(leader, 4)
 	target := (leader + 1) % len(c.nodes)
 	c.transfer(leader, target)
@@ -211,6 +210,22 @@ func (c *receiptCluster) waitLeader() int {
 	return leader
 }
 
+func (c *receiptCluster) waitItemReceiptActivation() {
+	c.t.Helper()
+	require.Eventually(c.t, func() bool {
+		for _, node := range c.nodes {
+			if node.log == "" {
+				continue
+			}
+			body, err := os.ReadFile(node.log)
+			if err == nil && bytes.Contains(body, []byte("DynamoDB item receipts activated")) {
+				return true
+			}
+		}
+		return false
+	}, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
+}
+
 func (c *receiptCluster) waitApplied(i int, index uint64) {
 	c.t.Helper()
 	require.NotZero(c.t, index)
@@ -333,6 +348,7 @@ func TestDynamoReceiptRestartRecertifiesWithOptionDisabled(t *testing.T) {
 	c.start(0, "", true)
 	leader := c.waitLeader()
 	c.call(leader, "CreateTable", `{"TableName":"receipt-test","AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],"KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],"BillingMode":"PAY_PER_REQUEST"}`)
+	c.waitItemReceiptActivation()
 	c.put(leader, 0)
 	c.stop(leader)
 
@@ -405,6 +421,9 @@ func testDynamoReceiptPhysicalRestore(t *testing.T, sourceRequired, restoreOptio
 	c.start(0, "", sourceRequired)
 	leader := c.waitLeader()
 	c.call(leader, "CreateTable", `{"TableName":"receipt-test","AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],"KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],"BillingMode":"PAY_PER_REQUEST"}`)
+	if sourceRequired {
+		c.waitItemReceiptActivation()
+	}
 	c.put(leader, 0)
 	status := c.status(leader)
 	require.NotNil(t, status)
@@ -447,6 +466,9 @@ func testDynamoReceiptPhysicalRestore(t *testing.T, sourceRequired, restoreOptio
 	require.NoError(t, err)
 	c.start(leader, "", restoreOption)
 	require.Equal(t, leader, c.waitLeader())
+	if restoreOption {
+		c.waitItemReceiptActivation()
+	}
 	c.put(leader, 1)
 	c.drain()
 	after := c.itemReceipts(node.id)
