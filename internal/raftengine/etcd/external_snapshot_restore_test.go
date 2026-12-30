@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/stretchr/testify/require"
 	etcdsnap "go.etcd.io/etcd/server/v3/etcdserver/api/snap"
 	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
@@ -44,6 +45,10 @@ func TestPrepareExternalSnapshotRestoreSeedsRuntimeFiles(t *testing.T) {
 	require.Equal(t, int64(len(payload)), res.PayloadBytes)
 	require.Equal(t, payloadSHA, res.PayloadSHA256)
 	require.NoError(t, verifyFSMSnapshotFile(res.FSMPath, res.CRC32C))
+	required, err := raftbootstrap.DynamoReceiptFence(dataDir)
+	require.NoError(t, err)
+	require.False(t, required)
+	require.NoError(t, raftbootstrap.NewStore(dataDir).RequireDynamoReceipts(nil))
 
 	fsmBytes, err := os.ReadFile(res.FSMPath)
 	require.NoError(t, err)

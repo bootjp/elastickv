@@ -1777,12 +1777,13 @@ func TestSendSnapshotReaderChunksTrailingPartialChunk(t *testing.T) {
 // (3) is the real acceptance criterion — (1) and (2) are stepping stones.
 func TestStreamFSMSnapshotOverGRPCRestoresFollowerFSM(t *testing.T) {
 	t.Parallel()
-	t.Run("legacy", func(t *testing.T) { checkFileSnapshotRestore(t, 0, false) })
-	t.Run("required", func(t *testing.T) { checkFileSnapshotRestore(t, 7, false) })
-	t.Run("required with routes", func(t *testing.T) { checkFileSnapshotRestore(t, 7, true) })
+	t.Run("legacy", func(t *testing.T) { checkFileSnapshotRestore(t, 0, false, false) })
+	t.Run("required", func(t *testing.T) { checkFileSnapshotRestore(t, 7, false, false) })
+	t.Run("required with routes", func(t *testing.T) { checkFileSnapshotRestore(t, 7, true, false) })
+	t.Run("required buffered", func(t *testing.T) { checkFileSnapshotRestore(t, 7, true, true) })
 }
 
-func checkFileSnapshotRestore(t *testing.T, group uint64, withRoutes bool) {
+func checkFileSnapshotRestore(t *testing.T, group uint64, withRoutes, buffered bool) {
 	t.Helper()
 	// Seed a sender-side state machine with known entries and serialize it
 	// through its own Snapshot() codec so the payload format matches what
@@ -1853,7 +1854,12 @@ func checkFileSnapshotRestore(t *testing.T, group uint64, withRoutes bool) {
 			Metadata: testSnapshotMetadata(77, 5, nil),
 		},
 	}
-	require.NoError(t, sendTransport.streamFSMSnapshot(context.Background(), msg, openFn))
+	if buffered {
+		msg.Snapshot.Data = payload
+		require.NoError(t, sendTransport.sendSnapshot(t.Context(), msg))
+	} else {
+		require.NoError(t, sendTransport.streamFSMSnapshot(t.Context(), msg, openFn))
+	}
 
 	restoreErr := testutil.Recv(t, restoredCh, 5*time.Second, "receiver never ran Restore")
 	require.NoError(t, restoreErr,

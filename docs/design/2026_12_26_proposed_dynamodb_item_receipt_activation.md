@@ -32,6 +32,8 @@ prefix starts with reserved opcode 0x06 which old FSMs halt on.
   one-phase, no CAS, a real item primary and a matching first user write.
   The only additional item mutation allowed is deletion of one migration
   source in a strictly earlier generation of the same table.
+  The adapter derives both locations from the same logical key using
+  their respective schemas before constructing the physical mutations.
   Reject duplicate writes, malformed data, other phases, nested or
   unframed V5 (including batches), and unrecognized versions. No
   conversion to V4, legacy, generation frames or 2PC after selection.

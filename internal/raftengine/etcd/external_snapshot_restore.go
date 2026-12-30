@@ -39,7 +39,6 @@ type ExternalSnapshotRestoreOptions struct {
 	SnapshotCeilingMs            uint64
 	ExpectedPayloadSHA256        string
 	ApprovedCatalogPayloadSHA256 string
-	physical                     bool
 	dynamoReceipts               bool
 }
 
@@ -96,7 +95,6 @@ func PreparePhysicalSnapshotRestore(opts PhysicalSnapshotRestoreOptions) (*Exter
 		Peers:                        opts.Peers,
 		ExpectedPayloadSHA256:        opts.ExpectedPayloadSHA256,
 		ApprovedCatalogPayloadSHA256: opts.ApprovedCatalogPayloadSHA256,
-		physical:                     true,
 		dynamoReceipts:               opts.DynamoReceipts,
 	}
 	normalized, err := normalizeExternalSnapshotRestoreOptions(externalOpts)
@@ -180,16 +178,14 @@ func seedExternalSnapshotRestoreWithOrigin(ctx context.Context, tempDir string, 
 	if err := writeExternalRestoreOrigin(tempDir, opts, crc); err != nil {
 		return err
 	}
-	if opts.physical {
-		// A physical restore already has a WAL when startup enrolls an
-		// ordinary group. Publish its base marker as part of the restore.
-		marker := "etcd\n"
-		if opts.dynamoReceipts {
-			marker = raftengine.EtcdDirectoryMarker{DynamoReceipts: true}.FencedMarker()
-		}
-		if err := writeAndSyncFile(filepath.Join(tempDir, raftbootstrap.MarkerFile), []byte(marker)); err != nil {
-			return err
-		}
+	// A prepared restore already has a WAL when startup enrolls an
+	// ordinary group. Publish its base marker for both restore paths.
+	marker := "etcd\n"
+	if opts.dynamoReceipts {
+		marker = raftengine.EtcdDirectoryMarker{DynamoReceipts: true}.FencedMarker()
+	}
+	if err := writeAndSyncFile(filepath.Join(tempDir, raftbootstrap.MarkerFile), []byte(marker)); err != nil {
+		return err
 	}
 	return seedExternalSnapshotRestoreDir(ctx, tempDir, opts, token)
 }

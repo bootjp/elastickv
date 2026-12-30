@@ -547,10 +547,14 @@ func TestPutManifestReusesExistingManifestAfterCreateConflict(t *testing.T) {
 
 	candidate = existing
 	candidate.CreatedAt = time.Unix(401, 0).UTC()
+	candidate.DynamoReceipts = true
 	racingStore := &headMissOnceStore{PublishStore: store, key: key}
 	require.NoError(t, putManifest(ctx, racingStore, &candidate, true, nil))
 	require.Equal(t, existing.CreatedAt.Add(time.Nanosecond), candidate.CreatedAt)
 	require.NotEmpty(t, candidate.ManifestSHA256)
+	reused, err := LoadManifest(ctx, store, key)
+	require.NoError(t, err)
+	require.True(t, reused.DynamoReceipts)
 }
 
 func TestDecodeManifestRejectsInvalidConfStateMembership(t *testing.T) {
