@@ -155,6 +155,23 @@ func validTableMutation(m *pb.Mutation, table []byte) bool {
 	return validDynamoMutation(m) && bytes.Equal(dynamoRouteKey(m.Key), table)
 }
 
+// IsDynamoItemAttempt identifies single-item writes using either receipt format.
+func IsDynamoItemAttempt(req *pb.Request) bool {
+	if HasDynamoItemMeta(req) {
+		return true
+	}
+	if req == nil || !req.IsTxn || req.Phase != pb.Phase_NONE {
+		return false
+	}
+	meta, muts, err := extractTxnMeta(req.Mutations)
+	if err != nil || len(meta.AttemptID) != txnAttemptIDSize || len(muts) == 0 {
+		return false
+	}
+	primary := muts[0].GetKey()
+	_, valid := dynamoPhysicalGeneration(primary, dynamoItemPrefixBytes)
+	return valid && bytes.Equal(dynamoRouteKey(meta.PrimaryKey), dynamoRouteKey(primary)) && validItemWrites(primary, muts)
+}
+
 func validItemWrites(primary []byte, muts []*pb.Mutation) bool {
 	if len(muts) == 0 || !bytes.Equal(muts[0].GetKey(), primary) {
 		return false

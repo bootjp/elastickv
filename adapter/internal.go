@@ -361,9 +361,9 @@ func forwardCommitStatus(reqs []*pb.Request, err error) error {
 }
 
 func forwardApplyRejectionReason(reqs []*pb.Request, err error) pb.ForwardFailureReason {
-	// V5 has no CAS mutation. A certified first-attempt lock rejection is
+	// An item write has no CAS mutation. A certified first-attempt lock rejection is
 	// a write conflict and carries the same noncommit proof.
-	itemLocked := len(reqs) == 1 && kv.HasDynamoItemMeta(reqs[0]) && errors.Is(err, kv.ErrTxnLocked)
+	itemLocked := len(reqs) == 1 && kv.IsDynamoItemAttempt(reqs[0]) && errors.Is(err, kv.ErrTxnLocked)
 	conflict := errors.Is(err, store.ErrWriteConflict) || itemLocked
 	fence := errors.Is(err, kv.ErrRouteWriteFenced) || errors.Is(err, kv.ErrRouteCutoverPending)
 	switch {

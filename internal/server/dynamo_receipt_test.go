@@ -178,3 +178,23 @@ func TestDynamoReceiptRequiredMembership(t *testing.T) {
 	require.Equal(t, 1, adds)
 	require.Equal(t, 1, promotes)
 }
+
+func TestDynamoReceiptGroupSelection(t *testing.T) {
+	for _, tc := range []struct {
+		option, groups string
+		group          uint64
+		want           string
+	}{
+		{"1", "7, 9", 7, "1"}, {"1", "7, 9", 8, "0"}, {"1", "", 8, "1"}, {"0", "", 7, "0"},
+	} {
+		got, err := dynamoReceiptOptionForGroup(tc.option, tc.groups, tc.group)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got)
+	}
+	for _, invalid := range []string{"0", "7,", "7,unexpected"} {
+		_, err := dynamoReceiptOptionForGroup("1", invalid, 7)
+		require.Error(t, err)
+	}
+	_, err := dynamoReceiptOptionForGroup("0", "7", 7)
+	require.Error(t, err)
+}

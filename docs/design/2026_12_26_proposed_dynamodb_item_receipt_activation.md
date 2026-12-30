@@ -66,6 +66,10 @@ First roll the new binary with the option off. Old and new binaries
 interoperate using the normal transport and V4 while the rollout is
 in progress. Only after all members are upgraded, drain clients and
 restart the data group with `ELASTICKV_DYNAMODB_ITEM_RECEIPTS=1`.
+On a process hosting multiple data groups, set
+`ELASTICKV_DYNAMODB_ITEM_RECEIPT_GROUPS` to the comma-separated IDs being
+switched. Without a list the option selects every data group hosted by
+that process. Select a group only after coordinating all its members.
 Allow a maintenance window for this separate, irreversible protocol
 switch. A partial switch partitions old and required traffic. Neither
 side can progress without a majority. Finish the transition on the

@@ -47,6 +47,7 @@ func (c *lostItemNoOpCoordinator) Dispatch(ctx context.Context, req *kv.Operatio
 
 type itemFormatStore struct {
 	forwardRecovered bool
+	forwardTable     bool
 	store.MVCCStore
 	store.ExactValueReader
 	active bool
@@ -395,8 +396,23 @@ func TestItemWriteDedupFirstLockVerdict(t *testing.T) {
 	require.ErrorIs(t, verdict, kv.ErrTxnLocked)
 	require.True(t, kv.IsCertifiedOnePhaseConflict(verdict))
 	checkItemStampedLock(t, verdict)
+	for _, item := range []bool{false, true} {
+		checkItemForwardLockVerdict(t, req, verdict, item)
+	}
+	server, _, _ := newItemFormatServer(t, true)
+	plan := &itemWritePlan{req: &kv.OperationGroup[kv.OP]{IsTxn: true, TxnAttemptID: []byte("original-attempt"), PrimaryKey: []byte(kv.DynamoItemPrefix + "t|1|a"), DynamoItemReceipt: true}}
+	_, reuse, err := server.resolveFirstItemFailure(t.Context(), "t", plan, verdict)
+	require.ErrorIs(t, err, kv.ErrTxnLocked)
+	require.NotErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+	require.Nil(t, reuse)
+	_, _, err = server.resolveFirstItemFailure(t.Context(), "t", plan, kv.ErrTxnLocked)
+	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+}
+
+func checkItemForwardLockVerdict(t *testing.T, req *pb.Request, verdict error, item bool) {
+	t.Helper()
 	key := []byte(kv.DynamoItemPrefix + "t|1|a")
-	meta := kv.TxnMeta{PrimaryKey: key, AttemptID: []byte("original-attempt"), DynamoItemReceipt: true, CommitTS: 12}
+	meta := kv.TxnMeta{PrimaryKey: key, AttemptID: []byte("original-attempt"), DynamoItemReceipt: item, CommitTS: 12}
 	req.Mutations[1].Key = key
 	for _, prev := range []uint64{0, 11} {
 		meta.PrevCommitTS = prev
@@ -411,14 +427,6 @@ func TestItemWriteDedupFirstLockVerdict(t *testing.T) {
 			require.Equal(t, pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_OUTCOME_UNKNOWN, decision)
 		}
 	}
-	server, _, _ := newItemFormatServer(t, true)
-	plan := &itemWritePlan{req: &kv.OperationGroup[kv.OP]{IsTxn: true, TxnAttemptID: []byte("original-attempt"), PrimaryKey: []byte(kv.DynamoItemPrefix + "t|1|a"), DynamoItemReceipt: true}}
-	_, reuse, err := server.resolveFirstItemFailure(t.Context(), "t", plan, verdict)
-	require.ErrorIs(t, err, kv.ErrTxnLocked)
-	require.NotErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
-	require.Nil(t, reuse)
-	_, _, err = server.resolveFirstItemFailure(t.Context(), "t", plan, kv.ErrTxnLocked)
-	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
 }
 
 func (s *itemFormatStore) CanForwardDynamoItemReceipt(context.Context, []byte) (bool, error) {
@@ -436,6 +444,25 @@ func TestItemWriteDedupRecoveredFollower(t *testing.T) {
 	require.True(t, coord.writes[0].DynamoItemReceipt)
 	require.Zero(t, coord.writes[0].CommitTS)
 	require.Len(t, coord.writes[0].TxnAttemptID, 16)
+}
+
+func (s *itemFormatStore) CanForwardDynamoTableReceipt(context.Context, []byte) (bool, error) {
+	return s.forwardTable, nil
+}
+
+func TestItemWriteDedupRecoveredTableReceipt(t *testing.T) {
+	server, st, coord := newItemFormatServer(t, false)
+	coord.remote = true
+	coord.err = raftengine.ErrLeadershipLost
+	st.forwardTable = true
+	WithDynamoTxnAttemptCapabilityGate(func(context.Context, []byte) error { return kv.ErrTxnAttemptInactive })(server)
+	plan, err := server.updateItemWithRetry(t.Context(), appendListInput())
+	require.NoError(t, err)
+	require.NotNil(t, plan)
+	require.Len(t, coord.writes, 1)
+	require.Len(t, coord.writes[0].TxnAttemptID, 16)
+	require.False(t, coord.writes[0].DynamoItemReceipt)
+	require.Zero(t, coord.writes[0].CommitTS)
 }
 
 func TestItemWriteDedupStampedLostReply(t *testing.T) {

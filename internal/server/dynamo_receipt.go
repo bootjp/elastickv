@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"strconv"
+	"strings"
 
 	"github.com/bootjp/elastickv/adapter"
 	"github.com/bootjp/elastickv/internal/nodeauth"
@@ -16,6 +18,29 @@ import (
 )
 
 const dynamoReceiptEnv = "ELASTICKV_DYNAMODB_ITEM_RECEIPTS"
+
+const dynamoReceiptGroupsEnv = "ELASTICKV_DYNAMODB_ITEM_RECEIPT_GROUPS"
+
+func dynamoReceiptOptionForGroup(option, groups string, group uint64) (string, error) {
+	if groups == "" {
+		return option, nil
+	}
+	if option != "1" {
+		return "", errors.Errorf("%s requires %s=1", dynamoReceiptGroupsEnv, dynamoReceiptEnv)
+	}
+	enabled := false
+	for _, token := range strings.Split(groups, ",") {
+		id, err := strconv.ParseUint(strings.TrimSpace(token), 10, 64)
+		if err != nil || id == 0 {
+			return "", errors.Errorf("%s must contain comma-separated positive group IDs", dynamoReceiptGroupsEnv)
+		}
+		enabled = enabled || id == group
+	}
+	if enabled {
+		return "1", nil
+	}
+	return "0", nil
+}
 
 func (r dataGroupMVCCStartup) prepareDynamoReceipts(dir, option string) error {
 	if option != "" && option != "0" && option != "1" {

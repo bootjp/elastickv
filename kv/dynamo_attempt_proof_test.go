@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"context"
 	"testing"
 
 	"github.com/bootjp/elastickv/store"
@@ -96,4 +97,41 @@ func TestResolveDynamoAttemptMiddleProof(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, found)
 	}
+}
+
+type delayedItemApplyStore struct {
+	store.MVCCStore
+	store.ExactValueReader
+	onAbsentCandidate func()
+}
+
+func (s *delayedItemApplyStore) CommittedVersionAt(ctx context.Context, key []byte, ts uint64) (bool, error) {
+	present, err := s.MVCCStore.CommittedVersionAt(ctx, key, ts)
+	if err == nil && !present && s.onAbsentCandidate != nil {
+		apply := s.onAbsentCandidate
+		s.onAbsentCandidate = nil
+		apply()
+	}
+	return present, err
+}
+
+func TestResolveDynamoAttemptDoesNotUseLateBarrier(t *testing.T) {
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	ctx := t.Context()
+	key := []byte(DynamoItemPrefix + "table|1|a")
+	req := &OperationGroup[OP]{IsTxn: true, StartTS: 10, PrimaryKey: key, DynamoItemReceipt: true, TxnAttemptID: []byte("original-attempt"), Elems: []*Elem[OP]{{Op: Put, Key: key, Value: []byte("pending")}}}
+	meta := TxnMeta{PrimaryKey: key, DynamoItemReceipt: true, CommitTS: 20, AttemptID: req.TxnAttemptID}
+	receipt, err := meta.AttemptReceiptMutation()
+	require.NoError(t, err)
+	require.NoError(t, st.PutAt(ctx, key, []byte("before"), 10, 0))
+	reader, ok := st.(store.ExactValueReader)
+	require.True(t, ok)
+	delayed := &delayedItemApplyStore{MVCCStore: st, ExactValueReader: reader, onAbsentCandidate: func() {
+		require.NoError(t, st.PutAt(ctx, key, req.Elems[0].Value, 20, 0))
+		require.NoError(t, st.PutAt(ctx, receipt.Key, receipt.Value, 20, 0))
+	}}
+	landed, err := ResolveDynamoAttempt(ctx, delayed, req, []uint64{20})
+	require.False(t, landed)
+	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
 }

@@ -391,7 +391,11 @@ func (b shardGroupBuilder) openDataGroupFSMStore(dir string, group uint64, recov
 	if err := noderuntime.PrepareFreshRaftEngineMarkerFence(dir); err != nil {
 		return nil, errors.Wrapf(err, "failed to fence fresh raft dir for group %d", group)
 	}
-	if err := recovery.prepareDynamoReceipts(dir, os.Getenv(dynamoReceiptEnv)); err != nil {
+	itemReceiptOption, err := dynamoReceiptOptionForGroup(os.Getenv(dynamoReceiptEnv), os.Getenv(dynamoReceiptGroupsEnv), group)
+	if err != nil {
+		return nil, err
+	}
+	if err := recovery.prepareDynamoReceipts(dir, itemReceiptOption); err != nil {
 		return nil, errors.Wrapf(err, "prepare item receipts for group %d", group)
 	}
 	openStore := store.NewPebbleStore
