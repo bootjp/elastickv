@@ -117,12 +117,14 @@ to publish cancellation. A result lost at admission revalidation has an
 unknown outcome and cannot be retried as a stale refusal. Both calls
 must confirm cutover and return timestamps above the previous allocation
 and the applicable Phase D floor. Sample the applied allocation floor
-and Phase D state before each RPC. When activating Phase D, the previous
-floor must equal the new marker and the single timestamp must be its
-immediate successor. If an earlier attempt applied only the marker,
-the next RPC sees Phase D active and may advance with the physical clock.
-After a leader change this prevents a stale
-reply from validating itself against its own earlier window. A lost
+and Phase D state before each RPC. The sample prevents an old reply
+from validating itself against its own earlier window after a leader
+change. For an unambiguous first activation, the previous floor must
+equal the new marker and the timestamp must be its immediate successor.
+After a disconnect, the first attempt may apply just its marker between
+the retry's sample and the leader's read barrier. In that case the
+allocator can already use its active clock. Allow the timestamp to jump,
+but still validate the whole reply and reject an intervening window. A lost
 result remains terminal when the receiver sends only its gRPC status.
 A mutating proposal can enter the log before cancellation, a leadership
 change or failure of native result validation. Even a leader refusal

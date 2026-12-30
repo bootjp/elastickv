@@ -398,8 +398,11 @@ func (retries v4ReservationRetries) validateV4TimestampReservation(r *pb.GetTime
 	previous := r.GetPreviousAllocationFloor()
 	end := state.AllocationFloor()
 	minimum := max(before, floor, leader.cutoverFloor)
+	// A lost RPC may apply only its marker after our sample, leaving the
+	// retry to issue from an already active HLC. Check for a lost window below.
+	activating := phaseD && !wasActive && retries.interrupted == nil
 	if previous < minimum || r.GetTimestamp() <= previous || r.GetTimestamp() > end ||
-		!validV4ReservationHeader(r, phaseD && !wasActive) || !matchesV4ReservationMode(r, phaseD, state) {
+		!validV4ReservationHeader(r, activating) || !matchesV4ReservationMode(r, phaseD, state) {
 		return 0, errors.Errorf("invalid timestamp reservation (phase D=%t, before=%d, minimum=%d, end=%d): %v", phaseD, before, minimum, end, r)
 	}
 	// A disconnected request can apply after the retry has started but
@@ -2111,7 +2114,13 @@ func TestV4ReservationRechecksMarkerBeforeRetry(t *testing.T) {
 
 func TestV4ReservationChecksFirstMarkerAfterInterruption(t *testing.T) {
 	lost := status.Error(codes.Unavailable, "lost first activation")
-	for _, previous := range []uint64{50, 51} {
+	for _, tc := range []struct {
+		previous, timestamp uint64
+	}{
+		{50, 51}, // the second call completes activation
+		{50, 52}, // the first marker applies just before the allocator runs
+		{51, 52}, // the first window also committed
+	} {
 		synctest.Test(t, func(t *testing.T) {
 			state := newV4ReservationState(t, false)
 			applyV4ReservationEnd(t, state, 42)
@@ -2119,18 +2128,21 @@ func TestV4ReservationChecksFirstMarkerAfterInterruption(t *testing.T) {
 			floor, err := runV4ReservationWithState(t, t.Context(), true, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
 				calls++
 				if calls == 1 {
+					require.Nil(t, state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOP\x01"), 50)))
 					return true, lost
 				}
+				require.False(t, state.PhaseDActive())
+				require.Equal(t, uint64(50), state.PendingPhaseDFloor())
 				require.Nil(t, state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOD\x01"), 50)))
-				if previous > 50 {
-					applyV4ReservationEnd(t, state, previous)
+				if tc.previous > 50 {
+					applyV4ReservationEnd(t, state, tc.previous)
 				}
-				r.PhaseDFloor, r.PreviousAllocationFloor, r.Timestamp = 50, previous, previous+1
+				r.PhaseDFloor, r.PreviousAllocationFloor, r.Timestamp = 50, tc.previous, tc.timestamp
 				applyV4ReservationEnd(t, state, r.Timestamp)
 				return true, nil
 			})
 			require.Equal(t, 2, calls)
-			if previous > 50 {
+			if tc.previous > 50 {
 				require.ErrorIs(t, err, lost)
 				require.Zero(t, floor)
 				return
@@ -2528,26 +2540,51 @@ func TestV4ReservationStopsOnInvalidReply(t *testing.T) {
 		{"premature activation", false, func(r *pb.GetTimestampResponse) { r.PhaseDActive = true }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, firstReply := range []int{1, 2} {
-				synctest.Test(t, func(t *testing.T) {
-					calls := 0
-					start := time.Now()
-					floor, err := runV4ReservationProbe(t, t.Context(), tc.phaseD, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
-						calls++
-						if calls < firstReply {
-							return true, raftadmission.ErrStale
-						}
-						if calls == firstReply {
-							tc.invalidate(r)
-						}
-						return true, nil
-					})
-					require.ErrorContains(t, err, "invalid timestamp reservation")
-					require.Zero(t, floor)
-					require.Equal(t, firstReply, calls)
-					require.Equal(t, time.Duration(firstReply-1)*100*time.Millisecond, time.Since(start))
+			for _, initial := range []bool{false, true} {
+				t.Run(fmt.Sprintf("initial=%t", initial), func(t *testing.T) {
+					checkV4InvalidReply(t, tc.phaseD, initial, tc.invalidate)
 				})
 			}
+		})
+	}
+}
+
+func checkV4InvalidReply(t *testing.T, phaseD, initial bool, invalidate func(*pb.GetTimestampResponse)) {
+	t.Helper()
+	for _, refusal := range []error{nil, raftadmission.ErrStale, status.Error(codes.Unavailable, "lost reply")} {
+		synctest.Test(t, func(t *testing.T) {
+			state := newV4ReservationState(t, phaseD && !initial)
+			if initial && !phaseD {
+				state = kv.NewTSOStateMachine(kv.NewHLC())
+			}
+			firstReply := 1
+			if refusal != nil {
+				firstReply++
+			}
+			calls := 0
+			start := time.Now()
+			floor, err := runV4ReservationWithState(t, t.Context(), phaseD, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
+				calls++
+				if calls < firstReply {
+					return true, refusal
+				}
+				if initial {
+					marker := []byte("\x07TSOC\x01")
+					if phaseD {
+						marker = binary.BigEndian.AppendUint64([]byte("\x07TSOD\x01"), 9)
+					}
+					require.Nil(t, state.Apply(marker))
+				}
+				applyV4ReservationEnd(t, state, 11)
+				if calls == firstReply {
+					invalidate(r)
+				}
+				return true, nil
+			})
+			require.ErrorContains(t, err, "invalid timestamp reservation")
+			require.Zero(t, floor)
+			require.Equal(t, firstReply, calls)
+			require.Equal(t, time.Duration(firstReply-1)*100*time.Millisecond, time.Since(start))
 		})
 	}
 }
