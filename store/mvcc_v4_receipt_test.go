@@ -42,6 +42,30 @@ func TestV4SelectsMappedItemReceiptByPrimary(t *testing.T) {
 	require.ErrorIs(t, err, ErrMigrationOwnership)
 }
 
+func atLimitDynamoItemReceipt() ([]byte, []byte) {
+	primary := bytes.Repeat([]byte{'k'}, maxSnapshotKeySize)
+	copy(primary, "!ddb|item|table|1|")
+	return primary, DynamoItemReceiptKey(primary)
+}
+
+func TestV4TransferAcceptsMaximumSizeItemReceipt(t *testing.T) {
+	t.Parallel()
+	primary, receipt := atLimitDynamoItemReceipt()
+	require.Len(t, receipt, len(primary)+dynamoItemReceiptKeyEnvelope)
+	transfer := &MigrationV4Transfer{job: &v4Staging{v4AliasProjection: &v4AliasProjection{}}}
+	event := &v4.Event{RawKey: receipt, OriginalTS: 10, Kind: v4.Value, Payload: []byte("receipt")}
+	key, body, err := transfer.rowRecord(event)
+	require.NoError(t, err)
+	require.True(t, bytes.HasPrefix(key, transfer.generationKey('o')))
+	record, err := decodeGenerationRow(body, receipt, true, event.OriginalTS)
+	require.NoError(t, err)
+	require.Equal(t, event.Payload, record.Value)
+
+	event.RawKey = bytes.Repeat([]byte{'x'}, len(receipt))
+	_, _, err = transfer.rowRecord(event)
+	require.ErrorIs(t, err, errV4Stream)
+}
+
 func checkUnmappedAttemptReceipt(t *testing.T, prefix string) {
 	t.Helper()
 	const timestamp = 10

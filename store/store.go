@@ -18,8 +18,9 @@ var txnInternalKeyPrefix = []byte("!txn|")
 // Attempt receipts are committed metadata. V5 retains the physical item
 // primary so protected exports can verify receipt ownership.
 const (
-	TxnAttemptReceiptPrefix = "!txn|meta|attempt|"
-	DynamoItemReceiptPrefix = "!txn|meta|ddb-item|"
+	TxnAttemptReceiptPrefix      = "!txn|meta|attempt|"
+	DynamoItemReceiptPrefix      = "!txn|meta|ddb-item|"
+	dynamoItemReceiptKeyEnvelope = 51 // receipt namespace prefix plus a SHA-256 digest
 )
 
 // DynamoItemReceiptKey binds a V5 receipt to its physical item primary.

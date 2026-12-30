@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bootjp/elastickv/adapter"
+	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
@@ -349,10 +350,28 @@ func TestDynamoReceiptLearnerAdvertisesBeforeEnrollment(t *testing.T) {
 	c.waitReceiptCapability(learner)
 	ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2EWaitTimeout)
 	defer cancel()
+	c.checkV4OnlyLearnerRejected(ctx, leader, learner.id)
 	added, err := c.nodes[leader].admin.AddLearner(ctx, &pb.RaftAdminAddLearnerRequest{Id: learner.id, Address: learner.raftAddr, PreviousIndex: c.status(leader).GetConfigurationIndex()})
 	require.NoError(t, err)
 	c.waitApplied(1, added.GetIndex())
 	c.drain()
+}
+
+func (c *receiptCluster) checkV4OnlyLearnerRejected(ctx context.Context, leader int, id string) {
+	c.t.Helper()
+	legacy := startDistributionTestServer(c.t, adapter.NewDistributionServer(distribution.NewEngine(), nil))
+	require.NoError(c.t, adapter.ProbeTxnAttemptCapabilityPeerWithDial(ctx, legacy))
+	before := c.status(leader)
+	require.NotNil(c.t, before)
+	_, err := c.nodes[leader].admin.AddLearner(ctx, &pb.RaftAdminAddLearnerRequest{
+		Id: id, Address: legacy, PreviousIndex: before.GetConfigurationIndex(),
+	})
+	require.ErrorContains(c.t, err, kv.ErrDynamoReceiptInactive.Error())
+	after := c.status(leader)
+	require.NotNil(c.t, after)
+	require.Equal(c.t, before.GetConfigurationIndex(), after.GetConfigurationIndex())
+	require.Equal(c.t, before.GetNumPeers(), after.GetNumPeers())
+	require.False(c.t, after.GetPendingConfChange())
 }
 
 func TestDynamoReceiptRestartRecertifiesWithOptionDisabled(t *testing.T) {
