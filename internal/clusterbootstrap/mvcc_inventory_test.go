@@ -595,6 +595,21 @@ func TestMVCCInventoryHistoryBlockers(t *testing.T) {
 	}
 }
 
+func TestMVCCInventoryRequiresReceiptForRebasedHistoryWithoutOriginFile(t *testing.T) {
+	report := MVCCInventory{
+		WAL: &etcd.OfflineMVCCWAL{Commit: 8, SnapshotIndex: 7, ConfigurationIndex: 2},
+		FSM: &store.OfflineMVCCInventory{AppliedIndex: 8, ConfigurationIndex: 2, History: &store.OfflineMVCCHistory{Rebased: true}},
+	}
+	report.checkFSM()
+	require.Equal(t, []string{"verify_external_receipt"}, report.Blockers)
+
+	report.Blockers = nil
+	report.FSM.History.Rebased = false
+	report.snapshotEvidence = &store.OfflineMVCCSnapshotEvidence{Rebased: true}
+	report.checkFSM()
+	require.Equal(t, []string{"verify_external_receipt"}, report.Blockers)
+}
+
 func TestMVCCInventoryConfigurationCut(t *testing.T) {
 	for _, index := range []uint64{1, 2} {
 		r := MVCCInventory{WAL: &etcd.OfflineMVCCWAL{Commit: 2, ConfigurationIndex: 1}, FSM: &store.OfflineMVCCInventory{AppliedIndex: 2, ConfigurationIndex: index, History: &store.OfflineMVCCHistory{}}}

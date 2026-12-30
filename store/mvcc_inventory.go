@@ -282,6 +282,7 @@ func InspectMVCCSnapshotRange(ctx context.Context, input io.Reader, minimum, ind
 }
 
 type OfflineMVCCSnapshotEvidence struct {
+	Rebased              bool
 	Activation           *OfflineMVCCActivation
 	ConfigurationMembers []uint64
 	ConfigurationIndex   uint64
@@ -338,7 +339,7 @@ type inventorySnapshotRows struct {
 	reclamations                                       []mvccReclamationState
 	reclaimedAnchors                                   map[string]uint64
 	minRetained, pendingRetained                       uint64
-	encrypted, protection                              bool
+	encrypted, protection, rebased                     bool
 	v4                                                 inventorySnapshotV4Capacity
 }
 
@@ -378,6 +379,7 @@ func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, mi
 		return nil, err
 	}
 	return &OfflineMVCCSnapshotEvidence{
+		Rebased:              rows.rebased,
 		Activation:           offlineInventoryActivation(rows.activation),
 		ConfigurationMembers: rows.configuration.Members,
 		ConfigurationIndex:   rows.configuration.Index,
@@ -492,6 +494,7 @@ func (r *inventorySnapshotRows) visitSnapshotMetadata(key, value []byte, encrypt
 		if !validMVCCRebasedLogicalRulesValue(value) {
 			return errors.New("invalid rebased MVCC logical-rules marker")
 		}
+		r.rebased = true
 	case isMigrationMetadataKey(raw):
 		_, err = snapshotMigrationMetadataSize(raw, value)
 	default:

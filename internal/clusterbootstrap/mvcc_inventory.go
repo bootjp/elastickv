@@ -438,10 +438,15 @@ func (r *MVCCInventory) checkFSM() {
 	if r.FSM.Replay == "pending" {
 		r.block("pending_publication")
 	}
-	if r.FSM.Activation != nil {
+	if r.hasExternalRestoreEvidence() {
 		r.block("verify_external_receipt")
 	}
 	r.checkHistory(r.FSM.History)
+}
+
+func (r *MVCCInventory) hasExternalRestoreEvidence() bool {
+	return r.FSM.Activation != nil || (r.FSM.History != nil && r.FSM.History.Rebased) ||
+		(r.snapshotEvidence != nil && r.snapshotEvidence.Rebased)
 }
 
 func (r *MVCCInventory) checkHistory(h *store.OfflineMVCCHistory) {

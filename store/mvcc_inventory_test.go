@@ -721,9 +721,10 @@ func TestMVCCInventorySnapshotValidatesRebasedLogicalRulesMarker(t *testing.T) {
 	key := st.keys.meta(mvccRebasedLogicalRulesKey)
 	for _, value := range []byte{1, 2} {
 		require.NoError(t, st.db.Set(key, encodeValue([]byte{value}, false, 0, encStateCleartext), pebble.Sync))
-		_, err := InspectMVCCSnapshot(t.Context(), bytes.NewReader(inventorySnapshotBytes(t, st)), 4)
+		_, evidence, err := InspectMVCCSnapshotEvidence(t.Context(), bytes.NewReader(inventorySnapshotBytes(t, st)), 4, 4, false)
 		if value == 1 {
 			require.NoError(t, err)
+			require.True(t, evidence.Rebased)
 		} else {
 			require.ErrorContains(t, err, "invalid rebased MVCC logical-rules marker")
 		}

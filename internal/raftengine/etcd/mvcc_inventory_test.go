@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -384,6 +385,29 @@ func TestMVCCInventoryRejectsPeerCacheAheadOfCommit(t *testing.T) {
 			require.Nil(t, report)
 		})
 	}
+}
+
+func TestMVCCInventoryRejectsAddressDriftBeyondLocalPeer(t *testing.T) {
+	wal := []Peer{
+		{NodeID: 7, ID: "n7", Address: "127.0.0.1:7007", Suffrage: SuffrageVoter},
+		{NodeID: 8, ID: "n8", Address: "127.0.0.1:7008", Suffrage: SuffrageVoter},
+	}
+	cache := slices.Clone(wal)
+	cache[0].Address = "127.0.0.1:17007"
+	local := OpenConfig{NodeID: 7, LocalID: "n7", LocalAddress: cache[0].Address}
+	resolved, err := snapshotPeersWithLocalAddress(&local, wal)
+	require.NoError(t, err)
+	require.True(t, sameWALSnapshotPeerInventory(&local, cache, resolved))
+	require.True(t, matchingInventoryPeers(cache, wal))
+
+	cache[1].Address = "127.0.0.1:17008"
+	for _, peer := range cache {
+		cfg := OpenConfig{NodeID: peer.NodeID, LocalID: peer.ID, LocalAddress: peer.Address}
+		resolved, err := snapshotPeersWithLocalAddress(&cfg, wal)
+		require.NoError(t, err)
+		require.False(t, sameWALSnapshotPeerInventory(&cfg, cache, resolved))
+	}
+	require.False(t, matchingInventoryPeers(cache, wal))
 }
 
 func TestMVCCInventoryComparesWALSnapshotPeerIdentities(t *testing.T) {

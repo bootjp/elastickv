@@ -185,27 +185,31 @@ func validateInventoryPeerCache(dir string, image *baselineWALImage, snapshot *r
 		if cache.Index < cut {
 			return nil
 		}
-		if !matchingInventoryPeerIdentities(cache.Peers, peers) {
-			return errors.Wrap(errClusterMismatch, "peer cache identities disagree with the selected WAL snapshot")
+		if !matchingInventoryPeers(cache.Peers, peers) {
+			return errors.Wrap(errClusterMismatch, "peer cache disagrees with the selected WAL snapshot")
 		}
 	}
 	return validateOpenPeers(*snapshot, cache.Peers, cache, true)
 }
 
-// A configured local address can override persisted endpoint information.
-// The logical peer ID, numeric ID, and suffrage must still agree.
-func matchingInventoryPeerIdentities(cache, peers []Peer) bool {
+// Native startup can override only the configured local endpoint. An offline
+// copy has no configured local ID, so at most one address may differ.
+func matchingInventoryPeers(cache, peers []Peer) bool {
 	byNode := makeSnapshotPeerMap(peers)
 	if len(cache) != len(byNode) {
 		return false
 	}
+	addressDifferences := 0
 	for _, peer := range cache {
 		want, exists := byNode[peer.NodeID]
 		if !exists || peer.ID != want.ID || peer.Suffrage != want.Suffrage {
 			return false
 		}
+		if peer.Address != want.Address {
+			addressDifferences++
+		}
 	}
-	return true
+	return addressDifferences <= 1
 }
 
 func inspectInventoryGeneration(ctx context.Context, dir string, image *baselineWALImage, classify func(io.Reader, uint64, bool) (string, error)) (*OfflineMVCCWAL, error) {
