@@ -663,7 +663,7 @@ func (r *RedisServer) sismember(conn redcon.Conn, cmd redcon.Command) {
 	}
 	key := cmd.Args[1]
 	member := cmd.Args[2]
-	readTS, err := r.snapshotReadTS(r.handlerContext(conn))
+	readTS, err := r.leasedSnapshotReadTS(r.handlerContext(conn), cmd.Args[1])
 	if err != nil {
 		writeRedisError(conn, err)
 		return
@@ -742,7 +742,7 @@ func (r *RedisServer) smembers(conn redcon.Conn, cmd redcon.Command) {
 	if r.proxyToLeader(conn, cmd, cmd.Args[1]) {
 		return
 	}
-	readTS, err := r.snapshotReadTS(r.handlerContext(conn))
+	readTS, err := r.leasedSnapshotReadTS(r.handlerContext(conn), cmd.Args[1])
 	if err != nil {
 		writeRedisError(conn, err)
 		return
@@ -833,7 +833,7 @@ func (r *RedisServer) pfcountCommand(conn redcon.Conn, cmd redcon.Command) {
 	ctx, cancel := context.WithTimeout(r.handlerContext(conn),
 		redisDispatchTimeout)
 	defer cancel()
-	readTS, err := r.snapshotReadTS(r.handlerContext(conn))
+	readTS, err := r.leasedSnapshotReadTS(r.handlerContext(conn), cmd.Args[1:]...)
 	if err != nil {
 		writeRedisError(conn, err)
 		return

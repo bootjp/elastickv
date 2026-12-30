@@ -95,14 +95,25 @@ func (c *redisIndexCursors) evictOldest() {
 	c.bytes -= len(oldest.start) + len(oldest.pattern)
 }
 
+// prepareScan returns true if forwarding, an error or an indexed page
+// completed the request. Legacy enumeration reuses the same lease.
+func (r *RedisServer) prepareScan(conn redcon.Conn, cursor uint64, pattern []byte, count int) bool {
+	indexed := cursor&redisIndexCursorBit != 0 || r.canStartIndexedScan(cursor, pattern)
+	if indexed && !r.coordinator.IsLeader() {
+		if r.proxyIndexedScan(conn, cursor, pattern, count) {
+			return true
+		}
+		indexed = false
+	}
+	if err := r.leaseRedisKeyspace(r.handlerContext(conn)); err != nil {
+		writeRedisError(conn, err)
+		return true
+	}
+	return indexed && r.tryIndexedScan(conn, cursor, pattern, count)
+}
+
 func (r *RedisServer) tryIndexedScan(conn redcon.Conn, cursor uint64, pattern []byte, count int) bool {
 	indexCursor := cursor&redisIndexCursorBit != 0
-	if !indexCursor && !r.canStartIndexedScan(cursor, pattern) {
-		return false
-	}
-	if !r.coordinator.IsLeader() {
-		return r.proxyIndexedScan(conn, cursor, pattern, count)
-	}
 	coverage := r.coveredRedisIndex()
 	if coverage == nil && !indexCursor {
 		return false
