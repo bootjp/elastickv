@@ -307,6 +307,13 @@ func TestMVCCInventoryParentTraversal(t *testing.T) {
 		require.Nil(t, report.FSM)
 	}
 	require.Empty(t, InspectStoppedMVCC(t.Context(), child+suffix).Blockers)
+
+	grandchild := filepath.Join(child, "grandchild")
+	require.NoError(t, os.Mkdir(grandchild, 0o700))
+	t.Chdir(grandchild)
+	report := InspectStoppedMVCC(t.Context(), "../../"+filepath.Base(dir))
+	require.Empty(t, report.Blockers)
+	require.NotNil(t, report.WAL)
 }
 
 func TestMVCCInventoryRejectsUnsafeCopies(t *testing.T) {
@@ -696,6 +703,58 @@ func writeInventoryNamespaceFixture(t *testing.T, path string, epoch, applied ui
 	require.NoError(t, err)
 	header := binary.BigEndian.AppendUint64([]byte("EKVTHLC1"), 1)
 	return append(header, payload.Bytes()...)
+}
+
+func TestMVCCInventoryReportsSnapshotReclamationMismatch(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	applier := testutil.RequireType[store.RaftEntryApplier](t, st)
+	activator := testutil.RequireType[store.MVCCActivationStore](t, st)
+	history := testutil.RequireType[store.MVCCHistoryRetainer](t, st)
+	reclaimer := testutil.RequireType[store.MVCCHistoryReclaimer](t, st)
+	readiness := testutil.RequireType[store.MigrationTargetReadinessRaftWriter](t, st)
+	key := []byte("key")
+	require.NoError(t, st.DeleteAt(ctx, key, 10))
+	require.NoError(t, applier.ApplyRaftEntry(ctx, 8, func(tx context.Context) error {
+		return activator.StageMVCCActivation(tx, store.MVCCActivation{Group: 7, Index: 8, Term: 3,
+			ConfigurationIndex: 1, Lineage: [16]byte{1}, EntryDigest: [32]byte{1}})
+	}))
+	hold := store.MVCCHistoryHold{Source: store.MigrationCaptureIdentity{JobID: 4, SourceGroupID: 7,
+		Generation: 1, Index: 8, Lineage: [32]byte{1}}, ConfigurationIndex: 1, PrepareIndex: 9,
+		Start: []byte("a"), End: []byte("z")}
+	_, err = history.ApplyMVCCHistoryHold(ctx, 9, hold, store.MVCCHistoryPrepare)
+	require.NoError(t, err)
+	hold.Floor = 10
+	_, err = history.ApplyMVCCHistoryHold(ctx, 10, hold, store.MVCCHistoryConfirm)
+	require.NoError(t, err)
+	require.NoError(t, readiness.ApplyTargetStagedReadinessAt(ctx, store.TargetStagedReadinessState{
+		JobID: 4, MigrationJobID: 4, Armed: true, SourceReadFence: true, SourceWriteFence: true,
+		MinWriteTSExclusive: 10, RetentionPinTS: 10, RouteStart: hold.Start, RouteEnd: hold.End,
+	}, 11))
+	reclaim := store.MVCCHistoryReclamation{Hold: hold, Key: key, AnchorTS: 10, DeleteIndex: 12,
+		AnchorDigest: store.MVCCPromotionDigest(store.MVCCVersion{Key: key, CommitTS: 10, Tombstone: true})}
+	require.NoError(t, reclaimer.BeginMVCCHistoryReclamation(ctx, reclaim))
+	_, err = reclaimer.RecheckMVCCHistoryReclamation(ctx, reclaim, 7)
+	require.NoError(t, err)
+	require.NoError(t, reclaimer.ReleaseMVCCHistoryReclamation(ctx, 13, reclaim))
+	image, err := st.Snapshot()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, image.Close()) })
+	var snapshot bytes.Buffer
+	_, err = image.WriteTo(&snapshot)
+	require.NoError(t, err)
+	_, evidence, err := store.InspectMVCCSnapshotEvidence(ctx, &snapshot, 0, 13, false)
+	require.NoError(t, err)
+
+	report := MVCCInventory{
+		WAL:              &etcd.OfflineMVCCWAL{Commit: 13, SnapshotIndex: 13},
+		FSM:              &store.OfflineMVCCInventory{AppliedIndex: 13, History: &store.OfflineMVCCHistory{}},
+		snapshotEvidence: evidence,
+	}
+	report.checkFSM()
+	require.Contains(t, report.Blockers, "snapshot_reclamation_boundary_mismatch")
 }
 
 func TestMVCCInventoryHistoricalActivation(t *testing.T) {

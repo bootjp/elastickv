@@ -253,7 +253,7 @@ func TestV4ParticipantAbortReclaimsCapacityOnce(t *testing.T) {
 	require.ErrorIs(t, CheckV4ParticipantUndecided(ctx, s, job), ErrMigrationOwnership)
 	_, err = ReadV4SourcePreparationReceipt(ctx, s, job)
 	require.ErrorIs(t, err, ErrKeyNotFound)
-	require.NoError(t, s.verifyV4IsolatedCapacity())
+	require.NoError(t, s.verifyV4IsolatedCapacity(t.Context()))
 }
 
 func TestV4GenerationQuotaRejectsInflatedRestoredReservation(t *testing.T) {

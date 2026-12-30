@@ -13,8 +13,7 @@ import (
 
 // Verification runs on an opened database or a private restore candidate.
 // The live indexed admission path only reads fixed-size budget records.
-func (s *pebbleStore) verifyV4IsolatedCapacity() error {
-	ctx := context.Background()
+func (s *pebbleStore) verifyV4IsolatedCapacity(ctx context.Context) error {
 	if err := s.verifyV4GenerationQuota(ctx); err != nil {
 		return err
 	}

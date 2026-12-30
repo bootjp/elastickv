@@ -244,6 +244,9 @@ func (s *pebbleStore) countPendingInventoryReclamations(states []mvccReclamation
 }
 
 func (s *pebbleStore) offlineMigrationPending(ctx context.Context) (bool, error) {
+	if err := s.verifyV4IsolatedCapacity(ctx); err != nil {
+		return false, err
+	}
 	if _, err := s.readMigrationOwnershipPartitions(); err != nil {
 		return false, err
 	}
@@ -291,7 +294,10 @@ func (e *OfflineMVCCSnapshotEvidence) VerifyRetainedReclamations(history *Offlin
 	if history == nil {
 		return nil
 	}
-	return verifyRetainedMVCCReclamations(history.reclamations, e.reclamations, cut)
+	if err := verifyRetainedMVCCReclamations(history.reclamations, e.reclamations, cut); err != nil {
+		return err
+	}
+	return verifyRetainedMVCCReclamations(e.reclamations, history.reclamations, cut)
 }
 
 // InspectMVCCSnapshotEvidence also returns control evidence of a verified v2 image.
@@ -550,8 +556,8 @@ func inventoryRowEncryption(key, value []byte) (bool, error) {
 		if bytes.Equal(raw, metaPendingMinRetainedTSBytes) && len(value) < timestampSize {
 			return false, errors.New("truncated pending MVCC retention marker")
 		}
-		if bytes.Equal(raw, metaMinRetainedTSBytes) && len(value) < timestampSize {
-			return false, errors.New("truncated MVCC retention marker")
+		if bytes.Equal(raw, metaMinRetainedTSBytes) && len(value) != timestampSize {
+			return false, errors.New("invalid MVCC retention marker length")
 		}
 		if !IsRaftControlMetadataKey(raw) {
 			return bytes.Equal(raw, encryptionCheckpointKey) || encryption.IsRegistryKey(raw), nil

@@ -60,12 +60,18 @@ func TestMVCCInventoryRejectsTruncatedPendingRetention(t *testing.T) {
 	require.True(t, report.History.PendingCompaction)
 }
 
-func TestMVCCInventoryRejectsTruncatedMinimumRetention(t *testing.T) {
+func TestMVCCInventoryRequiresExactMinimumRetentionLength(t *testing.T) {
 	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	require.NoError(t, st.SetDurableAppliedIndex(4))
-	require.NoError(t, st.db.Set(st.keys.meta(metaMinRetainedTSBytes), []byte{1}, pebble.Sync))
+	key := st.keys.meta(metaMinRetainedTSBytes)
+	for _, size := range []int{timestampSize - 1, timestampSize + 1} {
+		require.NoError(t, st.db.Set(key, make([]byte, size), pebble.Sync))
+		_, err := InspectOfflineMVCC(t.Context(), st.dir, st.db, 4)
+		require.ErrorContains(t, err, "invalid MVCC retention marker length")
+	}
+	require.NoError(t, st.db.Set(key, make([]byte, timestampSize), pebble.Sync))
 	_, err := InspectOfflineMVCC(t.Context(), st.dir, st.db, 4)
-	require.ErrorContains(t, err, "truncated MVCC retention marker")
+	require.NoError(t, err)
 }
 
 func TestMVCCInventoryHistoryCursor(t *testing.T) {
@@ -455,6 +461,11 @@ func TestMVCCInventorySnapshotChecksRetainedReclamationBoundaries(t *testing.T) 
 	require.NoError(t, err)
 	require.NoError(t, missing.VerifyRetainedReclamations(report.History, 11))
 	require.ErrorContains(t, missing.VerifyRetainedReclamations(report.History, 13), "omits a committed MVCC reclamation boundary")
+
+	require.NoError(t, earlier.SetDurableAppliedIndex(13))
+	withoutBoundary, err := InspectOfflineMVCC(t.Context(), earlier.dir, earlier.db, 13)
+	require.NoError(t, err)
+	require.ErrorContains(t, matching.VerifyRetainedReclamations(withoutBoundary.History, 13), "omits a committed MVCC reclamation boundary")
 }
 
 func TestMVCCInventoryMixedPhysicalKeys(t *testing.T) {
@@ -485,6 +496,19 @@ func TestMVCCInventoryInvalidControls(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+func TestMVCCInventoryRejectsMalformedCapacityLedger(t *testing.T) {
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, s.SetDurableAppliedIndex(2))
+	_, err := InspectOfflineMVCC(t.Context(), s.dir, s.db, 2)
+	require.NoError(t, err)
+
+	require.NoError(t, s.ApplyRaftEntry(t.Context(), 3, func(tx context.Context) error {
+		return stageV4Metadata(tx, s, []byte(v4IsolatedBudgetKey), []byte{1})
+	}))
+	_, err = InspectOfflineMVCC(t.Context(), s.dir, s.db, 3)
+	require.Error(t, err)
 }
 
 func TestMVCCInventoryDeclarationDigest(t *testing.T) {

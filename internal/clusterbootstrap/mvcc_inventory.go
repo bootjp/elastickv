@@ -114,8 +114,11 @@ func (r *MVCCInventory) inspectBeforeWALPublication(dir string) bool {
 func validInventoryTraversal(root string) bool {
 	start := 0
 	for part := range strings.SplitSeq(root, string(filepath.Separator)) {
-		if part == ".." && start > 0 && bootstrapOfflineCheckDirectory(root[:start]) != nil {
-			return false
+		if part == ".." && start > 0 {
+			prefix, err := filepath.Abs(root[:start])
+			if err != nil || bootstrapOfflineCheckDirectory(prefix) != nil {
+				return false
+			}
 		}
 		start += len(part) + 1
 	}
@@ -399,7 +402,8 @@ func (r *MVCCInventory) checkAppliedPosition() {
 
 func (r *MVCCInventory) checkFSM() {
 	r.checkAppliedPosition()
-	if r.snapshotEvidence != nil && r.snapshotEvidence.VerifyRetainedReclamations(r.FSM.History, r.WAL.SnapshotIndex) != nil {
+	if r.snapshotEvidence != nil && r.FSM.AppliedIndex >= r.WAL.SnapshotIndex &&
+		r.snapshotEvidence.VerifyRetainedReclamations(r.FSM.History, r.WAL.SnapshotIndex) != nil {
 		r.block("snapshot_reclamation_boundary_mismatch")
 	}
 	if r.FSM.EncryptionCheckpoint || r.FSM.EncryptedRowsOrRegistry {

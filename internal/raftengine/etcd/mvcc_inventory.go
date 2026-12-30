@@ -66,6 +66,9 @@ func InspectOfflineMVCCWAL(ctx context.Context, dir string, owner io.Closer, cla
 	if err := checkInventorySnapshotFiles(dir); err != nil {
 		return nil, err
 	}
+	if err := inspectInventoryPeers(dir); err != nil {
+		return nil, err
+	}
 	image, err := readInventoryWAL(ctx, filepath.Join(dir, walDirName))
 	if err != nil {
 		return nil, err
@@ -76,6 +79,30 @@ func InspectOfflineMVCCWAL(ctx context.Context, dir string, owner io.Closer, cla
 	}
 	_, err = verifyOfflineWALOwnership(opts, true)
 	return result, err
+}
+
+// The peer cache is optional and does not establish Raft membership.
+// If present, it must be readable by the native startup parser.
+func inspectInventoryPeers(dir string) (err error) {
+	path := peersFilePath(dir)
+	info, err := atomicdir.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return errors.Join(errors.New("invalid persisted peers file"), err)
+	}
+	file, err := atomicdir.OpenFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	defer func() { err = errors.Join(err, file.Close()) }()
+	opened, err := file.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return errors.Join(errors.New("persisted peers file changed"), err)
+	}
+	_, err = readPersistedPeers(file)
+	return err
 }
 
 func inspectInventoryGeneration(ctx context.Context, dir string, image *baselineWALImage, classify func(io.Reader, uint64, bool) (string, error)) (*OfflineMVCCWAL, error) {

@@ -261,8 +261,20 @@ func TestMVCCInventoryRejectsWALReplacementDuringClassification(t *testing.T) {
 	require.ErrorIs(t, err, ErrOfflineBaseline)
 }
 
+func TestMVCCInventoryRejectsMalformedPersistedPeers(t *testing.T) {
+	opts, _ := offlineBaselineFixture(t, true)
+	classify := func(io.Reader, uint64, bool) (string, error) { return "fixture", nil }
+	_, err := InspectOfflineMVCCWAL(t.Context(), opts.DataDir, opts.Ownership, classify)
+	require.NoError(t, err)
+
+	require.NoError(t, os.WriteFile(peersFilePath(opts.DataDir), []byte("malformed peers"), 0o600))
+	report, err := InspectOfflineMVCCWAL(t.Context(), opts.DataDir, opts.Ownership, classify)
+	require.Error(t, err)
+	require.Nil(t, report)
+}
+
 func TestMVCCInventorySnapshotMarker(t *testing.T) {
-	for _, name := range []string{"zero term", "future term", "retained log term", "route fence"} {
+	for _, name := range []string{"zero term", "future term", "retained log term", "route fence", "different valid route fence"} {
 		t.Run(name, func(t *testing.T) {
 			o, _ := offlineBaselineFixture(t, true)
 			image, err := readActiveMVCCWAL(filepath.Join(o.DataDir, walDirName), "")
@@ -284,6 +296,11 @@ func TestMVCCInventorySnapshotMarker(t *testing.T) {
 			case "route fence":
 				tag := protowire.AppendTag(nil, snapshotAddressUpdatesTag, protowire.BytesType)
 				meta.ProtoReflect().SetUnknown(protowire.AppendBytes(tag, make([]byte, snapshotAddressUpdateBytes)))
+			case "different valid route fence":
+				rewriteSnapshotAddressUpdates(meta, snapshotAddressUpdates{7: {index: 2, term: 3}})
+				updates, err := readSnapshotAddressUpdates(meta)
+				require.NoError(t, err)
+				require.Len(t, updates, 1)
 			}
 			_, err = inspectWALGeneration(t.Context(), image, snapshot, base)
 			require.Error(t, err)
