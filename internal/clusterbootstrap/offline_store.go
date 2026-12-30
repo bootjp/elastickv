@@ -311,7 +311,7 @@ func BootstrapOfflineWithData(ctx context.Context, root string, readOnly bool, a
 	}, action)
 }
 
-func withOfflinePebble(ctx context.Context, root string, opts *pebble.Options, action func(*pebble.DB) error) error {
+func withOfflinePebble(ctx context.Context, root string, opts *pebble.Options, action func(*pebble.DB) error) (retErr error) {
 	if ctx == nil || action == nil {
 		return errors.WithStack(errBootstrapOfflineStore)
 	}
@@ -336,7 +336,8 @@ func withOfflinePebble(ctx context.Context, root string, opts *pebble.Options, a
 	if err != nil {
 		return errors.Wrap(err, "open existing offline fsm.db")
 	}
-	return errors.WithStack(errors.Join(action(db), db.Close()))
+	defer func() { retErr = errors.WithStack(errors.Join(retErr, db.Close())) }()
+	return action(db)
 }
 
 func bootstrapOfflineExistingData(root string) (string, error) {

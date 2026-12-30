@@ -41,13 +41,14 @@ type OfflineMVCCWAL struct {
 	Learners           []string `json:"learners"`
 	Outgoing           []string `json:"outgoing_voters,omitempty"`
 	LearnersNext       []string `json:"learners_next,omitempty"`
+	ExternalOrigin     bool     `json:"external_origin"`
 	BoundIdentity      bool     `json:"bound_identity"`
 }
 
 // InspectOfflineMVCCWAL uses only the pinned WAL and its matching snapshot.
 // The caller retains ownership through the corresponding store inspection.
 // The native layer is intentionally unaware of FSM serialization.
-func InspectOfflineMVCCWAL(ctx context.Context, dir string, owner io.Closer, classify func(io.Reader, uint64, uint64) (string, error)) (*OfflineMVCCWAL, error) {
+func InspectOfflineMVCCWAL(ctx context.Context, dir string, owner io.Closer, classify func(io.Reader, uint64, uint64, bool) (string, error)) (*OfflineMVCCWAL, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -70,8 +71,12 @@ func InspectOfflineMVCCWAL(ctx context.Context, dir string, owner io.Closer, cla
 	return result, err
 }
 
-func inspectInventoryGeneration(ctx context.Context, dir string, image *baselineWALImage, classify func(io.Reader, uint64, uint64) (string, error)) (*OfflineMVCCWAL, error) {
+func inspectInventoryGeneration(ctx context.Context, dir string, image *baselineWALImage, classify func(io.Reader, uint64, uint64, bool) (string, error)) (*OfflineMVCCWAL, error) {
 	snapshot, err := selectInventorySnapshot(dir, image)
+	if err != nil {
+		return nil, err
+	}
+	external, err := validateInventoryOrigin(dir, snapshot)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +93,7 @@ func inspectInventoryGeneration(ctx context.Context, dir string, image *baseline
 			return errors.New("inventory snapshot classifier required")
 		}
 		var readErr error
-		format, readErr = classify(payload, inventoryMinimumApplied(image, index), index)
+		format, readErr = classify(payload, inventoryMinimumApplied(image, index), index, external)
 		return readErr
 	})
 	if err != nil {
@@ -99,6 +104,7 @@ func inspectInventoryGeneration(ctx context.Context, dir string, image *baseline
 		return nil, err
 	}
 	result.SnapshotFormat = format
+	result.ExternalOrigin = external
 	return result, nil
 }
 
@@ -132,7 +138,7 @@ func selectInventorySnapshot(dir string, image *baselineWALImage) (*raftpb.Snaps
 	if err := validateSelectedBaselineSnapshot(dir, image, selected); err != nil {
 		return nil, err
 	}
-	return selected, validateInventoryOrigin(dir, selected)
+	return selected, nil
 }
 
 func inspectWALGeneration(ctx context.Context, image *baselineWALImage, snapshot *raftpb.Snapshot, base [32]byte) (*OfflineMVCCWAL, error) {
@@ -168,19 +174,22 @@ func inspectWALGeneration(ctx context.Context, image *baselineWALImage, snapshot
 // Inventory must never replay the startup cleanup sequence. A backup
 // beside a replacement can be selected instead of the replacement on the
 // next boot. Omit the boundary even when the visible .snap is valid.
-func validateInventoryOrigin(dir string, snapshot *raftpb.Snapshot) error {
+func validateInventoryOrigin(dir string, snapshot *raftpb.Snapshot) (bool, error) {
 	if err := checkInventoryPayloads(dir, snapshot); err != nil {
-		return err
+		return false, err
 	}
 	marker, err := readExternalRestoreOrigin(dir)
 	if err != nil || marker == nil {
-		return err
+		return false, err
 	}
 	meta := snapshot.GetMetadata()
 	if !marker.Completed || meta.GetIndex() < marker.Index || meta.GetTerm() < marker.Term {
-		return ErrExternalSnapshotRestoreOrigin
+		return false, ErrExternalSnapshotRestoreOrigin
 	}
-	return validateInventoryToken(dir, snapshot, marker)
+	if err := validateInventoryToken(dir, snapshot, marker); err != nil {
+		return false, err
+	}
+	return meta.GetIndex() == marker.Index, nil
 }
 
 func validateInventoryToken(dir string, snapshot *raftpb.Snapshot, marker *externalRestoreOrigin) error {

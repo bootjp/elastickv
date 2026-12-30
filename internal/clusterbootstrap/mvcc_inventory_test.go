@@ -626,7 +626,7 @@ func TestMVCCInventoryOuterCutover(t *testing.T) {
 	v2 = binary.BigEndian.AppendUint64(v2, 1)
 	for i, hdr := range [][]byte{v1, v2} {
 		var report MVCCInventory
-		format, err := report.inspectSnapshot(t.Context(), io.MultiReader(bytes.NewReader(hdr), bytes.NewReader(image.Bytes())), 2, 2)
+		format, err := report.inspectSnapshot(t.Context(), io.MultiReader(bytes.NewReader(hdr), bytes.NewReader(image.Bytes())), 2, 2, false)
 		require.NoError(t, err)
 		require.Equal(t, "EKVPBBL2", format)
 		if i == 0 {
@@ -785,4 +785,11 @@ func TestMVCCInventorySnapshotActivationMatchesFSM(t *testing.T) {
 	require.NoError(t, os.Rename(filepath.Join(replacement, BootstrapOfflineDataPath), dbPath))
 	report = inspectInventoryCopy(t, dir)
 	require.Contains(t, report.Blockers, "snapshot_activation_mismatch")
+}
+
+func TestMVCCInventoryClosesStoreAfterInspectionPanic(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	err := withInventoryData(t.Context(), dir, func(*pebble.DB) error { panic("internal inspection failure") })
+	require.ErrorContains(t, err, "could not inspect")
+	require.NoError(t, withInventoryData(t.Context(), dir, func(*pebble.DB) error { return nil }))
 }

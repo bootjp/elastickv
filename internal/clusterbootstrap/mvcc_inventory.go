@@ -105,8 +105,8 @@ func (r *MVCCInventory) inspectLocked(ctx context.Context, dir string, owner io.
 	if !r.inspectInventoryFiles(dir) || len(r.Files.Pending) > 0 {
 		return
 	}
-	wal, err := etcd.InspectOfflineMVCCWAL(ctx, dir, owner, func(payload io.Reader, minimum, index uint64) (string, error) {
-		return r.inspectSnapshot(ctx, payload, minimum, index)
+	wal, err := etcd.InspectOfflineMVCCWAL(ctx, dir, owner, func(payload io.Reader, minimum, index uint64, external bool) (string, error) {
+		return r.inspectSnapshot(ctx, payload, minimum, index, external)
 	})
 	if errors.Is(err, store.ErrInventorySnapshotProtection) {
 		r.block("verify_protection")
@@ -279,6 +279,9 @@ func (r *MVCCInventory) checkRaft() {
 	if r.WAL.SnapshotIndex != 0 && r.WAL.SnapshotFormat != "EKVPBBL2" {
 		r.block("legacy_or_unknown_snapshot")
 	}
+	if r.WAL.ExternalOrigin {
+		r.block("verify_external_receipt")
+	}
 	if r.WAL.ConfigurationIndex == 0 {
 		r.block("configuration_epoch_unknown")
 	}
@@ -349,7 +352,7 @@ func (r *MVCCInventory) matchesConfigurationMembers() bool {
 	return true
 }
 
-func (r *MVCCInventory) inspectSnapshot(ctx context.Context, payload io.Reader, minimum, index uint64) (string, error) {
+func (r *MVCCInventory) inspectSnapshot(ctx context.Context, payload io.Reader, minimum, index uint64, external bool) (string, error) {
 	reader := bufio.NewReader(payload)
 	_, cutover, cp, readErr := kv.ReadSnapshotHeaderWithCheckpoint(reader)
 	if readErr != nil {
@@ -358,8 +361,10 @@ func (r *MVCCInventory) inspectSnapshot(ctx context.Context, payload io.Reader, 
 	if cutover != 0 || cp != (encryption.SnapshotCheckpoint{}) {
 		r.block("verify_encryption")
 	}
-	format, activation, err := store.InspectMVCCSnapshotEvidence(ctx, reader, minimum, index)
-	r.snapshotActivation = activation
+	format, activation, err := store.InspectMVCCSnapshotEvidence(ctx, reader, minimum, index, external)
+	if !external {
+		r.snapshotActivation = activation
+	}
 	return format, errors.WithStack(err)
 }
 

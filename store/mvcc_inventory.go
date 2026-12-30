@@ -262,12 +262,12 @@ func InspectMVCCSnapshot(ctx context.Context, input io.Reader, index uint64) (st
 // InspectMVCCSnapshotRange allows a lower embedded watermark only when
 // the caller established an uninterrupted tail of empty Raft entries.
 func InspectMVCCSnapshotRange(ctx context.Context, input io.Reader, minimum, index uint64) (string, error) {
-	format, _, err := InspectMVCCSnapshotEvidence(ctx, input, minimum, index)
+	format, _, err := InspectMVCCSnapshotEvidence(ctx, input, minimum, index, false)
 	return format, err
 }
 
 // InspectMVCCSnapshotEvidence also returns the activation record of a verified v2 image.
-func InspectMVCCSnapshotEvidence(ctx context.Context, input io.Reader, minimum, index uint64) (string, *OfflineMVCCActivation, error) {
+func InspectMVCCSnapshotEvidence(ctx context.Context, input io.Reader, minimum, index uint64, external bool) (string, *OfflineMVCCActivation, error) {
 	magic, watermark, err := readPebbleNativeHeader(input)
 	if err != nil {
 		return "", nil, err
@@ -276,7 +276,7 @@ func InspectMVCCSnapshotEvidence(ctx context.Context, input io.Reader, minimum, 
 	case pebbleSnapshotMagic, pebbleSSTIngestSnapshotMagic:
 		return string(magic[:]), nil, nil
 	case pebbleSnapshotV2Magic:
-		a, err := verifyInventorySnapshot(ctx, input, watermark, minimum, index)
+		a, err := verifyInventorySnapshot(ctx, input, watermark, minimum, index, external)
 		if err != nil {
 			return "", nil, err
 		}
@@ -300,7 +300,7 @@ type inventorySnapshotRows struct {
 	encrypted, protection     bool
 }
 
-func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, minimum, index uint64) (*OfflineMVCCActivation, error) {
+func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, minimum, index uint64, external bool) (*OfflineMVCCActivation, error) {
 	activation, err := raftControlKey(mvccActivationKey)
 	if err != nil {
 		return nil, err
@@ -312,7 +312,7 @@ func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, mi
 	if err := verifyBaselineBody(ctx, input, watermark, rows.visit); err != nil {
 		return nil, err
 	}
-	if !validInventoryApplied(rows.applied, minimum, index) {
+	if !external && !validInventoryApplied(rows.applied, minimum, index) {
 		return nil, errors.New("snapshot payload does not match Raft index")
 	}
 	if rows.activation.Index > rows.applied {

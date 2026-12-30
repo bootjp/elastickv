@@ -14,7 +14,16 @@ import (
 // The inventory runs in a dedicated offline process. Keep the bootstrap
 // checks but do not delegate Lock to Pebble: its Unix implementation uses
 // os.Create even for a read-only DB, truncating LOCK before checking it.
-func withInventoryData(ctx context.Context, dir string, inspect func(*pebble.DB) error) error {
+func withInventoryData(ctx context.Context, dir string, inspect func(*pebble.DB) error) (retErr error) {
+	// The read-only inspection can meet a storage-library panic during
+	// open or traversal. Leave the FSM section unverified and continue to
+	// the command's structured error report.
+	defer func() {
+		if recover() != nil {
+			retErr = errors.New("Pebble could not inspect the stopped copy")
+		}
+	}()
+
 	fs := inventoryFS{
 		BootstrapOfflineFS: BootstrapOfflineFS{FS: vfs.Default, ReadOnly: true},
 		lock:               filepath.Join(dir, BootstrapOfflineDataPath, "LOCK"),

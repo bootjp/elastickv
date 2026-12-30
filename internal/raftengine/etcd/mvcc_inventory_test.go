@@ -25,7 +25,7 @@ func TestMVCCInventoryWAL(t *testing.T) {
 		require.NoError(t, os.MkdirAll(cacheDir, 0o700))
 		saveRestartDigest(cacheDir, [32]byte{1})
 		require.FileExists(t, filepath.Join(cacheDir, restartHeaderFile))
-		read := func(r io.Reader, _, index uint64) (string, error) {
+		read := func(r io.Reader, _, index uint64, _ bool) (string, error) {
 			require.Equal(t, uint64(3), index)
 			data, err := io.ReadAll(r)
 			require.NoError(t, err)
@@ -88,7 +88,7 @@ func TestMVCCInventoryReferencedSnapshot(t *testing.T) {
 	}))
 	b, _, err := readMVCCWALRecoveryBoundary(t.Context(), o.DataDir)
 	require.NoError(t, err)
-	classify := func(r io.Reader, _, index uint64) (string, error) {
+	classify := func(r io.Reader, _, index uint64, _ bool) (string, error) {
 		// Even when the classifier only needs the prefix, the boundary
 		// must include all bytes of the referenced snapshot.
 		require.Equal(t, uint64(3), index)
@@ -117,9 +117,10 @@ func TestMVCCInventoryReferencedSnapshot(t *testing.T) {
 		raw, err := json.Marshal(marker)
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(filepath.Join(o.DataDir, externalRestoreOriginFile), raw, 0o600))
-		_, err = InspectOfflineMVCCWAL(t.Context(), o.DataDir, o.Ownership, classify)
+		report, err := InspectOfflineMVCCWAL(t.Context(), o.DataDir, o.Ownership, classify)
 		if valid {
 			require.NoError(t, err)
+			require.True(t, report.ExternalOrigin)
 		} else {
 			require.ErrorIs(t, err, ErrExternalSnapshotRestoreOrigin)
 		}
