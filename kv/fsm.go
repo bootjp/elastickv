@@ -804,7 +804,7 @@ func (f *kvFSM) applyMigrationOpcode(ctx context.Context, data []byte) (any, boo
 }
 
 // hlcLeasePayloadLen is the payload length (tag byte excluded) of an HLC lease entry.
-const hlcLeasePayloadLen = raftengine.HLCLeasePayloadSize
+const hlcLeasePayloadLen = 8 //nolint:mnd
 
 // applyHLCLease decodes a physical ceiling from data and advances the shared HLC.
 // data must be exactly 8 bytes: a big-endian int64 Unix millisecond value.
@@ -826,7 +826,7 @@ const (
 	// the HLC. The payload is 8 bytes: a big-endian int64 Unix millisecond value.
 	// These entries do not touch the MVCC store; they only advance the shared HLC
 	// physicalCeiling so the logical counter can continue to increment in memory.
-	raftEncodeHLCLease = raftengine.HLCLeaseTag
+	raftEncodeHLCLease byte = 0x02
 	// raftEncodeMigrationImport carries a target-group range-migration import
 	// batch. Every target voter applies the raw MVCC versions, import ack, and
 	// migration HLC floor before the RPC handler returns success.

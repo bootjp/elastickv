@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"time"
 
-	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 )
 
@@ -26,7 +25,7 @@ import (
 //
 // 0x17 (field 2, wire type 7) is an invalid protobuf prefix, so it cannot be
 // mistaken for a legacy bare Request or RaftCommand.
-const raftEncodeWatermarkAdvance = raftengine.ReadWatermarkAdvanceTag
+const raftEncodeWatermarkAdvance byte = 0x17
 
 const watermarkAdvancePayloadLen = 8
 

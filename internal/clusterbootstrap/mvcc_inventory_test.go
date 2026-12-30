@@ -17,10 +17,8 @@ import (
 
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
-	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/internal/testutil"
-	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/stretchr/testify/require"
@@ -150,7 +148,7 @@ func TestMVCCInventoryStoppedCopy(t *testing.T) {
 		{"inline", "EKVPBBL2", "", 2},
 		{"legacy valid outer checksum", "EKVPBBL1", "legacy_or_unknown_snapshot", 2},
 		{"unknown valid outer checksum", "UNKNOWN!", "legacy_or_unknown_snapshot", 2},
-		{"different snapshot cut", "EKVPBBL2", "invalid_raft_generation", 1},
+		{"different snapshot cut", "EKVPBBL2", "snapshot_ahead_of_fsm", 1},
 		{"ahead", "", "fsm_ahead_of_commit", 3},
 		{"behind", "", "replay_required", 1},
 	} {
@@ -232,6 +230,16 @@ func TestMVCCInventoryIgnoresUnpublishedWALPreallocation(t *testing.T) {
 	require.Empty(t, before.Blockers)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "wal", "0.tmp"), nil, 0o600))
 	require.Equal(t, before, inspectInventoryCopy(t, dir))
+}
+
+func TestMVCCInventoryKeepsCancellationInWALInspection(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	report := InspectStoppedMVCC(ctx, dir)
+	require.Contains(t, report.Blockers, "invalid_raft_generation")
+	require.Nil(t, report.WAL)
+	require.Nil(t, report.FSM)
 }
 
 func TestMVCCInventoryLearnerWALPublication(t *testing.T) {
@@ -722,7 +730,7 @@ func TestMVCCInventoryOuterCutover(t *testing.T) {
 	checkpoint = append(checkpoint, digest[:]...)
 	for i, hdr := range [][]byte{v1, v2, checkpoint} {
 		var report MVCCInventory
-		format, err := report.inspectSnapshot(t.Context(), io.MultiReader(bytes.NewReader(hdr), bytes.NewReader(image.Bytes())), 2, 2, 0, false)
+		format, err := report.inspectSnapshot(t.Context(), io.MultiReader(bytes.NewReader(hdr), bytes.NewReader(image.Bytes())), 2, false)
 		require.NoError(t, err)
 		require.Equal(t, "EKVPBBL2", format)
 		if i == 0 {
@@ -733,51 +741,43 @@ func TestMVCCInventoryOuterCutover(t *testing.T) {
 	}
 }
 
-func TestMVCCInventoryEmptySnapshotTail(t *testing.T) {
-	envelope := binary.BigEndian.AppendUint64([]byte{1}, 1)
-	lease := binary.BigEndian.AppendUint64(append(bytes.Clone(envelope), raftengine.HLCLeaseTag), 12)
-	watermark := append(bytes.Clone(envelope), kv.EncodeWatermarkAdvance(12)...)
+func TestMVCCInventoryFrozenSnapshotBeforeNativePin(t *testing.T) {
 	for _, tc := range []struct {
-		name               string
-		applied, watermark uint64
-		tail               []byte
-		retained, valid    bool
+		name     string
+		applied  uint64
+		tail     []byte
+		retained bool
 	}{
-		{"older than retained write", 1, 0, []byte{}, true, false},
-		{"trailing no-op", 2, 0, []byte{}, true, true},
-		{"received without volatile entry", 2, 0, []byte{}, false, true},
-		{"HLC lease", 2, 0, lease, true, true},
-		{"invalid HLC lease", 2, 0, lease[:len(lease)-1], true, false},
-		{"unapplied watermark", 2, 0, watermark, true, false},
-		{"already applied watermark", 2, 12, watermark, true, true},
+		{"retained no-op", 2, []byte{}, true},
+		{"retained data entry without a durable effect", 2, []byte("command"), true},
+		{"received without sender entry", 2, []byte{}, false},
+		{"embedded index ahead of cut", 4, []byte{}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testInventoryEmptySnapshotTail(t, tc.applied, tc.watermark, tc.tail, tc.retained, tc.valid)
+			testInventoryFrozenSnapshot(t, tc.applied, tc.tail, tc.retained)
 		})
 	}
 }
 
-func testInventoryEmptySnapshotTail(t *testing.T, applied, watermark uint64, tail []byte, retained, valid bool) {
+func testInventoryFrozenSnapshot(t *testing.T, applied uint64, tail []byte, retained bool) {
 	t.Helper()
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(raftbootstrap.MarkerLegacyFenced), 0o600))
 	st, err := store.NewPebbleStore(filepath.Join(dir, BootstrapOfflineDataPath))
 	require.NoError(t, err)
-	if watermark != 0 {
-		require.NoError(t, st.PutAt(t.Context(), []byte("watermark-evidence"), []byte("value"), watermark, 0))
-	}
-	require.NoError(t, testutil.RequireType[interface{ SetDurableAppliedIndex(uint64) error }](t, st).SetDurableAppliedIndex(applied))
+	index := testutil.RequireType[interface{ SetDurableAppliedIndex(uint64) error }](t, st)
+	require.NoError(t, index.SetDurableAppliedIndex(applied))
 	image, err := st.Snapshot()
 	require.NoError(t, err)
 	var body bytes.Buffer
 	_, err = image.WriteTo(&body)
 	require.NoError(t, err)
 	require.NoError(t, image.Close())
-	require.NoError(t, testutil.RequireType[interface{ SetDurableAppliedIndex(uint64) error }](t, st).SetDurableAppliedIndex(3))
+	require.NoError(t, index.SetDurableAppliedIndex(3))
 	require.NoError(t, st.Close())
 	inventoryFixtureWAL(t, dir, body.Bytes(), retained, nil, tail)
 	report := inspectInventoryCopy(t, dir)
-	if !valid {
+	if applied > 3 {
 		require.Contains(t, report.Blockers, "invalid_raft_generation")
 		require.Nil(t, report.WAL)
 		require.Nil(t, report.FSM)

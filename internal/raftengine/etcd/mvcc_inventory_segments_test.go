@@ -78,7 +78,7 @@ func TestMVCCInventoryIgnoresAbandonedSnapshotMarker(t *testing.T) {
 		require.NoError(t, w.Close())
 		owner, err := AcquireOfflineBaselineOwnership(dir)
 		require.NoError(t, err)
-		result, err := InspectOfflineMVCCWAL(t.Context(), dir, owner, func(io.Reader, uint64, uint64, uint64, bool) (string, error) {
+		result, err := InspectOfflineMVCCWAL(t.Context(), dir, owner, func(io.Reader, uint64, bool) (string, error) {
 			return "fixture", nil
 		})
 		require.NoError(t, owner.Close())
@@ -113,7 +113,7 @@ func TestMVCCInventoryReceivedSnapshotSupersedesUncommittedEntry(t *testing.T) {
 	owner, err := AcquireOfflineBaselineOwnership(dir)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, owner.Close()) }()
-	result, err := InspectOfflineMVCCWAL(t.Context(), dir, owner, func(io.Reader, uint64, uint64, uint64, bool) (string, error) {
+	result, err := InspectOfflineMVCCWAL(t.Context(), dir, owner, func(io.Reader, uint64, bool) (string, error) {
 		return "fixture", nil
 	})
 	require.NoError(t, err)
@@ -122,6 +122,18 @@ func TestMVCCInventoryReceivedSnapshotSupersedesUncommittedEntry(t *testing.T) {
 	require.Equal(t, uint64(2), result.Commit)
 	require.Equal(t, []string{"7"}, result.Voters)
 	require.Zero(t, result.ConfigurationIndex)
+}
+
+func TestMVCCInventoryRequiresNativeWALSegmentLocks(t *testing.T) {
+	dir := inventorySegmentFixture(t, 2, false, false)
+	w, err := wal.Open(zap.NewNop(), filepath.Join(dir, walDirName), &walpb.Snapshot{})
+	require.NoError(t, err)
+	_, err = AcquireOfflineMVCCInventoryOwnership(dir)
+	require.Error(t, err)
+	require.NoError(t, w.Close())
+	owner, err := AcquireOfflineMVCCInventoryOwnership(dir)
+	require.NoError(t, err)
+	require.NoError(t, owner.Close())
 }
 
 func TestMVCCInventorySegmentStart(t *testing.T) {

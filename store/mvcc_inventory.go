@@ -262,12 +262,12 @@ func InspectMVCCSnapshot(ctx context.Context, input io.Reader, index uint64) (st
 // InspectMVCCSnapshotRange allows a lower embedded watermark only when
 // the caller established an uninterrupted tail of empty Raft entries.
 func InspectMVCCSnapshotRange(ctx context.Context, input io.Reader, minimum, index uint64) (string, error) {
-	format, _, err := InspectMVCCSnapshotEvidence(ctx, input, minimum, index, 0, false)
+	format, _, err := InspectMVCCSnapshotEvidence(ctx, input, minimum, index, false)
 	return format, err
 }
 
 // InspectMVCCSnapshotEvidence also returns the activation record of a verified v2 image.
-func InspectMVCCSnapshotEvidence(ctx context.Context, input io.Reader, minimum, index, minimumWatermark uint64, external bool) (string, *OfflineMVCCActivation, error) {
+func InspectMVCCSnapshotEvidence(ctx context.Context, input io.Reader, minimum, index uint64, external bool) (string, *OfflineMVCCActivation, error) {
 	magic, watermark, err := readPebbleNativeHeader(input)
 	if err != nil {
 		return "", nil, err
@@ -276,7 +276,7 @@ func InspectMVCCSnapshotEvidence(ctx context.Context, input io.Reader, minimum, 
 	case pebbleSnapshotMagic, pebbleSSTIngestSnapshotMagic:
 		return string(magic[:]), nil, nil
 	case pebbleSnapshotV2Magic:
-		a, err := verifyInventorySnapshot(ctx, input, watermark, minimum, index, minimumWatermark, external)
+		a, err := verifyInventorySnapshot(ctx, input, watermark, minimum, index, external)
 		if err != nil {
 			return "", nil, err
 		}
@@ -298,10 +298,11 @@ type inventorySnapshotRows struct {
 	applied                            uint64
 	activation                         MVCCActivation
 	hold                               *MVCCHistoryHold
+	minRetained, pendingRetained       uint64
 	encrypted, protection              bool
 }
 
-func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, minimum, index, minimumWatermark uint64, external bool) (*OfflineMVCCActivation, error) {
+func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, minimum, index uint64, external bool) (*OfflineMVCCActivation, error) {
 	activation, err := raftControlKey(mvccActivationKey)
 	if err != nil {
 		return nil, err
@@ -318,8 +319,8 @@ func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, mi
 	if err := verifyBaselineBody(ctx, input, watermark, rows.visit); err != nil {
 		return nil, err
 	}
-	if !external && !validNativeInventoryCut(rows.applied, minimum, index, watermark, minimumWatermark) {
-		return nil, errors.New("snapshot payload does not match Raft index or watermark")
+	if !external && !validInventoryApplied(rows.applied, minimum, index) {
+		return nil, errors.New("snapshot payload does not match Raft index")
 	}
 	if err := rows.verifyAppliedMetadata(); err != nil {
 		return nil, err
@@ -337,7 +338,10 @@ func (r *inventorySnapshotRows) verifyAppliedMetadata() error {
 	if r.activation.Index > r.applied {
 		return errors.New("snapshot activation is ahead of its applied index")
 	}
-	if r.hold != nil && r.hold.PrepareIndex > r.applied {
+	if r.hold == nil {
+		return nil
+	}
+	if r.hold.PrepareIndex > r.applied || (r.hold.Floor != 0 && (r.minRetained != r.hold.Floor || r.pendingRetained != 0)) {
 		return errors.WithStack(ErrStaleMVCCHistoryHold)
 	}
 	return nil
@@ -363,6 +367,21 @@ func (r *inventorySnapshotRows) visit(raw, value []byte) error {
 	}
 	if bytes.Equal(raw, r.appliedKey) {
 		r.applied, err = baselineUint64(value)
+		return err
+	}
+	return r.visitRetentionMetadata(raw, value)
+}
+
+func (r *inventorySnapshotRows) visitRetentionMetadata(key, value []byte) error {
+	if !pebbleMemComparableKeys.isMeta(key) {
+		return nil
+	}
+	var err error
+	switch raw := pebbleMemComparableKeys.rawMetadata(key); {
+	case bytes.Equal(raw, metaMinRetainedTSBytes):
+		r.minRetained, err = baselineUint64(value)
+	case bytes.Equal(raw, metaPendingMinRetainedTSBytes):
+		r.pendingRetained, err = baselineUint64(value)
 	}
 	return err
 }
@@ -489,8 +508,8 @@ func (s *pebbleStore) inventoryRowEvidence(ctx context.Context, out *OfflineMVCC
 	return found, errors.WithStack(it.Error())
 }
 
-func validNativeInventoryCut(applied, minimum, index, watermark, minimumWatermark uint64) bool {
-	return index != 0 && applied >= minimum && applied <= index && watermark >= minimumWatermark
+func validInventoryApplied(applied, minimum, index uint64) bool {
+	return index != 0 && applied >= minimum && applied <= index
 }
 
 func validateInventoryPoint(it *pebble.Iterator) error {

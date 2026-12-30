@@ -143,7 +143,7 @@ func TestMVCCInventorySnapshot(t *testing.T) {
 	require.NoError(t, err)
 	_, err = InspectMVCCSnapshotRange(t.Context(), bytes.NewReader(original), 6, 7)
 	require.Error(t, err)
-	format, _, err = InspectMVCCSnapshotEvidence(t.Context(), bytes.NewReader(original), 42, 42, 0, true)
+	format, _, err = InspectMVCCSnapshotEvidence(t.Context(), bytes.NewReader(original), 42, 42, true)
 	require.NoError(t, err)
 	require.Equal(t, "EKVPBBL2", format)
 	damaged := bytes.Clone(original)
@@ -510,6 +510,39 @@ func TestMVCCInventorySnapshotHistoryHold(t *testing.T) {
 			require.Equal(t, "EKVPBBL2", format)
 		}
 	}
+}
+
+func TestMVCCInventorySnapshotChecksConfirmedHistoryFloor(t *testing.T) {
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	ctx := t.Context()
+	hold := prepareTestHistoryHold(t, st)
+	hold.Floor = 2
+	_, err := st.ApplyMVCCHistoryHold(ctx, 13, hold, MVCCHistoryConfirm)
+	require.NoError(t, err)
+	snapshotFormat := func() (string, error) {
+		t.Helper()
+		image, err := st.Snapshot()
+		require.NoError(t, err)
+		var body bytes.Buffer
+		_, err = image.WriteTo(&body)
+		require.NoError(t, err)
+		require.NoError(t, image.Close())
+		return InspectMVCCSnapshot(ctx, &body, 13)
+	}
+	format, err := snapshotFormat()
+	require.NoError(t, err)
+	require.Equal(t, "EKVPBBL2", format)
+
+	floorKey := st.keys.meta(metaMinRetainedTSBytes)
+	require.NoError(t, st.db.Set(floorKey, binary.LittleEndian.AppendUint64(nil, 3), pebble.Sync))
+	_, err = snapshotFormat()
+	require.ErrorIs(t, err, ErrStaleMVCCHistoryHold)
+
+	require.NoError(t, st.db.Set(floorKey, binary.LittleEndian.AppendUint64(nil, 2), pebble.Sync))
+	pendingKey := st.keys.meta(metaPendingMinRetainedTSBytes)
+	require.NoError(t, st.db.Set(pendingKey, binary.LittleEndian.AppendUint64(nil, 3), pebble.Sync))
+	_, err = snapshotFormat()
+	require.ErrorIs(t, err, ErrStaleMVCCHistoryHold)
 }
 
 func TestMVCCInventorySnapshotActivation(t *testing.T) {

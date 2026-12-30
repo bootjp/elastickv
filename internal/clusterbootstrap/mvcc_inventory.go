@@ -134,8 +134,8 @@ func (r *MVCCInventory) inspectLocked(ctx context.Context, dir string, owner io.
 	if !r.inspectInventoryFiles(dir) || len(r.Files.Pending) > 0 {
 		return
 	}
-	wal, err := etcd.InspectOfflineMVCCWAL(ctx, dir, owner, func(payload io.Reader, minimum, index, watermark uint64, external bool) (string, error) {
-		return r.inspectSnapshot(ctx, payload, minimum, index, watermark, external)
+	wal, err := etcd.InspectOfflineMVCCWAL(ctx, dir, owner, func(payload io.Reader, index uint64, external bool) (string, error) {
+		return r.inspectSnapshot(ctx, payload, index, external)
 	})
 	if errors.Is(err, store.ErrInventorySnapshotProtection) {
 		r.block("verify_protection")
@@ -428,7 +428,7 @@ func (r *MVCCInventory) matchesConfigurationMembers() bool {
 	return true
 }
 
-func (r *MVCCInventory) inspectSnapshot(ctx context.Context, payload io.Reader, minimum, index, watermark uint64, external bool) (string, error) {
+func (r *MVCCInventory) inspectSnapshot(ctx context.Context, payload io.Reader, index uint64, external bool) (string, error) {
 	reader := bufio.NewReader(payload)
 	_, cutover, cp, readErr := kv.ReadSnapshotHeaderWithCheckpoint(reader)
 	if readErr != nil {
@@ -437,7 +437,9 @@ func (r *MVCCInventory) inspectSnapshot(ctx context.Context, payload io.Reader, 
 	if cutover != 0 || cp != (encryption.SnapshotCheckpoint{}) {
 		r.block("verify_encryption")
 	}
-	format, activation, err := store.InspectMVCCSnapshotEvidence(ctx, reader, minimum, index, watermark, external)
+	// Native restore accepts an earlier frozen FSM index and pins it to
+	// the Raft snapshot cut. The receiver WAL cannot prove sender effects.
+	format, activation, err := store.InspectMVCCSnapshotEvidence(ctx, reader, 0, index, external)
 	if !external && format == "EKVPBBL2" && err == nil {
 		r.snapshotNativeV2 = true
 		r.snapshotActivation = activation
