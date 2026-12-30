@@ -2127,20 +2127,24 @@ func (tc v4ReservationExit) check(t *testing.T, phaseD bool) {
 
 func TestV4ReservationParentEndsDuringLaterAttempt(t *testing.T) {
 	lost := status.Error(codes.Unavailable, "initial disconnect")
-	refused := raftadmission.ErrStale
+	stale, closed := raftadmission.ErrStale, raftadmission.ErrClosed
 	second := status.Error(codes.Unavailable, "another disconnect")
 	for _, tc := range []struct {
 		name     string
 		attempts []error
+		want     []error
 	}{
-		{"retry after refusal", []error{lost, refused}},
-		{"retry after another disconnect", []error{lost, refused, second}},
+		{"retry after refusal", []error{lost, stale}, []error{lost, stale}},
+		{"retry after another disconnect", []error{lost, stale, second}, []error{lost, stale, second}},
+		{"latest refusal is closed", []error{lost, stale, closed, second}, []error{lost, closed, second}},
+		{"latest refusal is stale", []error{lost, closed, second, stale}, []error{lost, stale}},
+		{"refused before disconnect", []error{closed, lost, stale, second}, []error{lost, stale, second}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, phaseD := range []bool{false, true} {
 				for _, explicit := range []bool{false, true} {
 					synctest.Test(t, func(t *testing.T) {
-						checkV4LaterAttemptExit(t, phaseD, explicit, tc.attempts)
+						checkV4LaterAttemptExit(t, phaseD, explicit, tc.attempts, tc.want)
 					})
 				}
 			}
@@ -2148,7 +2152,7 @@ func TestV4ReservationParentEndsDuringLaterAttempt(t *testing.T) {
 	}
 }
 
-func checkV4LaterAttemptExit(t *testing.T, phaseD, explicit bool, attempts []error) {
+func checkV4LaterAttemptExit(t *testing.T, phaseD, explicit bool, attempts, causes []error) {
 	t.Helper()
 	start := time.Now()
 	until := time.Duration(len(attempts))*100*time.Millisecond + 25*time.Millisecond
@@ -2172,7 +2176,7 @@ func checkV4LaterAttemptExit(t *testing.T, phaseD, explicit bool, attempts []err
 	require.Equal(t, len(attempts)+1, calls)
 	require.Zero(t, floor)
 	require.ErrorIs(t, err, want)
-	for _, cause := range attempts {
+	for _, cause := range causes {
 		require.ErrorIs(t, err, cause)
 	}
 }
@@ -2270,13 +2274,18 @@ func TestV4ReservationPendingAttemptDeadline(t *testing.T) {
 func TestV4ReservationRefreshesAppliedWindow(t *testing.T) {
 	const proposal = "reserve dedicated TSO window: tso commit allocation floor: kv: dynamic wrapped propose: "
 	native := proposal + raftengine.ErrNativeAdmissionDenied.Error() + ": "
+	both := []bool{false, true}
 	for _, tc := range []struct {
 		name    string
 		refusal error
+		phases  []bool
 	}{
-		{"stale admission", raftadmission.ErrStale},
-		{"native refusal before append", status.Error(codes.Canceled, native+context.Canceled.Error())},
-		{"transfer before append", status.Error(codes.Unavailable, proposal+"etcd raft leadership transfer is in progress")},
+		{"stale admission", raftadmission.ErrStale, both},
+		{"closed admission", raftadmission.ErrClosed, both},
+		{"native refusal before append", status.Error(codes.Canceled, native+context.Canceled.Error()), both},
+		// Ordinary cutover stops on a timeout. Only Phase D can retry.
+		{"native timeout before append", status.Error(codes.DeadlineExceeded, native+context.DeadlineExceeded.Error()), []bool{true}},
+		{"transfer before append", status.Error(codes.Unavailable, proposal+"etcd raft leadership transfer is in progress"), both},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, wire := range v4ReservationRefusalForms(tc.refusal) {
@@ -2284,7 +2293,7 @@ func TestV4ReservationRefreshesAppliedWindow(t *testing.T) {
 				// for a local refusal. A later advance during backoff
 				// after a definite refusal is an independent window.
 				checkV4LostProposal(t, wire)
-				for _, phaseD := range []bool{false, true} {
+				for _, phaseD := range tc.phases {
 					for _, fresh := range []bool{false, true} {
 						synctest.Test(t, func(t *testing.T) {
 							checkV4ReservationAfterRefusal(t, wire, phaseD, fresh)
