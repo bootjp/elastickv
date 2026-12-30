@@ -109,3 +109,41 @@ func TestDynamoItemRejectLocalBatch(t *testing.T) {
 		require.Zero(t, p.calls.Load())
 	}
 }
+
+func TestDynamoItemIndexedDelete(t *testing.T) {
+	ctx := t.Context()
+	f := dynamoReceiptFixture(t)
+	activateItemTestFSM(t, f)
+	key := []byte(DynamoItemPrefix + "table|2|a")
+	index := []byte(DynamoGSIPrefix + "table|2|idx|a")
+	seed := itemReceiptRequest(key, 10, 20, 0, "v")
+	seed.Mutations = append(seed.Mutations, &pb.Mutation{Op: pb.Op_PUT, Key: index, Value: key})
+	require.NoError(t, applyItemAttempt(t, f, seed))
+	req := itemReceiptRequest(key, 21, 30, 0, "")
+	req.Mutations[1] = &pb.Mutation{Op: pb.Op_DEL, Key: key}
+	req.Mutations = append(req.Mutations, &pb.Mutation{Op: pb.Op_DEL, Key: index})
+	data, err := marshalDynamoItemFrame(req)
+	require.NoError(t, err)
+	decoded, err := DecodeDynamoItemRaftPayload(data)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(req, decoded))
+	require.NoError(t, applyItemAttempt(t, f, decoded))
+	for _, k := range [][]byte{key, index} {
+		_, err = f.store.GetAt(ctx, k, 20)
+		require.NoError(t, err)
+		_, err = f.store.GetAt(ctx, k, 30)
+		require.ErrorIs(t, err, store.ErrKeyNotFound)
+		ts, found, err := f.store.LatestCommitTS(ctx, k)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, uint64(30), ts)
+	}
+	meta, err := DecodeTxnMeta(req.Mutations[0].Value)
+	require.NoError(t, err)
+	match, err := txnReceiptAtKey(ctx, f.store, meta.AttemptID, 30, meta.attemptReceiptKey())
+	require.NoError(t, err)
+	require.True(t, match)
+	req.Mutations[2].Key = []byte(DynamoGSIPrefix + "table|3|idx|a")
+	_, err = marshalDynamoItemFrame(req)
+	require.ErrorIs(t, err, ErrInvalidRequest)
+}
