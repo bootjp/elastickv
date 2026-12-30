@@ -14,6 +14,13 @@ import (
 
 func TestDynamoItemSplitLeaderStampsAndAppliesReceipt(t *testing.T) {
 	t.Parallel()
+	t.Run("unchanged", func(t *testing.T) { checkSplitItemSeal(t, false) })
+	t.Run("conflict", func(t *testing.T) { checkSplitItemSeal(t, true) })
+}
+
+func checkSplitItemSeal(t *testing.T, conflict bool) {
+	t.Helper()
+	seal := []byte(DynamoSealPrefix + "table|1|seal")
 	ctx := t.Context()
 	key := []byte(DynamoItemPrefix + "table|1|item")
 	routes := distribution.NewEngine()
@@ -45,9 +52,21 @@ func TestDynamoItemSplitLeaderStampsAndAppliesReceipt(t *testing.T) {
 	c := NewShardedCoordinator(routes, groups, 2, NewHLC(), NewShardStore(routes, groups))
 	require.False(t, c.IsLeader())
 	require.True(t, c.IsLeaderForKey(key))
-	req := &OperationGroup[OP]{IsTxn: true, StartTS: 10, TxnAttemptID: []byte("original-attempt"), DynamoItemReceipt: true, PrimaryKey: key,
+	req := &OperationGroup[OP]{IsTxn: true, StartTS: 10, TxnAttemptID: []byte("original-attempt"), DynamoItemReceipt: true, PrimaryKey: key, ReadKeys: [][]byte{seal},
 		Elems: []*Elem[OP]{{Op: Put, Key: key, Value: []byte("value")}}}
+	if conflict {
+		require.NoError(t, st.PutAt(ctx, seal, []byte("new"), 15, 0))
+	}
 	resp, err := DispatchWithLeaderIssuedCommitTS(ctx, c, req)
+	if conflict {
+		require.ErrorIs(t, err, store.ErrWriteConflict)
+		for _, k := range [][]byte{key, TxnMeta{PrimaryKey: key, DynamoItemReceipt: true}.attemptReceiptKey()} {
+			_, present, readErr := st.LatestCommitTS(ctx, k)
+			require.NoError(t, readErr)
+			require.False(t, present)
+		}
+		return
+	}
 	require.NoError(t, err)
 	require.Greater(t, resp.CommitTS, req.StartTS)
 	require.Empty(t, otherEngine.proposedPayloads())
@@ -55,6 +74,7 @@ func TestDynamoItemSplitLeaderStampsAndAppliesReceipt(t *testing.T) {
 	require.Len(t, proposals, 1)
 	frame, err := DecodeDynamoItemRaftPayload(proposals[0])
 	require.NoError(t, err)
+	require.Equal(t, [][]byte{seal}, frame.ReadKeys)
 	meta, _, err := extractTxnMeta(frame.Mutations)
 	require.NoError(t, err)
 	require.True(t, meta.DynamoItemReceipt)
@@ -66,6 +86,33 @@ func TestDynamoItemSplitLeaderStampsAndAppliesReceipt(t *testing.T) {
 	_, present, err := st.LatestCommitTS(ctx, txnAttemptReceiptKey(key))
 	require.NoError(t, err)
 	require.False(t, present, "the table receipt must not be written")
+}
+
+func TestDynamoItemRejectsCrossShardReadDependency(t *testing.T) {
+	key := []byte(DynamoItemPrefix + "table|1|item")
+	routes := distribution.NewEngine()
+	applyComposed1Snapshot(t, routes, 7, []distribution.RouteDescriptor{
+		{RouteID: 1, End: []byte("m"), GroupID: 1},
+		{RouteID: 2, Start: []byte("m"), GroupID: 2},
+	})
+	group1 := &recordingTSOEngine{state: raftengine.StateLeader}
+	group2 := &recordingTSOEngine{state: raftengine.StateLeader}
+	store1, store2 := store.NewMVCCStore(), store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, store1.Close()); require.NoError(t, store2.Close()) })
+	groups := map[uint64]*ShardGroup{
+		1: {Engine: group1, Store: store1, Txn: NewLeaderProxyWithEngine(group1)},
+		2: {Engine: group2, Store: store2, Txn: NewLeaderProxyWithEngine(group2)},
+	}
+	coord := NewShardedCoordinator(routes, groups, 1, NewHLC(), NewShardStore(routes, groups))
+	req := &OperationGroup[OP]{
+		IsTxn: true, StartTS: 10, PrimaryKey: key, ReadKeys: [][]byte{[]byte("other")},
+		TxnAttemptID: []byte("original-attempt"), DynamoItemReceipt: true,
+		Elems: []*Elem[OP]{{Op: Put, Key: key, Value: []byte("value")}},
+	}
+	_, err := DispatchWithLeaderIssuedCommitTS(t.Context(), coord, req)
+	require.ErrorIs(t, err, ErrDynamoReceiptInactive)
+	require.Empty(t, group1.proposedPayloads())
+	require.Empty(t, group2.proposedPayloads())
 }
 
 func pendingItemRequest(meta TxnMeta) *pb.Request {
@@ -152,6 +199,12 @@ func TestDynamoItemForwardedLostReplyOnlyAcceptsNewMatchingReceipt(t *testing.T)
 		check(false)
 		writeReceipt("original-attempt", 10, active)
 		writeReceipt("original-attempt", 16, !active)
+		check(false)
+		meta := TxnMeta{PrimaryKey: key, AttemptID: req.TxnAttemptID, CommitTS: 18, DynamoItemReceipt: active}
+		receipt, err := meta.AttemptReceiptMutation()
+		require.NoError(t, err)
+		receipt.Value[len(receipt.Value)-1] ^= 1
+		require.NoError(t, st.PutAt(ctx, receipt.Key, receipt.Value, 18, 0))
 		check(false)
 		writeReceipt("original-attempt", 20, active)
 		req.ObservedRouteVersion = 0

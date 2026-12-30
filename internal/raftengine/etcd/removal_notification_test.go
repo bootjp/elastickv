@@ -2,10 +2,13 @@ package etcd
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/stretchr/testify/require"
@@ -20,15 +23,26 @@ func TestRemoveServerDeliversCommitAfterPeerTeardown(t *testing.T) {
 			t.Run("stream="+stream+"/lanes="+lanes, func(t *testing.T) {
 				t.Setenv(sendStreamEnabledEnvVar, stream)
 				t.Setenv(dispatcherLanesEnvVar, lanes)
-				testRemovalCommitAfterPeerTeardown(t)
+				testRemovalCommitAfterPeerTeardown(t, 0)
 			})
 		}
 	}
 }
 
-func testRemovalCommitAfterPeerTeardown(t *testing.T) {
+func TestDynamoReceiptRemovalCommit(t *testing.T) {
+	testRemovalCommitAfterPeerTeardown(t, 7)
+}
+
+func testRemovalCommitAfterPeerTeardown(t *testing.T, group uint64) {
 	t.Helper()
 	nodes, peers := newTransportTestNodes(t, 2)
+	if group != 0 {
+		for _, node := range nodes {
+			node.receiptGroup = group
+			marker := raftbootstrap.WithFeatureMarker("etcd\n", raftbootstrap.RequiredFeatures{DynamoReceipts: true})
+			require.NoError(t, os.WriteFile(filepath.Join(node.dir, raftbootstrap.MarkerFile), []byte(marker), 0600))
+		}
+	}
 	startTransportTestServers(nodes, peers)
 	t.Cleanup(func() { cleanupTransportTestNodes(t, nodes) })
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

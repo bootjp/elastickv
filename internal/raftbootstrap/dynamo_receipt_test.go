@@ -1,6 +1,8 @@
 package raftbootstrap
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -126,5 +128,32 @@ func TestDynamoReceiptFenceRetrySyncsRequiredMarker(t *testing.T) {
 				require.Equal(t, "etcd+m1b+ddi1\n", string(diskBytes(t, dir, MarkerFile)))
 			}
 		})
+	}
+}
+
+func TestDynamoReceiptFencePreservesCopiedLegacyMarker(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, MarkerFile)
+	for _, tc := range []struct {
+		marker string
+		mode   os.FileMode
+		legacy bool
+	}{
+		{"etcd", 0o644, true},
+		{" ETCD \n", 0o640, true},
+		{"", 0o644, true},
+		{MarkerLegacyFenced, 0o644, true},
+		{MarkerV2, 0o644, false},
+		{"etcd+m1b+ddi1\n", 0o644, false},
+	} {
+		require.NoError(t, os.WriteFile(path, []byte(tc.marker), 0o600))
+		require.NoError(t, os.Chmod(path, tc.mode))
+		required, err := DynamoReceiptFence(dir)
+		require.False(t, required)
+		if tc.legacy {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, ErrInvalid)
+		}
 	}
 }

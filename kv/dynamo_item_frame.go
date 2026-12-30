@@ -108,7 +108,11 @@ func DecodeTxnMetaForLeaderStamp(req *pb.Request) (TxnMeta, error) {
 }
 
 func validStampCandidate(meta TxnMeta, startTS uint64) bool {
-	return pendingDynamoItemMeta(meta) || (validDynamoItemMeta(meta) && meta.CommitTS > startTS)
+	return pendingDynamoItemMeta(meta) || validStampedItem(meta, startTS)
+}
+
+func validStampedItem(meta TxnMeta, startTS uint64) bool {
+	return validDynamoItemMeta(meta) && meta.CommitTS > startTS && (meta.PrevCommitTS == 0 || meta.PrevCommitTS > startTS)
 }
 
 func validItemOps(elems []*Elem[OP]) bool {
@@ -136,7 +140,7 @@ func validDynamoItemRequest(req *pb.Request) bool {
 	}
 	header := req.Mutations[0]
 	meta, muts, err := extractTxnMeta(req.Mutations)
-	if err != nil || !meta.DynamoItemReceipt || meta.CommitTS <= req.Ts || !validDynamoHeader(header) || !bytes.Equal(header.Value, EncodeTxnMeta(meta)) {
+	if err != nil || !meta.DynamoItemReceipt || !validStampedItem(meta, req.Ts) || !validDynamoHeader(header) || !bytes.Equal(header.Value, EncodeTxnMeta(meta)) {
 		return false
 	}
 	return validItemWrites(meta.PrimaryKey, muts)
@@ -149,6 +153,23 @@ func validDynamoMutation(m *pb.Mutation) bool {
 
 func validTableMutation(m *pb.Mutation, table []byte) bool {
 	return validDynamoMutation(m) && bytes.Equal(dynamoRouteKey(m.Key), table)
+}
+
+// IsDynamoItemAttempt identifies single-item writes using either receipt format.
+func IsDynamoItemAttempt(req *pb.Request) bool {
+	if HasDynamoItemMeta(req) {
+		return true
+	}
+	if req == nil || !req.IsTxn || req.Phase != pb.Phase_NONE {
+		return false
+	}
+	meta, muts, err := extractTxnMeta(req.Mutations)
+	if err != nil || len(meta.AttemptID) != txnAttemptIDSize || len(muts) == 0 {
+		return false
+	}
+	primary := muts[0].GetKey()
+	_, valid := dynamoPhysicalGeneration(primary, dynamoItemPrefixBytes)
+	return valid && bytes.Equal(dynamoRouteKey(meta.PrimaryKey), dynamoRouteKey(primary)) && validItemWrites(primary, muts)
 }
 
 func validItemWrites(primary []byte, muts []*pb.Mutation) bool {
@@ -210,4 +231,9 @@ func (f *kvFSM) applyDynamoReceiptFrame(ctx context.Context, data []byte) any {
 		return haltErr(err)
 	}
 	return f.applyDecodedRaftData(ctx, data, []*pb.Request{req})
+}
+
+func validDynamoIndexTail(tail []byte) bool {
+	name, data, ok := bytes.Cut(tail, []byte("|"))
+	return ok && len(name) > 0 && len(data) > 0
 }

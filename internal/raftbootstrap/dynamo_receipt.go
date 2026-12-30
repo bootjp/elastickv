@@ -59,6 +59,9 @@ func ReadRequiredFeatures(dir string) (RequiredFeatures, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return RequiredFeatures{}, nil
 	}
+	if errors.Is(err, ErrInvalid) && isCopiedLegacyEngineMarker(dir) {
+		return RequiredFeatures{}, nil
+	}
 	if err != nil || !present {
 		return RequiredFeatures{}, errors.WithStack(err)
 	}
@@ -72,6 +75,21 @@ func ReadRequiredFeatures(dir string) (RequiredFeatures, error) {
 func DynamoReceiptFence(dir string) (bool, error) {
 	r, err := ReadRequiredFeatures(dir)
 	return r.DynamoReceipts, err
+}
+
+// Ordinary engine markers predate the stricter receipt fence. Preserve
+// startup of conventional copies of those markers without accepting a
+// protected or receipt-required marker in the legacy file mode.
+func isCopiedLegacyEngineMarker(dir string) bool {
+	data, present, err := readBoundedFile(dir, MarkerFile, false)
+	if err != nil || !present {
+		return false
+	}
+	// Match the ordinary engine reader's legacy spelling rules. Fenced
+	// markers retain their exact spelling, and extensions are never legacy.
+	raw := string(data)
+	plain := strings.TrimSpace(raw)
+	return raw == MarkerLegacyFenced || plain == "" || strings.EqualFold(plain, "etcd")
 }
 
 func (s *Store) RequireDynamoReceipts(expected *Intent) error {

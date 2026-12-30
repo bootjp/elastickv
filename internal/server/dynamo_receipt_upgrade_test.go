@@ -15,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bootjp/elastickv/adapter"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/assert"
@@ -32,12 +34,14 @@ func TestDynamoReceiptRollingUpgrade(t *testing.T) {
 		t.Skip("set ELASTICKV_RECEIPT_BASELINE to a pre-activation server binary")
 	}
 	require.True(t, filepath.IsAbs(baseline))
-	c := newReceiptCluster(t)
+	c := newReceiptCluster(t, 3, 0)
 	for i := range c.nodes {
 		c.start(i, baseline, false)
 	}
 	leader := c.waitLeader()
 	c.call(leader, "CreateTable", `{"TableName":"receipt-test","AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],"KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],"BillingMode":"PAY_PER_REQUEST"}`)
+	// Allow the V4 capability round to finish before the first item.
+	time.Sleep(6 * time.Second)
 	c.put(leader, 0)
 	// Transfer to an upgraded node while both other replicas are legacy.
 	for j := 1; j <= len(c.nodes); j++ {
@@ -48,7 +52,13 @@ func TestDynamoReceiptRollingUpgrade(t *testing.T) {
 		if j == 1 {
 			c.transfer(leader, i)
 		}
-		c.put(c.waitLeader(), j)
+		owner := c.waitLeader()
+		if j == len(c.nodes) {
+			// Exercise the upgraded follower while item receipts are still off.
+			c.put((owner+1)%len(c.nodes), j)
+		} else {
+			c.put(owner, j)
+		}
 	}
 	c.drain()
 	before := c.checkReplicas(false, 0)
@@ -57,14 +67,16 @@ func TestDynamoReceiptRollingUpgrade(t *testing.T) {
 	}
 	leader = c.waitLeader()
 	// Allow a full capability retry after all voters have started. The
-	// offline check below requires actual V5 receipts for both writes.
+	// offline check below requires V5 receipts for leader and follower ingress.
 	time.Sleep(6 * time.Second)
 	c.put(leader, 4)
 	target := (leader + 1) % len(c.nodes)
 	c.transfer(leader, target)
 	c.put(target, 5)
+	// No HTTP leader map is configured. This write uses the owner RPC.
+	c.put((target+1)%len(c.nodes), 6)
 	c.drain()
-	require.Equal(t, before, c.checkReplicas(true, 2), "the pre-cut table receipt changed")
+	require.Equal(t, before, c.checkReplicas(true, 3), "the pre-cut table receipt changed")
 	c.start(0, baseline, false)
 	select {
 	case err := <-c.nodes[0].done:
@@ -86,30 +98,27 @@ type receiptProcess struct {
 }
 
 type receiptCluster struct {
-	t                *testing.T
-	dir              string
-	nodes            []receiptProcess
-	members, mapping string
+	t       *testing.T
+	dir     string
+	nodes   []receiptProcess
+	members string
 }
 
-func newReceiptCluster(t *testing.T) *receiptCluster {
+func newReceiptCluster(t *testing.T, voters, learners int) *receiptCluster {
 	t.Helper()
-	endpoints, listeners := allocateBootstrapE2EEndpoints(t, 3)
+	endpoints, listeners := allocateBootstrapE2EEndpoints(t, voters+learners)
 	closeBootstrapE2EListeners(listeners)
-	c := &receiptCluster{t: t, dir: t.TempDir(), members: bootstrapMembersArg(endpoints)}
-	var mapping []string
+	c := &receiptCluster{t: t, dir: t.TempDir(), members: bootstrapMembersArg(endpoints[:voters])}
 	for _, ep := range endpoints {
 		conn, err := grpc.NewClient(ep.raftAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = conn.Close() })
 		c.nodes = append(c.nodes, receiptProcess{bootstrapE2EEndpoint: ep, admin: pb.NewRaftAdminClient(conn)})
-		mapping = append(mapping, ep.raftAddr+"="+ep.dynamoAddr)
 	}
-	c.mapping = strings.Join(mapping, ",")
 	return c
 }
 
-func (c *receiptCluster) start(i int, baseline string, required bool) {
+func (c *receiptCluster) start(i int, baseline string, required bool, joining ...string) {
 	t, n := c.t, &c.nodes[i]
 	t.Helper()
 	binary := baseline
@@ -118,9 +127,14 @@ func (c *receiptCluster) start(i int, baseline string, required bool) {
 		binary = os.Args[0]
 		args = []string{"-test.run=^TestShutdownProcess$", "--"}
 	}
-	args = append(args, "--raftId="+n.id, "--raftDataDir="+c.dir, "--address="+n.raftAddr, "--raftBootstrapMembers="+c.members,
-		"--raftDynamoMap="+c.mapping, "--dynamoAddress="+n.dynamoAddr, "--healthAddress="+n.redisAddr,
+	args = append(args, "--raftId="+n.id, "--raftDataDir="+c.dir, "--address="+n.raftAddr,
+		"--dynamoAddress="+n.dynamoAddr, "--healthAddress="+n.redisAddr,
 		"--redisAddress=", "--s3Address=", "--sqsAddress=", "--metricsAddress=", "--pprofAddress=")
+	if len(joining) == 0 {
+		args = append(args, "--raftBootstrapMembers="+c.members)
+	} else {
+		args = append(args, "--raftJoinAsLearner", "--raftJoinMembers="+joining[0])
+	}
 	cmd := exec.CommandContext(t.Context(), binary, args...)
 	mode := "0"
 	if required {
@@ -253,8 +267,11 @@ func (c *receiptCluster) checkReplicas(required bool, count int) []*store.KVPair
 		require.NoError(c.t, err)
 		table := c.scan(db, "!txn|meta|attempt|")
 		items := c.scan(db, "!txn|meta|ddb-item|")
-		require.NoError(c.t, db.Close())
 		require.Len(c.t, table, 1)
+		if !required {
+			c.checkTableReceiptHistory(db, table[0].Key)
+		}
+		require.NoError(c.t, db.Close())
 		require.Len(c.t, items, count)
 		all := slices.Concat(table, items)
 		if first == nil {
@@ -271,4 +288,37 @@ func (c *receiptCluster) scan(db store.MVCCStore, prefix string) []*store.KVPair
 	result, err := db.ScanAt(c.t.Context(), []byte(prefix), []byte(strings.TrimSuffix(prefix, "|")+"}"), 20, math.MaxUint64)
 	require.NoError(c.t, err)
 	return result
+}
+
+func (c *receiptCluster) checkTableReceiptHistory(db store.MVCCStore, receipt []byte) {
+	c.t.Helper()
+	items := c.scan(db, "!ddb|item|")
+	require.Len(c.t, items, len(c.nodes)+1)
+	for _, item := range items {
+		ts, found, err := db.LatestCommitTS(c.t.Context(), item.Key)
+		require.NoError(c.t, err)
+		require.True(c.t, found)
+		exists, err := db.CommittedVersionAt(c.t.Context(), receipt, ts)
+		require.NoError(c.t, err)
+		require.True(c.t, exists, "missing V4 receipt at item commit %d", ts)
+	}
+}
+
+func TestDynamoReceiptLearnerAdvertisesBeforeEnrollment(t *testing.T) {
+	c := newReceiptCluster(t, 1, 1)
+	c.start(0, "", true)
+	leader := c.waitLeader()
+	learner := c.nodes[1]
+	c.start(1, "", true, c.members+","+learner.id+"="+learner.raftAddr)
+	require.EventuallyWithT(t, func(ct *assert.CollectT) {
+		ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2ERPCRequestTimeout)
+		defer cancel()
+		require.NoError(ct, adapter.ProbeDynamoReceiptPeer(ctx, learner.raftAddr, 1, raftengine.DeriveNodeID(learner.id)))
+	}, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
+	ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2EWaitTimeout)
+	defer cancel()
+	added, err := c.nodes[leader].admin.AddLearner(ctx, &pb.RaftAdminAddLearnerRequest{Id: learner.id, Address: learner.raftAddr, PreviousIndex: c.status(leader).GetConfigurationIndex()})
+	require.NoError(t, err)
+	c.waitApplied(1, added.GetIndex())
+	c.drain()
 }

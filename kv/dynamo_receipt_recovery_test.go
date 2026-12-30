@@ -143,3 +143,70 @@ func TestDynamoReceiptWALRestart(t *testing.T) {
 	}
 	require.ErrorIs(t, err, ErrDynamoReceiptInactive)
 }
+
+func TestDynamoReceiptBeforeActivation(t *testing.T) {
+	key := []byte(DynamoItemPrefix + "table|1|a")
+	frames := receiptCutFrames(t, key)
+	st, err := store.NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	f := newKVFSMWithHLC(st, NewHLC(), WithRouteHistory(nil, 1))
+	for i, frame := range frames[:2] {
+		f.SetApplyIndex(uint64(i + 1))
+		require.Nil(t, f.Apply(frame))
+	}
+	f.SetApplyIndex(3)
+	require.IsType(t, (*haltApplyResponse)(nil), f.Apply(frames[3]))
+	index, present := g17AppliedIndex(t, f.store)
+	require.True(t, present)
+	require.Equal(t, uint64(2), index)
+	ts, found, err := f.store.LatestCommitTS(t.Context(), key)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, uint64(20), ts)
+	_, found, err = f.store.LatestCommitTS(t.Context(), TxnMeta{PrimaryKey: key, DynamoItemReceipt: true}.attemptReceiptKey())
+	require.NoError(t, err)
+	require.False(t, found)
+}
+
+func TestDynamoReceiptRejectDifferentConfigurationAtApply(t *testing.T) {
+	st, err := store.NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	f := newKVFSMWithHLC(st, NewHLC(), WithRouteHistory(nil, 1))
+	frames := receiptCutFrames(t, []byte(DynamoItemPrefix+"table|1|a"))
+	for i, frame := range frames[:2] {
+		f.SetApplyIndex(uint64(i + 1))
+		require.Nil(t, f.Apply(frame))
+	}
+	f.SetApplyIndex(3)
+	marker := dynamoFormat.marker(1, raftengine.NativeConfiguration{Index: 2, Voters: []uint64{1}})
+	require.IsType(t, (*haltApplyResponse)(nil), f.Apply(marker))
+	idx, present := g17AppliedIndex(t, st)
+	require.True(t, present)
+	require.Equal(t, uint64(2), idx)
+	got, err := dynamoFormat.read(t.Context(), st, 1)
+	require.NoError(t, err)
+	require.Nil(t, got)
+}
+
+func TestDynamoReceiptPreservesUnrelatedOnlineMigration(t *testing.T) {
+	for _, sealed := range []bool{false, true} {
+		f, st := onlineRegressionFSM(t, sealed)
+		ctx := t.Context()
+		key := []byte(DynamoItemPrefix + "aaa|1|item")
+		n := raftengine.NativeConfiguration{Index: 9, Voters: []uint64{1}}
+		f.SetApplyIndex(12)
+		require.Nil(t, f.Apply(attemptMarker(1, n)))
+		f.SetApplyIndex(13)
+		require.Nil(t, f.Apply(dynamoFormat.marker(1, n)))
+		require.NoError(t, applyItemAttempt(t, f, itemReceiptRequest(key, 20, 30, 0, "value")))
+		val, err := st.GetAt(ctx, key, 30)
+		require.NoError(t, err)
+		require.Equal(t, "value", string(val))
+		session, err := store.ReadOnlineMigrationSession(ctx, st, 9)
+		require.NoError(t, err)
+		require.Empty(t, session.Invalid)
+		require.Equal(t, sealed, session.Sealed)
+	}
+}

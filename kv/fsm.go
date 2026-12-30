@@ -477,6 +477,11 @@ func (f *kvFSM) applyReplicatedFrame(ctx context.Context, data []byte) any {
 	if IsMigrationVersionIdentityActivation(data) {
 		return f.applyMigrationVersionIdentityActivation(ctx, data)
 	}
+	// Item receipts share an opcode byte with encryption controls. Classify
+	// the complete frame first so item writes use normal route capture.
+	if raftengine.IsDynamoReceiptFrame(data) {
+		return f.applyDynamoReceiptFrame(ctx, data)
+	}
 	if err := f.invalidateOnlineMigrationControl(ctx, data); err != nil {
 		if errors.Is(err, store.ErrOnlineMigrationSealed) {
 			return err
@@ -492,9 +497,6 @@ func (f *kvFSM) applyReplicatedFrame(ctx context.Context, data []byte) any {
 func (f *kvFSM) applyDataOrReservedFrame(ctx context.Context, data []byte) any {
 	if raftengine.IsTxnOwnerProtocol(data) {
 		return f.applyOwnerProtocol(ctx, data)
-	}
-	if raftengine.IsDynamoReceiptFrame(data) {
-		return f.applyDynamoReceiptFrame(ctx, data)
 	}
 	if resp, handled := f.applyReservedOpcode(ctx, data); handled {
 		return resp

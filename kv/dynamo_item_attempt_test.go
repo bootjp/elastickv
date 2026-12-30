@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"crypto/sha256"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
@@ -76,4 +77,53 @@ func activateItemTestFSM(t *testing.T, fsm *kvFSM) {
 	require.Nil(t, fsm.Apply(attemptMarker(1, n)))
 	fsm.SetApplyIndex(3)
 	require.Nil(t, fsm.Apply(dynamoFormat.marker(1, n)))
+}
+
+func TestDynamoItemReceiptGeneration(t *testing.T) {
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	fsm, ok := NewKvFSMWithHLC(st, NewHLC(), WithRouteHistory(nil, 1)).(*kvFSM)
+	require.True(t, ok)
+	activateItemTestFSM(t, fsm)
+	reader, ok := st.(store.ExactValueReader)
+	require.True(t, ok)
+	for i, suffix := range []string{"table|1|a", "table|2|a"} {
+		key := []byte(DynamoItemPrefix + suffix)
+		ts := uint64(20 + 10*i)
+		req := onePhaseReq(ts-5, ts, 0, key, []byte("v"))
+		require.NoError(t, applyItemAttempt(t, fsm, req))
+		digest := sha256.Sum256(key)
+		receipt := append([]byte(store.DynamoItemReceiptPrefix), digest[:]...)
+		raw, found, err := reader.CommittedValueAt(t.Context(), receipt, ts)
+		require.NoError(t, err)
+		require.True(t, found)
+		id := sha256.Sum256(append(key, 'v'))
+		require.Equal(t, append(id[:16:16], digest[:]...), raw)
+	}
+}
+
+func TestDynamoItemRetryAfterUnappliedAttempt(t *testing.T) {
+	f := dynamoReceiptFixture(t)
+	activateItemTestFSM(t, f)
+	key := []byte(DynamoItemPrefix + "table|1|a")
+	ctx := t.Context()
+	// The first dispatch at 30 never reached apply.
+	for _, cut := range []struct{ commit, previous uint64 }{{50, 30}, {60, 50}} {
+		req := itemReceiptRequest(key, 21, cut.commit, cut.previous, "after")
+		require.NoError(t, applyItemAttempt(t, f, req))
+		meta, err := DecodeTxnMeta(req.Mutations[0].Value)
+		require.NoError(t, err)
+		v, err := f.store.GetAt(ctx, key, 50)
+		require.NoError(t, err)
+		require.Equal(t, "after", string(v))
+		match, err := txnReceiptAtKey(ctx, f.store, meta.AttemptID, 50, meta.attemptReceiptKey())
+		require.NoError(t, err)
+		require.True(t, match)
+		for _, k := range [][]byte{key, meta.attemptReceiptKey()} {
+			ts, ok, err := f.store.LatestCommitTS(ctx, k)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, uint64(50), ts)
+		}
+	}
 }

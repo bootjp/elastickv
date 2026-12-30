@@ -35,6 +35,10 @@ prefix starts with reserved opcode 0x06 which old FSMs halt on.
   Reject duplicate writes, malformed data, other phases, nested or
   unframed V5 (including batches), and unrecognized versions. No
   conversion to V4, legacy, generation frames or 2PC after selection.
+  Before selecting a format for a new item plan, keep promoted routes
+  with an active route policy on their generation-scoped OCC path.
+  The generation frame cannot carry V5 metadata. An ordinary route in
+  the same certified group remains eligible for V5.
   Admit only on a certified configuration. Apply requires the prior
   durable group activation, never current membership or an environment
   variable. The frame and metadata select the receipt rule even when a
@@ -62,12 +66,18 @@ First roll the new binary with the option off. Old and new binaries
 interoperate using the normal transport and V4 while the rollout is
 in progress. Only after all members are upgraded, drain clients and
 restart the data group with `ELASTICKV_DYNAMODB_ITEM_RECEIPTS=1`.
+On a process hosting multiple data groups, set
+`ELASTICKV_DYNAMODB_ITEM_RECEIPT_GROUPS` to the comma-separated IDs being
+switched. Without a list the option selects every data group hosted by
+that process. Select a group only after coordinating all its members.
 Allow a maintenance window for this separate, irreversible protocol
 switch. A partial switch partitions old and required traffic. Neither
 side can progress without a majority. Finish the transition on the
-remaining nodes before resuming clients. There is no intermediate
-mode that can bridge the two networks. The dedicated timestamp group
-and groups which never opt in retain their existing transport.
+remaining nodes and wait for the item receipt activation to commit
+before resuming clients. A required-mode follower must observe the
+owner's read index before selecting a format for a new item attempt.
+The dedicated timestamp group and groups which never opt in retain
+their existing transport.
 
 Under exclusive recovery ownership, validate the directory and
 atomically extend the raft-engine marker with a required suffix before
@@ -146,7 +156,9 @@ It can acknowledge only a matching receipt newer than the read, on the
 same tracked route after a read fence. A missing or superseded receipt
 cannot prove rejection. Do not retry or replan an ambiguous forward.
 
-A certified pre-apply rejection of a first dispatch can replan. A
+An indexed apply rejection due to a lock on the first dispatch
+allows a new read and attempt. A lock error alone cannot establish
+rejection. A certified pre-apply rejection of a first dispatch can replan. A
 rejection of a retry cannot cancel an earlier ambiguous result. Only
 replan after a real OCC conflict if stable owner reads also prove
 absence (no receipt since the read, no candidate user version and
@@ -194,9 +206,13 @@ keeps its existing admission path.
 
 An unprotected restore can use the selected snapshot index as a
 conservative configuration index. A changed index invalidates both
-certificates even when the addresses are unchanged. After the first
-activation a new local item plan fails until the background worker
-has recertified the group. Keep all members reachable during recovery.
+certificates even when the addresses are unchanged. A leader must recertify
+before admitting the next item frame. A follower may have restored a
+newer snapshot while the leader retained the original index. When the
+durable V4 and V5 markers still agree on the original configuration,
+that follower may forward a fresh unstamped V5 request. Only the owner
+checks the markers against its current configuration before append.
+An unmatched pair cannot authorize this handoff. Keep all members reachable during recovery.
 Do not resume traffic while `transaction receipt activation deferred`
 continues to appear in the logs. A retry keeps its original format.
 The same check after WAL replay refuses to start a restored replica

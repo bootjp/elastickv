@@ -3,8 +3,10 @@ package etcd
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/raft/v3/raftpb"
@@ -50,6 +52,36 @@ func TestDynamoReceiptTransportVoteAndLogBarrier(t *testing.T) {
 				require.NoError(t, receiver.Close())
 			}
 		})
+	}
+}
+
+func TestDynamoReceiptTransportElectionReplyUsesVerifiedAddress(t *testing.T) {
+	const group = 7
+	endpoint := func() (string, <-chan raftpb.Message) {
+		receiver := NewGRPCTransport(nil)
+		receiver.protocol = groupProtocol{group: group, required: raftbootstrap.RequiredFeatures{DynamoReceipts: true}}
+		t.Cleanup(func() { require.NoError(t, receiver.Close()) })
+		replies := make(chan raftpb.Message, 1)
+		receiver.SetHandler(func(_ context.Context, message raftpb.Message) error {
+			replies <- message
+			return nil
+		})
+		return serveSnapshotUpgradeRPC(t, receiver.Register), replies
+	}
+	stale, staleReplies := endpoint()
+	moved, movedReplies := endpoint()
+	sender := NewGRPCTransport([]Peer{{NodeID: 2, ID: "n2", Address: stale}})
+	sender.protocol = groupProtocol{group: group, required: raftbootstrap.RequiredFeatures{DynamoReceipts: true}}
+	t.Cleanup(func() { require.NoError(t, sender.Close()) })
+	var reply raftpb.Message
+	require.NoError(t, proto.Unmarshal(peerDecoderWire(t, raftpb.MsgVoteResp, 1, 2), &reply))
+	require.NoError(t, sender.dispatchElectionReply(t.Context(), reply, moved))
+	require.Empty(t, staleReplies)
+	select {
+	case received := <-movedReplies:
+		require.True(t, proto.Equal(&reply, &received))
+	default:
+		t.Fatal("verified candidate did not receive the vote response")
 	}
 }
 
@@ -197,6 +229,38 @@ func TestTxnOwnerWireRequiresExactGroupAndMode(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+type activatedPipelineReceiptFSM struct {
+	testStateMachine
+	rejection error
+}
+
+func (f *activatedPipelineReceiptFSM) ValidateDynamoReceiptRecovery(group uint64, required bool) error {
+	if group != 7 || !required {
+		return f.rejection
+	}
+	return nil
+}
+
+func TestDynamoReceiptPipelineStartupRequiresMatchingWire(t *testing.T) {
+	for _, group := range []uint64{0, 7} {
+		e := newPipelineAdmissionFixture(t)
+		rejection := errors.New("active item receipts require matching transport")
+		e.fsm = &activatedPipelineReceiptFSM{rejection: rejection}
+		e.groupID = 7
+		e.protocol = groupProtocol{group: group, required: raftbootstrap.RequiredFeatures{DynamoReceipts: group != 0}}
+		require.NoError(t, e.queuePipelineStartup(false))
+		require.Len(t, e.storagePipeline.applyDeferred, 1)
+		task := e.storagePipeline.applyDeferred[0]
+		t.Cleanup(task.permit.Release)
+		_, err := task.work.run()
+		if group == 0 {
+			require.ErrorIs(t, err, rejection)
+		} else {
+			require.NoError(t, err)
 		}
 	}
 }

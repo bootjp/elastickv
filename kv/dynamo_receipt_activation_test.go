@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,6 +46,8 @@ func TestDynamoReceiptQuorumAndChange(t *testing.T) {
 	require.NoError(t, g.activateAttempts(ctx, ready))
 	require.ErrorIs(t, dynamoFormat.activate(ctx, g, missing), context.DeadlineExceeded)
 	assertInactive()
+	checkV4WhileItemReceiptsPending(t, ctx, g, "other", 1, 2)
+
 	n, _, ok := g.attemptCut()
 	require.True(t, ok)
 	marker := dynamoFormat.marker(gid, n)
@@ -83,6 +88,25 @@ func TestDynamoReceiptQuorumAndChange(t *testing.T) {
 	checkDynamoLearnerFences(t, ctx, g, n, data)
 }
 
+func checkV4WhileItemReceiptsPending(t *testing.T, ctx context.Context, g *ShardGroup, table string, start, commit uint64) {
+	t.Helper()
+	key := []byte(DynamoItemPrefix + table + "|1|a")
+	req := onePhaseReq(start, commit, 0, key, []byte("v4"))
+	payload, err := marshalAdmittedRaftCommand(ctx, []*pb.Request{req}, false)
+	require.NoError(t, err)
+	result, err := g.Engine.Propose(ctx, payload)
+	require.NoError(t, err)
+	require.Nil(t, result.Response)
+	meta, err := DecodeTxnMeta(req.Mutations[0].Value)
+	require.NoError(t, err)
+	value, err := g.Store.GetAt(ctx, key, commit)
+	require.NoError(t, err)
+	require.Equal(t, []byte("v4"), value)
+	found, err := txnReceiptAtKey(ctx, g.Store, meta.AttemptID, commit, meta.attemptReceiptKey())
+	require.NoError(t, err)
+	require.True(t, found)
+}
+
 func checkDynamoLearnerFences(t *testing.T, ctx context.Context, g *ShardGroup, old raftengine.NativeConfiguration, data []byte) {
 	t.Helper()
 	admin, ok := g.Engine.(interface {
@@ -102,6 +126,7 @@ func checkDynamoLearnerFences(t *testing.T, ctx context.Context, g *ShardGroup, 
 	require.False(t, active)
 	require.ErrorIs(t, err, ErrDynamoReceiptInactive, "a stale certificate does not reopen the table format")
 	require.NoError(t, g.activateAttempts(ctx, func(context.Context, string) error { return nil }))
+	checkV4WhileItemReceiptsPending(t, ctx, g, "recertification", 21, 22)
 	n, _, ok := g.attemptCut()
 	require.True(t, ok)
 	require.NotEqual(t, n.Index, old.Index)
@@ -129,4 +154,228 @@ func checkDynamoLearnerFences(t *testing.T, ctx context.Context, g *ShardGroup, 
 	require.NoError(t, err)
 	require.True(t, active)
 	require.ErrorIs(t, dynamoFormat.require(ctx, g.Store, g.attemptGroupID(), &old), ErrDynamoReceiptInactive)
+}
+
+type receiptRouteEngine struct {
+	role raftengine.State
+	raftengine.Engine
+	conf raftengine.NativeConfiguration
+}
+
+func (e *receiptRouteEngine) AppliedIndex() uint64           { return 20 }
+func (e *receiptRouteEngine) State() raftengine.State        { return e.role }
+func (*receiptRouteEngine) RequiresDynamoItemReceipts() bool { return true }
+func (*receiptRouteEngine) AttemptGroupID() uint64           { return 7 }
+func (e *receiptRouteEngine) NativeConfigurationSnapshot() (raftengine.NativeConfiguration, uint64, bool) {
+	return e.conf, 1, true
+}
+
+type receiptRouteStore struct {
+	prior []byte
+	store.MVCCStore
+	store.RaftControlMetadataStore
+	marker []byte
+}
+
+func (s *receiptRouteStore) GetAt(ctx context.Context, key []byte, ts uint64) ([]byte, error) {
+	if bytes.Equal(key, attemptControlKey) {
+		return s.prior, nil
+	}
+	if bytes.Equal(key, dynamoFormat.key) {
+		return s.marker, nil
+	}
+	return s.MVCCStore.GetAt(ctx, key, ts)
+}
+
+func checkDynamoReceiptRoute(t *testing.T, st store.MVCCStore, conf raftengine.NativeConfiguration) {
+	t.Helper()
+	meta, ok := st.(store.RaftControlMetadataStore)
+	require.True(t, ok)
+	_, _, err := store.ReadRoutePolicy(t.Context(), meta)
+	require.NoError(t, err)
+	wrapped := &receiptRouteStore{MVCCStore: st, RaftControlMetadataStore: meta, marker: dynamoFormat.marker(7, conf)}
+	g := &ShardGroup{Engine: &receiptRouteEngine{role: raftengine.StateLeader, conf: conf}, Store: wrapped}
+	key := []byte(DynamoItemPrefix + "t|1|a")
+	for _, floor := range []uint64{0, 15} {
+		routes := distribution.NewEngine()
+		applyComposed1Snapshot(t, routes, 1, []distribution.RouteDescriptor{{RouteID: 3, GroupID: 7, MinWriteTSExclusive: floor}})
+		shards := NewShardStore(routes, map[uint64]*ShardGroup{7: g})
+		wrapped.prior = attemptMarker(7, conf)
+		wrapped.marker = dynamoFormat.marker(7, conf)
+		require.NoError(t, g.CheckTxnAttempt(t.Context()))
+		active, err := shards.DynamoItemReceiptsActive(t.Context(), key)
+		require.NoError(t, err)
+		require.Equal(t, floor == 0, active, "write floor %d", floor)
+		prior := conf
+		prior.Index++
+		wrapped.marker = dynamoFormat.marker(7, prior)
+		active, err = shards.DynamoItemReceiptsActive(t.Context(), key)
+		require.False(t, active)
+		if floor == 0 {
+			require.ErrorIs(t, err, ErrDynamoReceiptInactive)
+		} else {
+			require.NoError(t, err)
+		}
+		follower := &receiptRouteEngine{role: raftengine.StateFollower, conf: prior}
+		g.Engine = follower
+		g.leaderRead = func(context.Context) (leaseReadResult, error) {
+			return leaseReadResult{appliedIndex: 20}, nil
+		}
+		wrapped.marker = dynamoFormat.marker(7, conf)
+		forward, err := shards.CanForwardDynamoItemReceipt(t.Context(), key)
+		require.NoError(t, err)
+		require.Equal(t, floor == 0, forward, "recovered follower with write floor %d", floor)
+		g.Engine = &receiptRouteEngine{role: raftengine.StateLeader, conf: conf}
+	}
+}
+
+type legacyReceiptRouteEngine struct{ *receiptRouteEngine }
+
+func (*legacyReceiptRouteEngine) RequiresDynamoItemReceipts() bool { return false }
+
+func TestDynamoReceiptDefaultOffFollowerIgnoresStaleReceiptMarker(t *testing.T) {
+	prior := raftengine.NativeConfiguration{Index: 5, Voters: []uint64{7, 8, 9}}
+	st := &receiptRouteStore{MVCCStore: store.NewMVCCStore(), prior: attemptMarker(7, prior)}
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	engine := &legacyReceiptRouteEngine{receiptRouteEngine: &receiptRouteEngine{role: raftengine.StateFollower, conf: prior}}
+	engine.conf.Index = 20
+	group := &ShardGroup{Store: st, Engine: engine, leaderRead: func(context.Context) (leaseReadResult, error) {
+		t.Fatal("a group without item receipts must use its existing follower path")
+		return leaseReadResult{}, nil
+	}}
+	routes := distribution.NewEngine()
+	applyComposed1Snapshot(t, routes, 1, []distribution.RouteDescriptor{{RouteID: 3, GroupID: 7}})
+	shards := NewShardStore(routes, map[uint64]*ShardGroup{7: group})
+	forward, err := shards.CanForwardDynamoTableReceipt(t.Context(), []byte(DynamoItemPrefix+"t|1|a"))
+	require.NoError(t, err)
+	require.False(t, forward)
+}
+
+func TestDynamoReceiptUncertifiedFollowerUsesLegacyWithoutReadFence(t *testing.T) {
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	engine := &receiptRouteEngine{role: raftengine.StateFollower}
+	group := &ShardGroup{Store: st, Engine: engine, leaderRead: func(context.Context) (leaseReadResult, error) {
+		t.Fatal("the legacy path must not wait for a second read fence")
+		return leaseReadResult{}, nil
+	}}
+	routes := distribution.NewEngine()
+	applyComposed1Snapshot(t, routes, 1, []distribution.RouteDescriptor{{RouteID: 3, GroupID: 7}})
+	shards := NewShardStore(routes, map[uint64]*ShardGroup{7: group})
+	key := []byte(DynamoItemPrefix + "t|1|a")
+	forward, err := shards.CanForwardDynamoTableReceipt(t.Context(), key)
+	require.NoError(t, err)
+	require.False(t, forward)
+}
+
+func TestDynamoReceiptFollowerSnapshotCut(t *testing.T) {
+	ctx := t.Context()
+	n := raftengine.NativeConfiguration{Index: 5, Voters: []uint64{7, 8, 9}}
+	st := &receiptRouteStore{MVCCStore: store.NewMVCCStore(), marker: dynamoFormat.marker(7, n), prior: attemptMarker(7, n)}
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	engine := &receiptRouteEngine{role: raftengine.StateFollower, conf: n}
+	engine.conf.Index = 20
+	g := &ShardGroup{Store: st, Engine: engine, leaderRead: func(context.Context) (leaseReadResult, error) {
+		return leaseReadResult{appliedIndex: 20}, nil
+	}}
+	routes := distribution.NewEngine()
+	applyComposed1Snapshot(t, routes, 1, []distribution.RouteDescriptor{{RouteID: 3, GroupID: 7}})
+	shards := NewShardStore(routes, map[uint64]*ShardGroup{7: g})
+	key := []byte(DynamoItemPrefix + "t|1|a")
+	require.ErrorIs(t, g.CheckTxnAttempt(ctx), ErrTxnAttemptInactive)
+	canKeepV4, err := shards.CanForwardDynamoTableReceipt(ctx, key)
+	require.NoError(t, err)
+	require.True(t, canKeepV4)
+
+	ok, err := shards.CanForwardDynamoItemReceipt(ctx, key)
+	require.NoError(t, err)
+	require.True(t, ok)
+	engine.role = raftengine.StateLeader
+	ok, err = shards.CanForwardDynamoItemReceipt(ctx, key)
+	require.NoError(t, err)
+	require.False(t, ok)
+	_, err = shards.DynamoItemReceiptsActive(ctx, key)
+	require.ErrorIs(t, err, ErrDynamoReceiptInactive)
+	engine.role = raftengine.StateFollower
+	st.prior = attemptMarker(7, engine.conf)
+	ok, err = shards.CanForwardDynamoItemReceipt(ctx, key)
+	require.NoError(t, err)
+	require.False(t, ok)
+}
+
+type receiptFenceEngine struct {
+	*receiptRouteEngine
+	readErr        error
+	term, proposed uint64
+}
+
+func (e *receiptFenceEngine) LinearizableRead(context.Context) (uint64, error) { return 20, e.readErr }
+func (e *receiptFenceEngine) NativeConfigurationSnapshot() (raftengine.NativeConfiguration, uint64, bool) {
+	return e.conf, e.term, true
+}
+func (e *receiptFenceEngine) ProposeIfTerm(_ context.Context, term uint64, _ []byte) (*raftengine.ProposalResult, error) {
+	e.proposed = term
+	if term != e.term {
+		return nil, raftengine.ErrStaleAdmissionTerm
+	}
+	return &raftengine.ProposalResult{}, nil
+}
+
+func TestDynamoReceiptActivationTermChange(t *testing.T) {
+	ctx := t.Context()
+	n := raftengine.NativeConfiguration{Index: 5, Voters: []uint64{7}, Members: []raftengine.NativeConfigurationMember{{ID: 7, Address: "member"}}}
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	require.NoError(t, st.PutAt(ctx, attemptControlKey, attemptMarker(7, n), 10, 0))
+	engine := &receiptFenceEngine{receiptRouteEngine: &receiptRouteEngine{role: raftengine.StateLeader, conf: n}, term: 3}
+	g := &ShardGroup{Store: st, Engine: engine}
+	err := dynamoFormat.activate(ctx, g, func(context.Context, string, uint64, uint64) error { engine.term += 2; return nil })
+	require.ErrorIs(t, err, raftengine.ErrStaleAdmissionTerm)
+	require.Equal(t, uint64(3), engine.proposed)
+	marker, err := dynamoFormat.read(ctx, st, 7)
+	require.NoError(t, err)
+	require.Nil(t, marker)
+}
+
+func TestDynamoReceiptFollowerReadFence(t *testing.T) {
+	ctx := t.Context()
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	engine := &receiptFenceEngine{receiptRouteEngine: &receiptRouteEngine{role: raftengine.StateFollower}, readErr: context.DeadlineExceeded}
+	routes := distribution.NewEngine()
+	applyComposed1Snapshot(t, routes, 1, []distribution.RouteDescriptor{{RouteID: 3, GroupID: 7}})
+	g := &ShardGroup{Store: st, Engine: engine}
+	g.leaderRead = func(context.Context) (leaseReadResult, error) { return leaseReadResult{}, context.DeadlineExceeded }
+	shards := NewShardStore(routes, map[uint64]*ShardGroup{7: g})
+	key := []byte(DynamoItemPrefix + "t|1|a")
+	req := &OperationGroup[OP]{IsTxn: true, StartTS: 10, PrimaryKey: key, DynamoItemReceipt: true, ObservedRouteVersion: EncodeObservedRouteVersion(shards.ReadFenceRouteVersion()), TxnAttemptID: []byte("original-attempt"), Elems: []*Elem[OP]{{Op: Put, Key: key, Value: []byte("ours")}}}
+	receipt, err := TxnMeta{PrimaryKey: key, AttemptID: req.TxnAttemptID, DynamoItemReceipt: true, CommitTS: 20}.AttemptReceiptMutation()
+	require.NoError(t, err)
+	require.NoError(t, st.PutAt(ctx, receipt.Key, receipt.Value, 20, 0))
+	found, err := ResolveDynamoAttempt(ctx, shards, req, nil)
+	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
+	require.False(t, found)
+	g.leaderRead = func(context.Context) (leaseReadResult, error) { return leaseReadResult{appliedIndex: 20}, nil }
+	found, err = ResolveDynamoAttempt(ctx, shards, req, nil)
+	require.NoError(t, err)
+	require.True(t, found)
+}
+
+func TestDynamoReceiptFormatWaitsForOwnerCut(t *testing.T) {
+	ctx := t.Context()
+	n := raftengine.NativeConfiguration{Index: 5, Voters: []uint64{7}}
+	st := &receiptRouteStore{MVCCStore: store.NewMVCCStore(), prior: attemptMarker(7, n)}
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	g := &ShardGroup{Store: st, Engine: &receiptRouteEngine{role: raftengine.StateFollower, conf: n}}
+	routes := distribution.NewEngine()
+	applyComposed1Snapshot(t, routes, 1, []distribution.RouteDescriptor{{RouteID: 3, GroupID: 7}})
+	shards := NewShardStore(routes, map[uint64]*ShardGroup{7: g})
+	key := []byte(DynamoItemPrefix + "t|1|a")
+	g.leaderRead = func(context.Context) (leaseReadResult, error) {
+		st.marker = dynamoFormat.marker(7, n)
+		return leaseReadResult{appliedIndex: 20}, nil
+	}
+	active, err := shards.DynamoItemReceiptsActive(ctx, key)
+	require.NoError(t, err)
+	require.True(t, active)
 }
