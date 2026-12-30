@@ -177,10 +177,15 @@ or prove exactly-once issuance when the reply shows no such advance.
 For an obsolete session hello, retry the local handshake only if the
 caller has published a newer generation. Sample the generation again
 on each attempt. Recheck the deadline after sampling because reading the
-session generation can wait for the owner lock. Sample the allocation
-after that wait so an entry applied while the lock was held stops
-a second dispatch. An interrupted call with
-an unchanged legacy allocation can still retry under the same deadline.
+session generation can wait for the owner lock. The deadline limits
+dispatch and acceptance of replies. It cannot preempt a synchronous
+owner lookup or force an RPC that ignores cancellation to return.
+Wait for the lookup to finish in the caller, including after a denial,
+and fail if the deadline has passed. Do not leave a lookup or a mutating
+RPC running in a detached goroutine. Sample the allocation after the
+lookup so an entry applied while the lock was held stops a second
+dispatch. An interrupted call with an unchanged legacy allocation
+can still retry under the same deadline.
 A stable local denial, a wire permission error and an
 unknown outcome all remain terminal, even after a successful rotation.
 

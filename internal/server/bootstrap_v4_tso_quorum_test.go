@@ -242,22 +242,18 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 	defer cancel()
 	var retries v4ReservationRetries
 	floor, err := retries.reserve(ctx, caller, leader, phaseD)
-	if ended := v4ReservationContextError(ctx); ended != nil && !errors.Is(err, ended) {
-		floor, err = 0, errors.Join(ended, err)
+	ended := v4ReservationContextError(ctx)
+	if err == nil && ended == nil {
+		return floor, nil
 	}
-	// A later refusal does not resolve an earlier disconnect. Keep its
-	// cause even when the parent ends before the next dispatch check.
-	if err != nil && retries.interrupted != nil && !errors.Is(err, retries.interrupted) {
-		return 0, errors.Join(err, retries.interrupted)
-	}
-	return floor, err
+	return 0, retries.failure(err, ended)
 }
 
 func (retries *v4ReservationRetries) reserve(ctx context.Context, caller, leader v4DedicatedTSOPeer, phaseD bool) (uint64, error) {
 	deadline, _ := ctx.Deadline()
 	for {
 		if err := v4ReservationContextError(ctx); err != nil {
-			return 0, errors.Join(err, retries.last)
+			return 0, err
 		}
 		// The RPC itself can advance the leader's applied floor. Sample
 		// it first so a replay cannot validate against its own fields.
@@ -319,22 +315,41 @@ func callV4DedicatedTimestamp(ctx, attempt context.Context, caller, leader v4Ded
 // unresolved call and its allocation floor until the reservation ends.
 type v4ReservationRetries struct {
 	last        error
+	refused     error
 	interrupted error
 	before      uint64
 }
 
 func (r *v4ReservationRetries) record(err error, applied uint64) {
-	if r.interrupted == nil && v4ReservationInterrupted(err) {
+	if !v4ReservationInterrupted(err) {
+		r.refused = err
+	} else if r.interrupted == nil {
 		r.interrupted, r.before = err, applied
 	}
 	r.last = err
+}
+
+// Keep bounded evidence regardless of where cancellation was observed:
+// before dispatch, during an RPC, rechecking the session or in backoff.
+// Another transport failure cannot supersede the last definite refusal.
+func (r v4ReservationRetries) failure(err, ended error) error {
+	causes := []error{r.interrupted}
+	if ended != nil {
+		causes = append(causes, ended, r.refused, r.last)
+	}
+	for _, cause := range causes {
+		if cause != nil && !errors.Is(err, cause) {
+			err = errors.Join(err, cause)
+		}
+	}
+	return err
 }
 
 func (r v4ReservationRetries) dispatchError(ctx context.Context, current uint64) error {
 	// Reading the session generation takes the owner lock. The caller's
 	// deadline can expire there even before cancellation is delivered.
 	if err := v4ReservationContextError(ctx); err != nil {
-		return errors.Join(err, r.last)
+		return err
 	}
 	if r.interrupted == nil || current <= r.before {
 		return nil
@@ -1445,10 +1460,14 @@ func TestV4ReservationDeadlineDuringGenerationLookup(t *testing.T) {
 		until     time.Duration
 		wantCalls int
 		refused   error
+		late      time.Duration
 	}{
-		{"initial", 20 * time.Millisecond, 0, raftadmission.ErrStale},
-		{"retry", 120 * time.Millisecond, 1, raftadmission.ErrStale},
-		{"stable denial", 20 * time.Millisecond, 1, peersession.ErrDenied},
+		{"initial", 20 * time.Millisecond, 0, raftadmission.ErrStale, 0},
+		{"retry", 120 * time.Millisecond, 1, raftadmission.ErrStale, 0},
+		{"stable denial", 20 * time.Millisecond, 1, peersession.ErrDenied, 0},
+		{"slow initial", 20 * time.Millisecond, 0, raftadmission.ErrStale, 100 * time.Millisecond},
+		{"slow retry", 120 * time.Millisecond, 1, raftadmission.ErrStale, 100 * time.Millisecond},
+		{"slow denial", 20 * time.Millisecond, 1, peersession.ErrDenied, 100 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, phaseD := range []bool{false, true} {
@@ -1461,7 +1480,7 @@ func TestV4ReservationDeadlineDuringGenerationLookup(t *testing.T) {
 					})
 					caller.sessionGeneration = func() uint64 {
 						if calls == tc.wantCalls {
-							time.Sleep(time.Until(parent.at))
+							time.Sleep(time.Until(parent.at.Add(tc.late)))
 						}
 						return 1
 					}
@@ -1469,7 +1488,7 @@ func TestV4ReservationDeadlineDuringGenerationLookup(t *testing.T) {
 					require.ErrorIs(t, err, context.DeadlineExceeded)
 					require.Equal(t, tc.wantCalls, calls)
 					require.Zero(t, floor)
-					require.Equal(t, parent.at, time.Now())
+					require.Equal(t, parent.at.Add(tc.late), time.Now())
 					if tc.wantCalls != 0 {
 						require.ErrorIs(t, err, tc.refused)
 					}
@@ -2020,6 +2039,19 @@ func TestV4ReservationChecksFirstMarkerAfterInterruption(t *testing.T) {
 	}
 }
 
+func v4ReservationParent(t *testing.T, until time.Duration, explicit bool) (context.Context, context.CancelFunc) {
+	t.Helper()
+	if !explicit {
+		return context.WithTimeout(t.Context(), until)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	timer := time.AfterFunc(until, cancel)
+	return ctx, func() {
+		timer.Stop()
+		cancel()
+	}
+}
+
 type v4ReservationExit struct {
 	name       string
 	expire     time.Duration
@@ -2054,16 +2086,11 @@ func (tc v4ReservationExit) check(t *testing.T, phaseD bool) {
 	state := newV4ReservationState(t, phaseD)
 	applyV4ReservationEnd(t, state, 10)
 	lost := status.Error(codes.Unavailable, "reservation disconnected")
-	parent, cancel := context.WithCancel(t.Context())
+	parent, cancel := v4ReservationParent(t, tc.expire, tc.cancel)
 	defer cancel()
-	expected := context.Canceled
+	expected := context.DeadlineExceeded
 	if tc.cancel {
-		time.AfterFunc(tc.expire, cancel)
-	} else {
-		var stop context.CancelFunc
-		parent, stop = context.WithTimeout(parent, tc.expire)
-		defer stop()
-		expected = context.DeadlineExceeded
+		expected = context.Canceled
 	}
 	start := time.Now()
 	calls := 0
@@ -2096,6 +2123,58 @@ func (tc v4ReservationExit) check(t *testing.T, phaseD bool) {
 	require.ErrorIs(t, err, expected)
 	require.ErrorIs(t, err, tc.refused)
 	require.ErrorIs(t, err, lost)
+}
+
+func TestV4ReservationParentEndsDuringLaterAttempt(t *testing.T) {
+	lost := status.Error(codes.Unavailable, "initial disconnect")
+	refused := raftadmission.ErrStale
+	second := status.Error(codes.Unavailable, "another disconnect")
+	for _, tc := range []struct {
+		name     string
+		attempts []error
+	}{
+		{"retry after refusal", []error{lost, refused}},
+		{"retry after another disconnect", []error{lost, refused, second}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, phaseD := range []bool{false, true} {
+				for _, explicit := range []bool{false, true} {
+					synctest.Test(t, func(t *testing.T) {
+						checkV4LaterAttemptExit(t, phaseD, explicit, tc.attempts)
+					})
+				}
+			}
+		})
+	}
+}
+
+func checkV4LaterAttemptExit(t *testing.T, phaseD, explicit bool, attempts []error) {
+	t.Helper()
+	start := time.Now()
+	until := time.Duration(len(attempts))*100*time.Millisecond + 25*time.Millisecond
+	parent, cancel := v4ReservationParent(t, until, explicit)
+	defer cancel()
+	want := context.DeadlineExceeded
+	if explicit {
+		want = context.Canceled
+	}
+	calls := 0
+	floor, err := runV4ReservationWithState(t, parent, phaseD, newV4ReservationState(t, phaseD),
+		func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
+			calls++
+			if calls <= len(attempts) {
+				return true, attempts[calls-1]
+			}
+			<-ctx.Done()
+			return true, ctx.Err()
+		})
+	require.Equal(t, until, time.Since(start))
+	require.Equal(t, len(attempts)+1, calls)
+	require.Zero(t, floor)
+	require.ErrorIs(t, err, want)
+	for _, cause := range attempts {
+		require.ErrorIs(t, err, cause)
+	}
 }
 
 func TestV4ReservationInterruptedAcrossRefusals(t *testing.T) {
