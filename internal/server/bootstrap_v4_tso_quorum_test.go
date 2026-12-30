@@ -787,12 +787,19 @@ func TestV4ReservationBeforeAppend(t *testing.T) {
 
 func checkV4LostProposal(t *testing.T, refusal error) {
 	t.Helper()
+	disconnect := status.Error(codes.Unavailable, "previous reservation disconnected")
 	for _, phaseD := range []bool{false, true} {
 		// Include a single logical tick after an existing reservation.
 		for _, window := range []struct {
-			before, end uint64
-			attempt     int
-		}{{0, 10, 1}, {10, 11, 1}, {10, 11, 2}, {10, 11, 3}} {
+			before, end  uint64
+			attempt      int
+			disconnected bool
+		}{
+			{0, 10, 1, false}, {10, 11, 1, false}, {10, 11, 2, false}, {10, 11, 3, false},
+			// A lost first call can apply inside a later failed RPC,
+			// even if another refusal intervenes. Keep both causes.
+			{10, 11, 2, true}, {10, 11, 3, true},
+		} {
 			synctest.Test(t, func(t *testing.T) {
 				state := newV4ReservationState(t, phaseD)
 				if window.before != 0 {
@@ -801,6 +808,9 @@ func checkV4LostProposal(t *testing.T, refusal error) {
 				calls := 0
 				floor, err := runV4ReservationWithState(t, t.Context(), phaseD, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
 					calls++
+					if calls == 1 && window.disconnected {
+						return true, disconnect
+					}
 					if calls < window.attempt {
 						return true, raftadmission.ErrStale
 					}
@@ -814,6 +824,9 @@ func checkV4LostProposal(t *testing.T, refusal error) {
 					return true, nil
 				})
 				require.ErrorIs(t, err, refusal)
+				if window.disconnected {
+					require.ErrorIs(t, err, disconnect)
+				}
 				require.Zero(t, floor)
 				require.Equal(t, window.attempt, calls)
 				require.Equal(t, window.end, state.AllocationFloor())
