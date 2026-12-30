@@ -321,7 +321,8 @@ func TestItemWriteDedupForwardedV5Stamp(t *testing.T) {
 	server, st, coord := newItemFormatServer(t, true)
 	coord.remote = true
 	key := []byte(kv.DynamoItemPrefix + "table|1|a")
-	req := &kv.OperationGroup[kv.OP]{IsTxn: true, StartTS: 10, Elems: []*kv.Elem[kv.OP]{{Op: kv.Put, Key: key, Value: []byte("body")}}}
+	seal := []byte(kv.DynamoSealPrefix + "table|1|seal")
+	req := &kv.OperationGroup[kv.OP]{IsTxn: true, StartTS: 10, ReadKeys: [][]byte{seal}, Elems: []*kv.Elem[kv.OP]{{Op: kv.Put, Key: key, Value: []byte("body")}}}
 	legacy, err := server.prepareItemAttempt(ctx, req, server.itemAttemptRoute())
 	require.NoError(t, err)
 	require.False(t, legacy)
@@ -353,6 +354,7 @@ func TestItemWriteDedupForwardedV5Stamp(t *testing.T) {
 	stamped, err := owner.stampTimestamps(ctx, &pb.ForwardRequest{IsTxn: true, Requests: txn.reqs})
 	require.NoError(t, err)
 	require.Equal(t, req.StartTS, txn.reqs[0].Ts)
+	require.Equal(t, [][]byte{seal}, txn.reqs[0].ReadKeys)
 	after, err := kv.DecodeTxnMeta(txn.reqs[0].Mutations[0].Value)
 	require.NoError(t, err)
 	require.True(t, after.DynamoItemReceipt)

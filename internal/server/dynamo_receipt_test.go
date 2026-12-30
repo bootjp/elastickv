@@ -195,8 +195,11 @@ func TestDynamoReceiptGroupSelection(t *testing.T) {
 		_, err := dynamoReceiptOptionForGroup("1", invalid, 7)
 		require.Error(t, err)
 	}
-	_, err := dynamoReceiptOptionForGroup("0", "7", 7)
-	require.Error(t, err)
+	for _, disabled := range []string{"0", ""} {
+		got, err := dynamoReceiptOptionForGroup(disabled, "7", 7)
+		require.NoError(t, err)
+		require.Equal(t, disabled, got)
+	}
 }
 
 func TestDynamoReceiptStartupHonorsGroupSelection(t *testing.T) {
@@ -214,5 +217,14 @@ func TestDynamoReceiptStartupHonorsGroupSelection(t *testing.T) {
 		required, err := raftbootstrap.DynamoReceiptFence(dir)
 		require.NoError(t, err)
 		require.Equal(t, group == 7, required, "group %d", group)
+
+		t.Setenv(dynamoReceiptEnv, "")
+		st, err = builder.openDataGroupFSMStore(dir, group, dataGroupMVCCStartup{owner: owner})
+		require.NoError(t, err)
+		require.NoError(t, st.Close())
+		required, err = raftbootstrap.DynamoReceiptFence(dir)
+		require.NoError(t, err)
+		require.Equal(t, group == 7, required, "group %d after restart", group)
+		t.Setenv(dynamoReceiptEnv, "1")
 	}
 }

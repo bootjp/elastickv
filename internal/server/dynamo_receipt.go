@@ -22,11 +22,11 @@ const dynamoReceiptEnv = "ELASTICKV_DYNAMODB_ITEM_RECEIPTS"
 const dynamoReceiptGroupsEnv = "ELASTICKV_DYNAMODB_ITEM_RECEIPT_GROUPS"
 
 func dynamoReceiptOptionForGroup(option, groups string, group uint64) (string, error) {
-	if groups == "" {
+	if option == "" || option == "0" || groups == "" {
 		return option, nil
 	}
 	if option != "1" {
-		return "", errors.Errorf("%s requires %s=1", dynamoReceiptGroupsEnv, dynamoReceiptEnv)
+		return "", errors.Errorf("%s must be 0 or 1", dynamoReceiptEnv)
 	}
 	enabled := false
 	for _, token := range strings.Split(groups, ",") {
