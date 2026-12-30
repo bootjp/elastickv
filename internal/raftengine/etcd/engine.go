@@ -331,9 +331,11 @@ type OpenConfig struct {
 	// docs/design/2026_06_02_implemented_idempotent_snapshot_restore.md §9 and
 	// internal/raftengine/cold_start.go for the contract.
 	ColdStartObserver raftengine.ColdStartObserver
+	PhaseObservers    raftengine.PhaseObservers
 }
 
 type Engine struct {
+	phases                    raftengine.PhaseObservers
 	protectedLearnerCandidate ProtectedLearnerCandidate
 
 	baselineStartupGuard     io.Closer
@@ -663,6 +665,7 @@ type proposalResult struct {
 }
 
 type readRequest struct {
+	phaseStart  monoclock.Instant
 	recovery    bool
 	ctx         context.Context
 	id          uint64
@@ -792,6 +795,7 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 		},
 		electionTick:            prepared.cfg.ElectionTick,
 		joinAsLearner:           prepared.cfg.JoinAsLearner,
+		phases:                  prepared.cfg.PhaseObservers,
 		storage:                 prepared.disk.Storage,
 		rawNode:                 rawNode,
 		persist:                 prepared.disk.Persist,
@@ -1159,6 +1163,9 @@ func configureLearnerWALIdentity(cfg *OpenConfig, receipt mvccWALRecoveryReceipt
 }
 
 func finishOpenPeerState(cfg OpenConfig, disk *diskState, peers []Peer, persistedPeers persistedPeers, persistedPeersOK bool) (uint64, error) {
+	if j := cfg.mvccWALJournal; j != nil {
+		j.observeReadback = cfg.PhaseObservers.WALReadback
+	}
 	if err := bindMVCCWALJournal(disk, cfg.mvccWALJournal); err != nil {
 		return 0, err
 	}
@@ -2097,6 +2104,7 @@ func (e *Engine) submitReadRequest(ctx context.Context, waitApplied, recovery bo
 		return 0, errors.WithStack(errNilEngine)
 	}
 	req := readRequest{
+		phaseStart:  monoclock.Now(),
 		recovery:    recovery,
 		ctx:         ctx,
 		id:          e.nextID(),
@@ -4929,6 +4937,9 @@ func (e *Engine) resolveReadyReads() {
 		return
 	}
 	for _, req := range e.readyReads(e.applied) {
+		if e.phases.AppliedWait != nil && (req.ctx == nil || req.ctx.Err() == nil) {
+			observeReadPhase(e.phases.AppliedWait, req.phaseStart, monoclock.Now())
+		}
 		if e.storagePipeline != nil {
 			e.storagePipeline.publishVerifiedRead(req)
 			continue
