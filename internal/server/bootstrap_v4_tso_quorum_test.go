@@ -845,11 +845,13 @@ func TestV4ReservationSessionChange(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					state := newV4ReservationState(t, phaseD)
 					generation := uint64(1)
+					start := time.Now()
 					calls := 0
 					parent, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 					defer cancel()
 					deadline, _ := parent.Deadline()
 					caller, leader := newV4ReservationPeers(t, phaseD, state, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
+						require.Equal(t, time.Duration(calls)*100*time.Millisecond, time.Since(start))
 						calls++
 						until, ok := ctx.Deadline()
 						require.True(t, ok)
@@ -1016,6 +1018,7 @@ func checkV4ReservationRefusal(t *testing.T, refusal error, phaseD, retry bool) 
 	t.Helper()
 	for _, wire := range v4ReservationRefusalForms(refusal) {
 		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
 			calls := 0
 			parent, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
@@ -1032,6 +1035,7 @@ func checkV4ReservationRefusal(t *testing.T, refusal error, phaseD, retry bool) 
 				return true, nil
 			})
 			if !retry {
+				require.Equal(t, 5*time.Second, time.Since(start))
 				require.ErrorIs(t, err, wire)
 				require.Zero(t, floor)
 				require.Equal(t, 1, calls)
@@ -1039,6 +1043,7 @@ func checkV4ReservationRefusal(t *testing.T, refusal error, phaseD, retry bool) 
 			}
 			require.NoError(t, err)
 			require.Equal(t, 2, calls)
+			require.Equal(t, 5100*time.Millisecond, time.Since(start))
 			if phaseD {
 				require.Equal(t, uint64(9), floor)
 			} else {
@@ -1158,6 +1163,8 @@ func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
 					end, ok := ctx.Deadline()
 					require.True(t, ok)
 					require.Equal(t, min(15*time.Second, time.Until(want)), time.Until(end))
+					// The fixed success time below must not mask a missing wait.
+					require.Equal(t, time.Duration(len(attempts))*(tc.inspection+100*time.Millisecond), time.Since(start))
 					if len(attempts) > 0 {
 						require.ErrorIs(t, attempts[len(attempts)-1].Err(), context.Canceled)
 					}
@@ -1173,7 +1180,7 @@ func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
 				floor := reserveV4DedicatedTimestamp(t, parent, caller, leader, tc.phaseD)
 				require.Equal(t, tc.successAt, time.Since(start))
 				require.Len(t, attempts, tc.refusals+1)
-				require.ErrorIs(t, attempts[0].Err(), context.Canceled)
+				require.ErrorIs(t, attempts[len(attempts)-1].Err(), context.Canceled)
 				require.NoError(t, parent.Err())
 				if tc.phaseD {
 					require.Equal(t, uint64(9), floor)
@@ -1696,8 +1703,12 @@ func TestV4ReservationRefreshesAppliedWindow(t *testing.T) {
 		{"transfer before append", status.Error(codes.Unavailable, proposal+"etcd raft leadership transfer is in progress")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, phaseD := range []bool{false, true} {
-				for _, wire := range v4ReservationRefusalForms(tc.refusal) {
+			for _, wire := range v4ReservationRefusalForms(tc.refusal) {
+				// During the failed call an advance is ambiguous, even
+				// for a local refusal. A later advance during backoff
+				// after a definite refusal is an independent window.
+				checkV4LostProposal(t, wire)
+				for _, phaseD := range []bool{false, true} {
 					for _, fresh := range []bool{false, true} {
 						synctest.Test(t, func(t *testing.T) {
 							checkV4ReservationAfterRefusal(t, wire, phaseD, fresh)
