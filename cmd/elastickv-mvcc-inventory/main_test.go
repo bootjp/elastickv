@@ -36,7 +36,7 @@ func TestInventoryFailureOutput(t *testing.T) {
 	require.NoError(t, json.Unmarshal(out.Bytes(), &report))
 	require.Equal(t, 1, report.Version)
 	require.NotEmpty(t, report.Blockers)
-	require.NotEmpty(t, report.External)
+	assertExternalChecks(t, report.External)
 	require.NotContains(t, out.String(), target)
 	require.NoDirExists(t, target)
 	require.NoError(t, os.Mkdir(target, 0o700))
@@ -108,7 +108,7 @@ func TestInventorySuccessOutput(t *testing.T) {
 	require.Equal(t, 1, report.Version)
 	require.Equal(t, "stopped_local_copy", report.Scope)
 	require.Empty(t, report.Blockers)
-	require.NotEmpty(t, report.ExternalChecks)
+	assertExternalChecks(t, report.ExternalChecks)
 	require.True(t, report.Files.Declared)
 	require.Equal(t, "9007199254740993", report.WAL.Term)
 	require.Equal(t, "2", report.WAL.Commit)
@@ -120,4 +120,9 @@ func TestInventorySuccessOutput(t *testing.T) {
 	require.Equal(t, []string{"7"}, report.WAL.Voters)
 	require.Equal(t, report.WAL.Commit, report.FSM.AppliedIndex)
 	require.NotNil(t, report.FSM.History)
+}
+
+func assertExternalChecks(t *testing.T, checks []string) {
+	t.Helper()
+	require.ElementsMatch(t, []string{"fleet_and_stopped_replicas", "release_interval", "retained_artifacts", "external_exports", "protection_and_nonce_ledger", "restore_drill"}, checks)
 }

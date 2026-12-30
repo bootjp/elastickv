@@ -38,6 +38,7 @@ func TestMVCCInventoryFSM(t *testing.T) {
 	require.Equal(t, uint64(3), info.Activation.Term)
 	require.Equal(t, uint64(1), info.Activation.ConfigurationIndex)
 	require.Equal(t, "01000000000000000000000000000000", info.Activation.Lineage)
+	require.Equal(t, "0200000000000000000000000000000000000000000000000000000000000000", info.Activation.EntryDigest)
 	require.True(t, info.History.Held)
 	require.False(t, info.History.HasCursor)
 	require.Equal(t, plain.FormatDigest, info.FormatDigest)

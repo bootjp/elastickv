@@ -44,8 +44,12 @@ The JSON version is 1. IDs, indexes and terms are decimal strings.
 committed WAL prefix, and `fsm` the durable Pebble state. Missing sections
 or fields are unknown. A missing activation can be normal for fresh v2
 data. A missing configuration index means its original epoch could not
-be reconstructed. Compare the committed prefix and membership across
-copies at the same cut. Physical WAL digests can differ across members.
+be reconstructed. Compare membership and committed entries at the same
+cut. Compare `committed_sha256` only for copies with the same snapshot
+position, matching `base_sha256` and equal commit index. The base includes
+WAL metadata, which can bind a specific node ID, and the selected snapshot.
+Different base or physical WAL digests across members do not by themselves
+establish divergence. Compare the logical state in the restore drill.
 
 - Exit 0 means this local inspection found no blockers. Complete every
   `external_checks` item separately, including the release interval,

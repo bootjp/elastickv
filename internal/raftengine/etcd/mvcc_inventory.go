@@ -106,6 +106,7 @@ func inspectInventoryGeneration(ctx context.Context, dir string, image *baseline
 // that order to agree with the highest WAL-backed index used by offline
 // recovery. A second filename for a valid body must not mask another cut.
 func selectInventorySnapshot(dir string, image *baselineWALImage) (*raftpb.Snapshot, error) {
+	var unmatched uint64
 	selected := &raftpb.Snapshot{}
 	err := walkBaselineSnapshots(dir, image, func(name string, candidate *raftpb.Snapshot, matches bool) error {
 		meta := candidate.GetMetadata()
@@ -113,6 +114,7 @@ func selectInventorySnapshot(dir string, image *baselineWALImage) (*raftpb.Snaps
 			return errors.New("snapshot filename and metadata disagree")
 		}
 		if !matches {
+			unmatched = max(unmatched, meta.GetIndex())
 			return nil
 		}
 		if meta.GetIndex() <= selected.GetMetadata().GetIndex() {
@@ -123,6 +125,9 @@ func selectInventorySnapshot(dir string, image *baselineWALImage) (*raftpb.Snaps
 	})
 	if err != nil {
 		return nil, err
+	}
+	if unmatched != 0 && unmatched >= selected.GetMetadata().GetIndex() {
+		return nil, ErrOfflineMVCCSnapshotPending
 	}
 	if err := validateSelectedBaselineSnapshot(dir, image, selected); err != nil {
 		return nil, err
@@ -339,7 +344,7 @@ func inventoryConfiguration(image *baselineWALImage, snapshot *raftpb.Snapshot) 
 	if err != nil {
 		return nil, 0, err
 	}
-	retained := image.entries[1] != nil || image.genesis != nil
+	retained := inventoryHasPrefix(image, meta.GetIndex())
 	tailChange := baselineTailChangesConfiguration(image, meta.GetIndex())
 	// Bootstrap can derive the epoch from the tail alone. Inventory must
 	// also check the snapshot against any complete retained history.
@@ -377,4 +382,19 @@ func inventoryIDs(ids []uint64) []string {
 		out = append(out, strconv.FormatUint(id, 10))
 	}
 	return out
+}
+
+// Receiving a snapshot can leave the old local log in place with a gap
+// before the new cut. Only a complete prefix establishes its original epoch.
+func inventoryHasPrefix(image *baselineWALImage, cut uint64) bool {
+	start := uint64(1)
+	if image.genesis != nil {
+		start = 2
+	}
+	for i := start; i <= cut; i++ {
+		if image.entries[i] == nil {
+			return false
+		}
+	}
+	return true
 }

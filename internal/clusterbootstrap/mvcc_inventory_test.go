@@ -525,3 +525,22 @@ func TestMVCCInventoryRestoreDirectory(t *testing.T) {
 	require.Contains(t, r.Blockers, "pending_publication")
 	require.Contains(t, r.Files.Pending, "restore")
 }
+
+func TestMVCCInventoryProtectedMarkerOnly(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(raftbootstrap.MarkerV2), 0o600))
+	r := inspectInventoryCopy(t, dir)
+	require.True(t, r.Files.Protected)
+	require.Contains(t, r.Blockers, "verify_protection")
+}
+
+func TestMVCCInventoryUnpublishedSnapshot(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	path := filepath.Join(dir, "snap")
+	require.NoError(t, os.MkdirAll(path, 0o700))
+	require.NoError(t, snap.New(zap.NewNop(), path).SaveSnap(&raftpb.Snapshot{
+		Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(2), Term: proto.Uint64(3), ConfState: &raftpb.ConfState{Voters: []uint64{7}}}, Data: []byte("unpublished")}))
+	r := inspectInventoryCopy(t, dir)
+	require.Contains(t, r.Blockers, "pending_publication")
+	require.Nil(t, r.WAL)
+}

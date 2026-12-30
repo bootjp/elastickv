@@ -248,6 +248,7 @@ func TestMVCCInventorySnapshotWithCommittedChange(t *testing.T) {
 		retained, conflict bool
 	}{
 		{"consistent", true, false},
+		{"received with partial prefix", true, false},
 		{"contradictory", true, true},
 		{"compacted", false, false},
 		{"duplicate compacted voter", false, true},
@@ -258,6 +259,14 @@ func TestMVCCInventorySnapshotWithCommittedChange(t *testing.T) {
 			require.NoError(t, err)
 			snapshot, err := selectBaselineSnapshot(o.DataDir, image)
 			require.NoError(t, err)
+			if tc.name == "received with partial prefix" {
+				delete(image.entries, 2)
+				delete(image.entries, 3)
+				image.entryIndexes = []uint64{1}
+				_, index, err := inventoryConfiguration(image, snapshot)
+				require.NoError(t, err)
+				require.Zero(t, index)
+			}
 			if tc.conflict {
 				voters := []uint64{9}
 				if !tc.retained {
