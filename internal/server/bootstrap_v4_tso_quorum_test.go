@@ -1941,6 +1941,41 @@ type v4CutoverAttempt struct {
 	name                     string
 	refusal                  error
 	ambiguous, markerApplied bool
+	duringBackoff            uint64
+}
+
+// A definite refusal allows another caller to commit a window during the wait.
+// Cover both a peer completing cutover and one finding the marker already active.
+func (tc v4CutoverAttempt) refuse(t *testing.T, state *kv.TSOStateMachine) error {
+	t.Helper()
+	if tc.markerApplied {
+		require.Nil(t, state.Apply([]byte("\x07TSOC\x01")))
+	}
+	if tc.duringBackoff != 0 {
+		time.AfterFunc(50*time.Millisecond, func() {
+			if !tc.markerApplied {
+				assert.Nil(t, state.Apply([]byte("\x07TSOC\x01")))
+			}
+			assert.Nil(t, state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOF\x01"), tc.duringBackoff)))
+		})
+	}
+	return tc.refusal
+}
+
+// Model the durable state independently of a stale or replayed reply.
+func (tc v4CutoverAttempt) issue(t *testing.T, state *kv.TSOStateMachine, previous, timestamp uint64) {
+	t.Helper()
+	require.Equal(t, tc.markerApplied || tc.duringBackoff != 0, state.CutoverActive())
+	require.Equal(t, max(42, tc.duringBackoff), state.AllocationFloor())
+	if !state.CutoverActive() {
+		require.Nil(t, state.Apply([]byte("\x07TSOC\x01")))
+	}
+	if previous > max(100, tc.duringBackoff) {
+		applyV4ReservationEnd(t, state, previous)
+	}
+	if timestamp > state.AllocationFloor() {
+		applyV4ReservationEnd(t, state, timestamp)
+	}
 }
 
 func TestV4ReservationCutoverDataFloor(t *testing.T) {
@@ -1948,12 +1983,14 @@ func TestV4ReservationCutoverDataFloor(t *testing.T) {
 	for _, tc := range []v4CutoverAttempt{
 		{name: "initial"},
 		{name: "refused", refusal: raftadmission.ErrStale},
+		{name: "peer completes cutover", refusal: raftadmission.ErrStale, duringBackoff: 101},
+		{name: "peer issues after marker", refusal: kv.ErrTSONotLeader, markerApplied: true, duringBackoff: 101},
 		{name: "interrupted", refusal: lost, ambiguous: true},
 		{name: "term change after marker", refusal: kv.ErrTSONotLeader, markerApplied: true},
 		{name: "disconnect after marker", refusal: status.Error(codes.Unavailable, "lost cutover"), ambiguous: true, markerApplied: true},
 	} {
 		for _, w := range []struct{ previous, timestamp uint64 }{
-			{42, 43}, {42, 101}, {99, 100}, {99, 101}, {100, 101}, {101, 102},
+			{42, 43}, {42, 101}, {99, 100}, {99, 101}, {100, 101}, {100, 102}, {101, 102},
 		} {
 			t.Run(fmt.Sprintf("%s/previous=%d/timestamp=%d", tc.name, w.previous, w.timestamp), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
@@ -1980,28 +2017,18 @@ func checkV4CutoverDataFloor(t *testing.T, tc v4CutoverAttempt, previous, timest
 		require.LessOrEqual(t, calls, want)
 		if calls < want {
 			// The term check can fail after commitCutover but before allocation.
-			if tc.markerApplied {
-				require.Nil(t, state.Apply([]byte("\x07TSOC\x01")))
-			}
-			return true, tc.refusal
+			return true, tc.refuse(t, state)
 		}
-		require.Equal(t, tc.markerApplied, state.CutoverActive())
-		require.Equal(t, uint64(42), state.AllocationFloor())
-		if !tc.markerApplied {
-			require.Nil(t, state.Apply([]byte("\x07TSOC\x01")))
-		}
-		if previous > 100 {
-			applyV4ReservationEnd(t, state, previous)
-		}
+		tc.issue(t, state, previous, timestamp)
 		r.PreviousAllocationFloor, r.Timestamp = previous, timestamp
-		applyV4ReservationEnd(t, state, r.Timestamp)
 		return true, nil
 	})
 	peers := v4CutoverTestPeers(t, leader, caller)
-	if previous < 100 || (previous > 100 && tc.ambiguous) {
+	stale := previous < max(100, tc.duringBackoff)
+	if stale || (previous > 100 && tc.ambiguous) {
 		failure := &v4ReservationFailure{TB: t}
 		require.PanicsWithValue(t, failure, func() { reserveV4InitialCutover(failure, t.Context(), peers) })
-		if previous < 100 {
+		if stale {
 			require.Contains(t, failure.message, "invalid timestamp reservation")
 		} else {
 			require.Contains(t, failure.message, tc.refusal.Error())
@@ -2010,6 +2037,7 @@ func checkV4CutoverDataFloor(t *testing.T, tc v4CutoverAttempt, previous, timest
 		reserveV4InitialCutover(t, t.Context(), peers)
 	}
 	require.Equal(t, want, calls)
+	require.Equal(t, max(timestamp, tc.duringBackoff), state.AllocationFloor())
 	require.Zero(t, peers[0].cutoverFloor)
 }
 
@@ -2128,12 +2156,19 @@ func TestV4ReservationRechecksMarkerBeforeRetry(t *testing.T) {
 
 func TestV4ReservationChecksFirstMarkerAfterInterruption(t *testing.T) {
 	lost := status.Error(codes.Unavailable, "lost first activation")
+	pending := status.Error(codes.ResourceExhausted, kv.ErrTSOPhaseDActivationPending.Error())
 	for _, tc := range []struct {
+		refusal             error
 		previous, timestamp uint64
+		invalid             bool
 	}{
-		{50, 51}, // the second call completes activation
-		{50, 52}, // the first marker applies just before the allocator runs
-		{51, 52}, // the first window also committed
+		{lost, 50, 51, false}, // the second call completes activation
+		{lost, 50, 52, false}, // the first marker applies just before the allocator runs
+		{lost, 51, 52, false}, // the first window also committed
+		// A pending seal alone cannot enable the active clock.
+		{pending, 50, 51, false},
+		{pending, 50, 52, true},
+		{pending, 51, 52, true},
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			state := newV4ReservationState(t, false)
@@ -2143,7 +2178,7 @@ func TestV4ReservationChecksFirstMarkerAfterInterruption(t *testing.T) {
 				calls++
 				if calls == 1 {
 					require.Nil(t, state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOP\x01"), 50)))
-					return true, lost
+					return true, tc.refusal
 				}
 				require.False(t, state.PhaseDActive())
 				require.Equal(t, uint64(50), state.PendingPhaseDFloor())
@@ -2156,6 +2191,11 @@ func TestV4ReservationChecksFirstMarkerAfterInterruption(t *testing.T) {
 				return true, nil
 			})
 			require.Equal(t, 2, calls)
+			if tc.invalid {
+				require.ErrorContains(t, err, "invalid timestamp reservation")
+				require.Zero(t, floor)
+				return
+			}
 			if tc.previous > 50 {
 				require.ErrorIs(t, err, lost)
 				require.Zero(t, floor)
