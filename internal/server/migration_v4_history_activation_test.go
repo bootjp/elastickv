@@ -236,19 +236,25 @@ func TestV4HistoryFencesRejectInvalidAcknowledgement(t *testing.T) {
 			// An apply rejection is final even if the same error can occur before append.
 			{"rejected on apply", &raftengine.ProposalResult{CommitIndex: 2, Response: kv.ErrVersionCASUnavailable}},
 			{"rejected on apply: false", &raftengine.ProposalResult{CommitIndex: 2, Response: false}},
+			{"rejected on apply: true", &raftengine.ProposalResult{CommitIndex: 2, Response: true}},
+			{"rejected on apply: unexpected", &raftengine.ProposalResult{CommitIndex: 2, Response: "unexpected"}},
 		} {
 			t.Run(name+"/"+tc.reason, func(t *testing.T) {
-				calls := 0
-				engine := &raftenginetest.StubEngine{ProposeFunc: func(context.Context, []byte) (*raftengine.ProposalResult, error) {
-					calls++
-					if calls == stage+1 {
-						return tc.result, nil
-					}
-					return &raftengine.ProposalResult{CommitIndex: 1}, nil
-				}}
-				err := waitV4HistoryFences(t.Context(), newV4HistoryTarget(t, engine))
-				require.ErrorContains(t, err, name+": "+tc.reason)
-				require.Equal(t, stage+1, calls)
+				synctest.Test(t, func(t *testing.T) {
+					start := time.Now()
+					calls := 0
+					engine := &raftenginetest.StubEngine{ProposeFunc: func(context.Context, []byte) (*raftengine.ProposalResult, error) {
+						calls++
+						if calls == stage+1 {
+							return tc.result, nil
+						}
+						return &raftengine.ProposalResult{CommitIndex: 1}, nil
+					}}
+					err := waitV4HistoryFences(t.Context(), newV4HistoryTarget(t, engine))
+					require.ErrorContains(t, err, name+": "+tc.reason)
+					require.Equal(t, stage+1, calls)
+					require.Zero(t, time.Since(start))
+				})
 			})
 		}
 	}
@@ -425,21 +431,31 @@ func TestV4HistoryFencesDoNotRetryTerminalProposal(t *testing.T) {
 		{"permanent rejection", raftengine.ErrProposalConfigurationChanged},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, stage := range []int{1, 2} {
-				calls := 0
-				engine := &raftenginetest.StubEngine{ProposeFunc: func(ctx context.Context, _ []byte) (*raftengine.ProposalResult, error) {
-					calls++
-					require.NoError(t, ctx.Err())
-					if calls == stage {
-						return nil, tc.cause
-					}
-					return &raftengine.ProposalResult{CommitIndex: uint64(calls)}, nil
-				}}
-				err := waitV4HistoryFences(t.Context(), newV4HistoryTarget(t, engine))
-				require.ErrorIs(t, err, tc.cause)
-				require.NotErrorIs(t, err, raftadmission.ErrStale)
-				require.Equal(t, stage, calls)
-				require.NoError(t, t.Context().Err())
+			for i, stage := range []string{"commit timestamp fence", "migration version identity"} {
+				synctest.Test(t, func(t *testing.T) {
+					// A permanent refusal must return before even a short parent
+					// expires. Running the retry delay would mask the cause.
+					parent, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+					defer cancel()
+					start := time.Now()
+					calls := 0
+					engine := &raftenginetest.StubEngine{ProposeFunc: func(ctx context.Context, _ []byte) (*raftengine.ProposalResult, error) {
+						calls++
+						require.NoError(t, ctx.Err())
+						if calls == i+1 {
+							return nil, tc.cause
+						}
+						return &raftengine.ProposalResult{CommitIndex: uint64(calls)}, nil
+					}}
+					err := waitV4HistoryFences(parent, newV4HistoryTarget(t, engine))
+					require.ErrorIs(t, err, tc.cause)
+					require.NotErrorIs(t, err, raftadmission.ErrStale)
+					require.ErrorContains(t, err, stage)
+					require.NotErrorIs(t, err, context.DeadlineExceeded)
+					require.Equal(t, i+1, calls)
+					require.NoError(t, parent.Err())
+					require.Zero(t, time.Since(start))
+				})
 			}
 		})
 	}
