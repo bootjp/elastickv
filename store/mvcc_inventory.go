@@ -67,7 +67,7 @@ func InspectOfflineMVCC(ctx context.Context, dir string, db *pebble.DB, commit u
 		return nil, err
 	}
 	out.Replay = inventoryReplayStatus(record)
-	out.EncryptedRowsOrRegistry, err = s.inventoryEncryptionEvidence(ctx, out)
+	out.EncryptedRowsOrRegistry, err = s.inventoryRowEvidence(ctx, out)
 	if err != nil || out.EncryptedRowsOrRegistry || out.EncryptionCheckpoint {
 		return out, err
 	}
@@ -333,9 +333,31 @@ func inventoryRowEncryption(key, value []byte) (bool, error) {
 	return state != encStateCleartext, err
 }
 
-// Check every retained version until there is evidence of encryption.
-// A missing sidecar or checkpoint does not establish a cleartext store.
-func (s *pebbleStore) inventoryEncryptionEvidence(ctx context.Context, out *OfflineMVCCInventory) (found bool, err error) {
+// Preparation precedes marker publication. Applied policy and baseline
+// keys carry a 16-byte cluster identity followed by an 8-byte group.
+func inventoryProtectedKey(key []byte) bool {
+	if !pebbleMemComparableKeys.isMeta(key) {
+		return false
+	}
+	raw := pebbleMemComparableKeys.rawMetadata(key)
+	suffix, ok := bytes.CutPrefix(raw, []byte(RaftControlMetadataPrefix))
+	if !ok {
+		return false
+	}
+	if bytes.HasPrefix(suffix, []byte("J/activation-prepared/")) {
+		return true
+	}
+	for _, prefix := range []string{"P/", "B/activation/"} {
+		if len(suffix) == len(prefix)+24 && bytes.HasPrefix(suffix, []byte(prefix)) {
+			return true
+		}
+	}
+	return false
+}
+
+// Check every retained key, even after finding an encryption registry.
+// Protection records may sort after the registry in the same database.
+func (s *pebbleStore) inventoryRowEvidence(ctx context.Context, out *OfflineMVCCInventory) (found bool, err error) {
 	it, err := s.db.NewIterWithContext(ctx, nil)
 	if err != nil {
 		return false, errors.WithStack(err)
@@ -350,19 +372,20 @@ func (s *pebbleStore) inventoryEncryptionEvidence(ctx context.Context, out *Offl
 		if err != nil {
 			return false, errors.WithStack(err)
 		}
-		// Preparation is synced before the directory marker is published.
-		if s.keys.isMeta(it.Key()) && bytes.HasPrefix(s.keys.rawMetadata(it.Key()), []byte(RaftControlMetadataPrefix+"J/activation-prepared/")) {
-			out.ProtectedEvidence = true
+		if _, err := validateMemComparableSnapshotKey(nil, it.Key()); err != nil {
+			return false, err
 		}
+		out.ProtectedEvidence = out.ProtectedEvidence || inventoryProtectedKey(it.Key())
 		if bytes.Equal(it.Key(), checkpoint) {
 			continue
 		}
 		encrypted, err := inventoryRowEncryption(it.Key(), value)
-		if err != nil || encrypted {
-			return encrypted, err
+		if err != nil {
+			return false, err
 		}
+		found = found || encrypted
 	}
-	return false, errors.WithStack(it.Error())
+	return found, errors.WithStack(it.Error())
 }
 
 func validInventoryApplied(applied, minimum, index uint64) bool {

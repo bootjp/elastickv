@@ -301,6 +301,18 @@ func TestMVCCInventoryCheckpointInBody(t *testing.T) {
 	require.True(t, live.EncryptionCheckpoint)
 	require.False(t, live.EncryptedRowsOrRegistry)
 	require.Nil(t, live.History)
+	check := func() {
+		t.Helper()
+		snap, err := s.Snapshot()
+		require.NoError(t, err)
+		var image bytes.Buffer
+		_, err = snap.WriteTo(&image)
+		require.NoError(t, err)
+		require.NoError(t, snap.Close())
+		_, err = InspectMVCCSnapshot(t.Context(), &image, 8)
+		require.ErrorIs(t, err, ErrInventorySnapshotEncryption)
+	}
+	check()
 	registry, err := WriterRegistryFor(s)
 	require.NoError(t, err)
 	require.NoError(t, registry.SetRegistryRow(encryption.RegistryKey(5, 3), encryption.EncodeRegistryValue(encryption.RegistryValue{})))
@@ -308,14 +320,7 @@ func TestMVCCInventoryCheckpointInBody(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, combined.EncryptionCheckpoint)
 	require.True(t, combined.EncryptedRowsOrRegistry)
-	snap, err := s.Snapshot()
-	require.NoError(t, err)
-	var image bytes.Buffer
-	_, err = snap.WriteTo(&image)
-	require.NoError(t, err)
-	require.NoError(t, snap.Close())
-	_, err = InspectMVCCSnapshot(t.Context(), &image, 8)
-	require.ErrorIs(t, err, ErrInventorySnapshotEncryption)
+	check()
 }
 
 func TestMVCCInventoryMissingActivation(t *testing.T) {
@@ -391,4 +396,15 @@ func TestMVCCInventoryReclamationAfterRestore(t *testing.T) {
 	_, err := target.RecheckMVCCHistoryReclamation(t.Context(), reclaim, 1)
 	require.NoError(t, err)
 	check(0)
+}
+
+func TestMVCCInventoryMixedPhysicalKeys(t *testing.T) {
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, s.PutAt(t.Context(), []byte("k"), []byte("v"), 1, 0))
+	require.NoError(t, s.SetDurableAppliedIndex(2))
+	_, err := InspectOfflineMVCC(t.Context(), s.dir, s.db, 2)
+	require.NoError(t, err)
+	require.NoError(t, s.db.Set(encodeKey([]byte("k"), 1), encodeValue([]byte("v"), false, 0, encStateCleartext), pebble.Sync))
+	_, err = InspectOfflineMVCC(t.Context(), s.dir, s.db, 2)
+	require.Error(t, err)
 }

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/internal/testutil"
@@ -512,6 +513,10 @@ func TestMVCCInventoryConfigurationMembers(t *testing.T) {
 	r := MVCCInventory{WAL: &etcd.OfflineMVCCWAL{Commit: 4, ConfigurationIndex: 3, Voters: []string{"7"}, Learners: []string{"8"}}, FSM: &store.OfflineMVCCInventory{AppliedIndex: 4, ConfigurationIndex: 3, ConfigurationMembers: []uint64{7, 8}, History: &store.OfflineMVCCHistory{}}}
 	r.checkFSM()
 	require.Empty(t, r.Blockers)
+	r.FSM.ConfigurationMembers = []uint64{7}
+	r.checkFSM()
+	require.Equal(t, []string{"configuration_members_mismatch"}, r.Blockers)
+	r.Blockers = nil
 	r.FSM.ConfigurationMembers = []uint64{7, 9}
 	r.checkFSM()
 	require.Equal(t, []string{"configuration_members_mismatch"}, r.Blockers)
@@ -649,17 +654,38 @@ func TestMVCCInventoryEmptySnapshotTail(t *testing.T) {
 }
 
 func TestMVCCInventoryStagedProtection(t *testing.T) {
-	dir := inventoryFixture(t, 2, "")
-	require.Empty(t, inspectInventoryCopy(t, dir).Blockers)
-	st, err := store.NewPebbleStore(filepath.Join(dir, BootstrapOfflineDataPath))
-	require.NoError(t, err)
-	control := testutil.RequireType[store.RaftControlMetadataStore](t, st)
-	require.NoError(t, control.ApplyRaftControlMetadata(t.Context(), func(ctx context.Context) error {
-		key := append([]byte("J/activation-prepared/"), bytes.Repeat([]byte{1}, 16)...)
-		return control.StageRaftControlMetadata(ctx, binary.BigEndian.AppendUint64(key, 7), []byte(inventorySecret))
-	}))
-	require.NoError(t, st.Close())
-	report := inspectInventoryCopy(t, dir)
-	require.Contains(t, report.Blockers, "verify_protection")
-	require.Equal(t, uint64(2), report.FSM.AppliedIndex)
+	for _, tc := range []struct {
+		prefix              string
+		registry, protected bool
+	}{
+		{"J/activation-prepared/", false, true}, {"J/activation-prepared/", true, true}, {"P/", false, true}, {"B/activation/", false, true}, {"P/opaque", false, false},
+	} {
+		dir := inventoryFixture(t, 2, "")
+		require.Empty(t, inspectInventoryCopy(t, dir).Blockers)
+		st, err := store.NewPebbleStore(filepath.Join(dir, BootstrapOfflineDataPath))
+		require.NoError(t, err)
+		control := testutil.RequireType[store.RaftControlMetadataStore](t, st)
+		require.NoError(t, control.ApplyRaftControlMetadata(t.Context(), func(ctx context.Context) error {
+			key := append([]byte(tc.prefix), bytes.Repeat([]byte{1}, 16)...)
+			return control.StageRaftControlMetadata(ctx, binary.BigEndian.AppendUint64(key, 7), []byte(inventorySecret))
+		}))
+		if tc.registry {
+			reg, err := store.WriterRegistryFor(st)
+			require.NoError(t, err)
+			require.NoError(t, reg.SetRegistryRow(encryption.RegistryKey(5, 3), encryption.EncodeRegistryValue(encryption.RegistryValue{})))
+		}
+		require.NoError(t, st.Close())
+		report := inspectInventoryCopy(t, dir)
+		require.Equal(t, tc.protected, report.FSM.ProtectedEvidence)
+		if tc.protected {
+			require.Contains(t, report.Blockers, "verify_protection")
+		} else {
+			require.Empty(t, report.Blockers)
+		}
+		if tc.registry {
+			require.True(t, report.FSM.EncryptedRowsOrRegistry)
+			require.Contains(t, report.Blockers, "verify_encryption")
+		}
+		require.Equal(t, uint64(2), report.FSM.AppliedIndex)
+	}
 }
