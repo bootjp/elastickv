@@ -531,6 +531,10 @@ func TestV4HistoryFencesDoNotRetryTerminalProposal(t *testing.T) {
 		cause error
 	}{
 		{"live cancellation", context.Canceled},
+		{"proposal timeout", context.DeadlineExceeded},
+		{"wrapped timeout", fmt.Errorf("proposal: %w", context.DeadlineExceeded)},
+		{"outcome unknown", kv.ErrTransactionOutcomeUnknown},
+		{"unclassified failure", errors.New("proposal failed")},
 		{"invalid payload", clusterbootstrap.ErrBootstrapAdmissionPayload},
 		{"native denial", raftengine.ErrNativeAdmissionDenied},
 		{"permanent rejection", raftengine.ErrProposalConfigurationChanged},
@@ -567,7 +571,9 @@ func checkV4TerminalProposal(t *testing.T, failAt int, stage string, cause error
 		require.ErrorIs(t, err, cause)
 		require.NotErrorIs(t, err, raftadmission.ErrStale)
 		require.ErrorContains(t, err, stage)
-		require.NotErrorIs(t, err, context.DeadlineExceeded)
+		// An inner timeout must survive while both outer contexts are live.
+		require.Equal(t, errors.Is(cause, context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded))
+		require.Equal(t, errors.Is(cause, context.Canceled), errors.Is(err, context.Canceled))
 		require.Equal(t, failAt, calls)
 		require.NoError(t, parent.Err())
 		require.Zero(t, time.Since(start))
