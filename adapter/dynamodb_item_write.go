@@ -311,7 +311,7 @@ func (d *DynamoDBServer) itemWriteFirstAttempt(
 	}
 	commitTS := plan.req.CommitTS
 	if dispErr := d.commitItemWrite(ctx, readTimestamp, plan.req); dispErr != nil {
-		if !legacy && commitTS == 0 {
+		if !legacy && (commitTS == 0 || errors.Is(dispErr, kv.ErrTransactionOutcomeUnknown)) {
 			return d.resolveForwardedItem(ctx, tableName, plan, dispErr)
 		}
 		return itemWriteDispatchFailure(plan, readTimestamp, commitTS, legacy, dispErr)
@@ -324,13 +324,17 @@ func (d *DynamoDBServer) itemWriteFirstAttempt(
 func (d *DynamoDBServer) resolveForwardedItem(ctx context.Context, tableName string, plan *itemWritePlan, dispatchErr error) (*itemWritePlan, *reusableItemWrite, error) {
 	// Only the initial dispatch has no earlier attempt that could have
 	// succeeded. An indexed lock rejection therefore permits a fresh read.
-	if errors.Is(dispatchErr, kv.ErrTxnLocked) && kv.IsCertifiedOnePhaseConflict(dispatchErr) {
+	if (errors.Is(dispatchErr, kv.ErrTxnLocked) || errors.Is(dispatchErr, store.ErrWriteConflict)) && kv.IsCertifiedOnePhaseConflict(dispatchErr) {
 		return nil, nil, dispatchErr
 	}
 	if !shouldPreserveTransactWriteAttempt(dispatchErr) && !errors.Is(dispatchErr, kv.ErrTransactionOutcomeUnknown) {
 		return nil, nil, dispatchErr
 	}
-	landed, err := kv.ResolveDynamoAttempt(ctx, d.store, plan.req, nil)
+	var candidates []uint64
+	if plan.req.CommitTS != 0 {
+		candidates = []uint64{plan.req.CommitTS}
+	}
+	landed, err := kv.ResolveDynamoAttempt(ctx, d.store, plan.req, candidates)
 	if err != nil || !landed || plan.req.ObservedRouteVersion != d.itemAttemptRoute() {
 		return nil, nil, errors.Join(kv.ErrTransactionOutcomeUnknown, dispatchErr, err)
 	}

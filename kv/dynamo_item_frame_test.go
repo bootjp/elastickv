@@ -50,13 +50,19 @@ func TestDynamoItemFrameShape(t *testing.T) {
 		require.Error(t, err)
 	}
 	for name, mutate := range map[string]func(*pb.Request){
-		"missing header":    func(r *pb.Request) { r.Mutations[0] = nil },
-		"swapped":           func(r *pb.Request) { r.Mutations[1], r.Mutations[2] = r.Mutations[2], r.Mutations[1] },
-		"duplicate GSI":     func(r *pb.Request) { r.Mutations = append(r.Mutations, proto.CloneOf(r.Mutations[3])) },
-		"duplicate":         func(r *pb.Request) { r.Mutations[2].Key = key },
-		"two puts":          func(r *pb.Request) { r.Mutations[2].Op = pb.Op_PUT },
-		"same generation":   func(r *pb.Request) { r.Mutations[2].Key = []byte(DynamoItemPrefix + "table|2|c") },
-		"newer generation":  func(r *pb.Request) { r.Mutations[2].Key = []byte(DynamoItemPrefix + "table|3|c") },
+		"missing header":   func(r *pb.Request) { r.Mutations[0] = nil },
+		"swapped":          func(r *pb.Request) { r.Mutations[1], r.Mutations[2] = r.Mutations[2], r.Mutations[1] },
+		"duplicate GSI":    func(r *pb.Request) { r.Mutations = append(r.Mutations, proto.CloneOf(r.Mutations[3])) },
+		"duplicate":        func(r *pb.Request) { r.Mutations[2].Key = key },
+		"two puts":         func(r *pb.Request) { r.Mutations[2].Op = pb.Op_PUT },
+		"same generation":  func(r *pb.Request) { r.Mutations[2].Key = []byte(DynamoItemPrefix + "table|2|c") },
+		"newer generation": func(r *pb.Request) { r.Mutations[2].Key = []byte(DynamoItemPrefix + "table|3|c") },
+		"two sources": func(r *pb.Request) {
+			r.Mutations = append(r.Mutations, &pb.Mutation{Op: pb.Op_DEL, Key: []byte(DynamoItemPrefix + "table|1|c")})
+		},
+		"index delimiter":   func(r *pb.Request) { r.Mutations[3].Key = []byte(DynamoGSIPrefix + "table|2|idx") },
+		"index name":        func(r *pb.Request) { r.Mutations[3].Key = []byte(DynamoGSIPrefix + "table|2||a") },
+		"index data":        func(r *pb.Request) { r.Mutations[3].Key = []byte(DynamoGSIPrefix + "table|2|idx|") },
 		"malformed index":   func(r *pb.Request) { r.Mutations[3].Key = []byte(DynamoGSIPrefix + "table|") },
 		"foreign index":     func(r *pb.Request) { r.Mutations[3].Key = []byte(DynamoGSIPrefix + "other|1|idx|b") },
 		"wrong index value": func(r *pb.Request) { r.Mutations[3].Value = other },
@@ -72,7 +78,7 @@ func TestDynamoItemFrameShape(t *testing.T) {
 			mutate(r)
 			_, err := marshalDynamoItemFrame(r)
 			require.ErrorIs(t, err, ErrInvalidRequest)
-			if name == "duplicate GSI" {
+			if name != "missing header" {
 				raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(r)
 				require.NoError(t, err)
 				_, err = DecodeDynamoItemRaftPayload(append([]byte(raftengine.DynamoItemFrame), raw...))

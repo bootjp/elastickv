@@ -365,6 +365,22 @@ func TestItemWriteDedupFirstLockVerdict(t *testing.T) {
 	_, verdict := tm.Commit(t.Context(), []*pb.Request{req})
 	require.ErrorIs(t, verdict, kv.ErrTxnLocked)
 	require.True(t, kv.IsCertifiedOnePhaseConflict(verdict))
+	key := []byte(kv.DynamoItemPrefix + "t|1|a")
+	meta := kv.TxnMeta{PrimaryKey: key, AttemptID: []byte("original-attempt"), DynamoItemReceipt: true, CommitTS: 12}
+	req.Mutations[1].Key = key
+	for _, prev := range []uint64{0, 11} {
+		meta.PrevCommitTS = prev
+		req.Mutations[0].Value = kv.EncodeTxnMeta(meta)
+		wire := forwardCommitStatus([]*pb.Request{req}, verdict)
+		reason, decision, ok := kv.DecodeForwardDecisionStatus(wire, pb.ForwardFailurePhase_FORWARD_FAILURE_PHASE_ONE_PHASE_APPLY)
+		require.True(t, ok)
+		if prev == 0 {
+			require.Equal(t, pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CONFLICT, reason)
+			require.Equal(t, pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_DEFINITIVELY_ABORTED, decision)
+		} else {
+			require.Equal(t, pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_OUTCOME_UNKNOWN, decision)
+		}
+	}
 	server, _, _ := newItemFormatServer(t, true)
 	plan := &itemWritePlan{req: &kv.OperationGroup[kv.OP]{IsTxn: true, TxnAttemptID: []byte("original-attempt"), PrimaryKey: []byte(kv.DynamoItemPrefix + "t|1|a"), DynamoItemReceipt: true}}
 	_, reuse, err := server.resolveForwardedItem(t.Context(), "t", plan, verdict)
@@ -390,4 +406,23 @@ func TestItemWriteDedupRecoveredFollower(t *testing.T) {
 	require.True(t, coord.writes[0].DynamoItemReceipt)
 	require.Zero(t, coord.writes[0].CommitTS)
 	require.Len(t, coord.writes[0].TxnAttemptID, 16)
+}
+
+func TestItemWriteDedupStampedLostReply(t *testing.T) {
+	for _, active := range []bool{false, true} {
+		for _, absent := range []bool{false, true} {
+			server, _, coord := newItemFormatServer(t, active)
+			coord.rejectBeforeApply = absent
+			coord.err = raftengine.ErrLeadershipLost
+			plan, err := server.updateItemWithRetry(t.Context(), appendListInput())
+			require.Len(t, coord.writes, 1)
+			require.NotZero(t, coord.writes[0].CommitTS)
+			if absent {
+				require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+				continue
+			}
+			require.NoError(t, err)
+			require.NotNil(t, plan)
+		}
+	}
 }

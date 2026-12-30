@@ -143,3 +143,28 @@ func TestDynamoReceiptWALRestart(t *testing.T) {
 	}
 	require.ErrorIs(t, err, ErrDynamoReceiptInactive)
 }
+
+func TestDynamoReceiptBeforeActivation(t *testing.T) {
+	key := []byte(DynamoItemPrefix + "table|1|a")
+	frames := receiptCutFrames(t, key)
+	st, err := store.NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	f := newKVFSMWithHLC(st, NewHLC(), WithRouteHistory(nil, 1))
+	for i, frame := range frames[:2] {
+		f.SetApplyIndex(uint64(i + 1))
+		require.Nil(t, f.Apply(frame))
+	}
+	f.SetApplyIndex(3)
+	require.IsType(t, (*haltApplyResponse)(nil), f.Apply(frames[3]))
+	index, present := g17AppliedIndex(t, f.store)
+	require.True(t, present)
+	require.Equal(t, uint64(2), index)
+	ts, found, err := f.store.LatestCommitTS(t.Context(), key)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, uint64(20), ts)
+	_, found, err = f.store.LatestCommitTS(t.Context(), TxnMeta{PrimaryKey: key, DynamoItemReceipt: true}.attemptReceiptKey())
+	require.NoError(t, err)
+	require.False(t, found)
+}

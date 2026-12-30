@@ -219,6 +219,9 @@ func dynamoPhysicalGeneration(key, prefix []byte) (uint64, bool) {
 	if !ok || len(tail) == 0 || (len(generation) > 1 && generation[0] == '0') {
 		return 0, false
 	}
+	if bytes.Equal(prefix, dynamoGSIPrefixBytes) && !validDynamoIndexTail(tail) {
+		return 0, false
+	}
 	v, err := strconv.ParseUint(string(generation), 10, 64)
 	return v, err == nil
 }

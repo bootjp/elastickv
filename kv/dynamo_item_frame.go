@@ -211,3 +211,8 @@ func (f *kvFSM) applyDynamoReceiptFrame(ctx context.Context, data []byte) any {
 	}
 	return f.applyDecodedRaftData(ctx, data, []*pb.Request{req})
 }
+
+func validDynamoIndexTail(tail []byte) bool {
+	name, data, ok := bytes.Cut(tail, []byte("|"))
+	return ok && len(name) > 0 && len(data) > 0
+}

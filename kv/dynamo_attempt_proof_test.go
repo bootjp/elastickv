@@ -76,3 +76,24 @@ func TestResolveDynamoAttemptCompactedDowngrade(t *testing.T) {
 	require.ErrorIs(t, err, ErrTransactionOutcomeUnknown)
 	require.ErrorIs(t, err, store.ErrReadTSCompacted)
 }
+
+func TestResolveDynamoAttemptMiddleProof(t *testing.T) {
+	for _, item := range []bool{false, true} {
+		st := store.NewMVCCStore()
+		t.Cleanup(func() { require.NoError(t, st.Close()) })
+		key := []byte(DynamoItemPrefix + "table|1|a")
+		req := &OperationGroup[OP]{IsTxn: true, StartTS: 10, PrimaryKey: key, DynamoItemReceipt: item, TxnAttemptID: []byte("original-attempt"), Elems: []*Elem[OP]{{Op: Put, Key: key, Value: []byte("ours")}}}
+		for _, v := range []struct {
+			ts uint64
+			id string
+		}{{30, "original-attempt"}, {50, "different-writer"}} {
+			m, err := TxnMeta{PrimaryKey: key, DynamoItemReceipt: item, CommitTS: v.ts, AttemptID: []byte(v.id)}.AttemptReceiptMutation()
+			require.NoError(t, err)
+			require.NoError(t, st.PutAt(t.Context(), key, []byte(v.id), v.ts, 0))
+			require.NoError(t, st.PutAt(t.Context(), m.Key, m.Value, v.ts, 0))
+		}
+		found, err := ResolveDynamoAttempt(t.Context(), st, req, []uint64{20, 30, 40})
+		require.NoError(t, err)
+		require.True(t, found)
+	}
+}
