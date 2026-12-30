@@ -4,6 +4,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
@@ -21,12 +22,49 @@ type walDecodedPrefix struct {
 }
 
 func (r *mvccWALSaveReadback) canResume(names []string) bool {
-	if r == nil || len(names) != 1 {
+	if r == nil || r.prefix == nil || r.prefix.boundary != r.before || len(names) == 0 {
 		return false
 	}
-	name := names[0]
-	return r.prefix != nil && r.prefix.boundary == r.before &&
-		r.before.FirstSegment == name && r.before.LastSegment == name && r.before.LastRecordEnd > 0
+	last := len(names) - 1
+	return names[0] == r.before.FirstSegment && names[last] == r.before.LastSegment &&
+		r.before.LastRecordEnd > 0 && r.prefix.image.matchesSegmentWindow(names, r.before.LastRecordEnd)
+}
+
+func (prev *baselineWALImage) matchesSegmentWindow(names []string, end int64) bool {
+	last := len(names) - 1
+	if prev == nil || len(prev.segmentPaths) != len(names) || len(prev.segmentEnds) != len(names) ||
+		last < 0 || prev.segmentEnds[last] != end {
+		return false
+	}
+	for i, path := range prev.segmentPaths {
+		if filepath.Base(path) != names[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// Rebuild the physical witness from disk in order. Only the decoded records
+// are reused. A change to any sealed segment fails the check in finish.
+func (r *mvccWALSaveReadback) resumeSegments(dir string, names []string, image *baselineWALImage) error {
+	last := len(names) - 1
+	for i, name := range names[:last] {
+		path := filepath.Join(dir, name)
+		image.segmentPaths = append(image.segmentPaths, path)
+		if err := image.witnessSealedSegment(path, r.prefix.image.segmentEnds[i]); err != nil {
+			return err
+		}
+	}
+	return r.resume(filepath.Join(dir, names[last]), image)
+}
+
+func (w *baselineWALImage) witnessSealedSegment(path string, end int64) error {
+	f, err := atomicdir.OpenFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	defer f.Close()
+	return w.finishSegment(f, end, false)
 }
 
 // resume only constructs a candidate. finish must still authenticate every
@@ -46,7 +84,7 @@ func (r *mvccWALSaveReadback) resume(path string, image *baselineWALImage) error
 		return errors.New("previous authenticated WAL boundary is missing")
 	}
 	prev := r.prefix.image
-	image.segmentPaths = []string{path}
+	image.segmentPaths = append(image.segmentPaths, path)
 	image.metadataSeen, image.metadata = prev.metadataSeen, prev.metadata
 	image.hardState, image.snapshots = prev.hardState, prev.snapshots
 	image.entries, image.entryIndexes = maps.Clone(prev.entries), slices.Clone(prev.entryIndexes)

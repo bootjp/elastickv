@@ -41,6 +41,7 @@ type baselineWALImage struct {
 	entryDigests   map[uint64]raftbootstrap.Digest
 	entrySequence  hash.Hash
 	segmentPaths   []string
+	segmentEnds    []int64 // Logical ends in segmentPaths order for witnessed images.
 	segmentWitness hash.Hash
 	lastSegment    string
 	lastRecordEnd  int64
@@ -222,6 +223,7 @@ func (w *baselineWALImage) finishSegment(file *os.File, end int64, empty bool) e
 	if w.segmentWitness == nil {
 		return nil
 	}
+	w.segmentEnds = append(w.segmentEnds, end)
 	w.lastSegment, w.lastRecordEnd = filepath.Base(file.Name()), end
 	return hashSynchronizedWALSegmentContext(w.scanContext, w.segmentWitness, file, end)
 }
@@ -249,7 +251,15 @@ func baselineZeroTail(ctx context.Context, f *os.File, offset int64) error {
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	r := migrationContextReader{ctx: ctx, r: io.NewSectionReader(f, offset, info.Size()-offset)}
+	// Match the native decoder even when resuming at a cached record end.
+	// EOF is valid. Otherwise the first zero frame length must be complete.
+	// Any further zero padding need not be a multiple of the header size.
+	const frameLengthBytes = 8
+	remaining := info.Size() - offset
+	if remaining < 0 || (remaining > 0 && remaining < frameLengthBytes) {
+		return errors.WithStack(io.ErrUnexpectedEOF)
+	}
+	r := migrationContextReader{ctx: ctx, r: io.NewSectionReader(f, offset, remaining)}
 	buffer := make([]byte, baselineCopyBufferBytes)
 	zero := make([]byte, len(buffer))
 	for {

@@ -325,7 +325,7 @@ func (w *s3LegacyBlobMigrationWorker) migrateCandidate(ctx context.Context, s *S
 	if !ok {
 		return errors.New("s3 legacy migration found malformed manifest key")
 	}
-	request, snapshot, err := s.beginS3MigrationRead(ctx, "s3 migration: candidate bucket")
+	request, snapshot, err := s.beginS3BlobRead(ctx, "s3 migration: candidate bucket")
 	if err != nil {
 		return err
 	}

@@ -106,6 +106,8 @@ jobs:
         run: ~/lein test
       - name: Test Jepsen evidence archiving
         run: bash scripts/test-archive-jepsen-store.sh
+      - name: Test DynamoDB seal scan and snapshot checks
+        run: bash scripts/test-ci-dynamodb-seal-restart-check.sh
       - name: Launch etcd-backed cluster
         run: bash scripts/ci-jepsen-start-cluster.sh "${{ matrix.encryption }}"
       - name: Enable data-at-rest encryption on the cluster
@@ -145,13 +147,19 @@ jobs:
       - name: Run DynamoDB seal workload with recorded leader changes
         working-directory: jepsen
         run: |
-          printf 'run_sha=%s\n' "$GITHUB_SHA" > /tmp/dynamodb-seal-source.txt
-          timeout 150 ~/lein run -m elastickv.dynamodb-seal-workload --local \
-            --time-limit 15 --rate 30 --concurrency 9 --max-txn-length 4 \
+          set -euo pipefail
+          test ! -e store/elastickv-dynamodb-snapshot-seal/latest
+          printf 'run_sha=%s\nrun_id=%s\nattempt=%s\nencryption=%s\n' \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "${{ matrix.encryption }}" > /tmp/dynamodb-seal-source.txt
+          bash ../scripts/ci-dynamodb-seal-restart-check.sh start "${{ matrix.encryption }}"
+          timeout 180 ~/lein run -m elastickv.dynamodb-seal-workload --local \
+            --time-limit 25 --rate 30 --concurrency 9 --max-txn-length 4 \
             --dynamo-ports 63801,63802,63803 --host 127.0.0.1 \
             --raftadmin-bin /tmp/elastickv-raftadmin-bin \
             --raft-addresses 127.0.0.1:50051,127.0.0.1:50052,127.0.0.1:50053 \
             --leader-change-interval 2
+          test -s store/elastickv-dynamodb-snapshot-seal/latest/history.edn
+          test -s store/elastickv-dynamodb-snapshot-seal/latest/results.edn
       - name: Archive DynamoDB seal acceptance history
         if: always()
         run: bash scripts/archive-jepsen-store.sh jepsen/store/elastickv-dynamodb-snapshot-seal /tmp/dynamodb-seal-history.tar.gz
@@ -243,15 +251,26 @@ jobs:
           done
       - name: Verify DynamoDB seal data after snapshot restart
         timeout-minutes: 5
-        run: bash scripts/ci-dynamodb-seal-restart-check.sh verify
+        run: bash scripts/ci-dynamodb-seal-restart-check.sh verify "${{ matrix.encryption }}"
+      - name: Check acknowledged DynamoDB appends against all six endpoint scans
+        working-directory: jepsen
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          timeout 150 ~/lein run -m elastickv.dynamodb-seal-evidence \
+            store/elastickv-dynamodb-snapshot-seal/latest /tmp/elastickv-ci \
+            | tee /tmp/elastickv-ci/dynamodb-seal-verdict.edn
       - name: Upload DynamoDB seal snapshot restart evidence
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: dynamodb-seal-restart-encryption-${{ matrix.encryption }}
           path: |
+            /tmp/elastickv-ci/dynamodb-seal-start-indexes.txt
             /tmp/elastickv-ci/dynamodb-seal-snapshot-indexes.txt
+            /tmp/elastickv-ci/dynamodb-seal-verdict.edn
             /tmp/elastickv-ci/dynamodb-seal-before.jsonl
+            /tmp/elastickv-ci/dynamodb-seal-before-n*.jsonl
             /tmp/elastickv-ci/dynamodb-seal-after-n*.jsonl
             /tmp/dynamodb-seal-source.txt
           retention-days: 14

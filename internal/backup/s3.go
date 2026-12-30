@@ -38,6 +38,7 @@ const (
 	// GC-enabled cluster would report false corruption.
 	S3ChunkRefRCPrefix       = s3keys.ChunkRefRCPrefix
 	S3ChunkBlobGCQueuePrefix = s3keys.ChunkBlobGCQueuePrefix
+	S3ChunkBlobPinPrefix     = s3keys.ChunkBlobPinPrefix
 	S3RoutePrefix            = s3keys.RoutePrefix
 )
 

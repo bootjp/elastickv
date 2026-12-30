@@ -13,6 +13,9 @@ func GRPCServerOptions() []grpc.ServerOption {
 	opts := GRPCApplicationServerOptions()
 	if cfg := grpcTLS.Load(); cfg != nil {
 		opts = append(opts, grpc.Creds(cfg.server.Clone()))
+		if cfg.requirePeer {
+			opts = append(opts, grpc.ChainUnaryInterceptor(peerTLSUnary), grpc.ChainStreamInterceptor(peerTLSStream))
+		}
 	}
 	return opts
 }

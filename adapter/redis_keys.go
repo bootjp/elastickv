@@ -39,6 +39,10 @@ func (r *RedisServer) keys(conn redcon.Conn, cmd redcon.Command) {
 			writeRedisError(conn, err)
 			return
 		}
+		if err := r.leaseRedisKeyspace(ctx); err != nil {
+			writeRedisError(conn, err)
+			return
+		}
 		keys, err := r.keysWithIndex(r.handlerContext(conn), pattern)
 		if err != nil {
 			writeRedisError(conn, err)

@@ -406,6 +406,34 @@ func LeaseReadForKeyThrough(c Coordinator, ctx context.Context, key []byte) (uin
 	return idx, errors.WithStack(err)
 }
 
+type leaseFenceContextKey struct{}
+
+func leaseReadObservedByCaller(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(leaseFenceContextKey{}) == true
+}
+
+// LeaseReadFenceForKeys checks each key owner once when the coordinator
+// exposes routing. The caller records the actual reads separately. Keep
+// all checks on one deadline, without fanning out a goroutine per key.
+func LeaseReadFenceForKeys(ctx context.Context, c Coordinator, keys [][]byte) error {
+	if c == nil || ctx == nil || len(keys) == 0 {
+		return errors.WithStack(ErrInvalidRequest)
+	}
+	ctx = context.WithValue(ctx, leaseFenceContextKey{}, true)
+	if len(keys) > 1 {
+		keys = LeaseReadGroupKeys(c, keys)
+	}
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return errors.WithStack(err)
+		}
+		if _, err := LeaseReadForKeyThrough(c, ctx, key); err != nil {
+			return err
+		}
+	}
+	return errors.WithStack(ctx.Err())
+}
+
 // AllGroupsLeaseReadableCoordinator is the optional capability implemented
 // by coordinators that own more than one Raft group and can establish the
 // lease freshness bound on EVERY group in a single call. Multi-shard read
@@ -1273,7 +1301,9 @@ func engineLeaseAckValid(state raftengine.State, ack, now monoclock.Instant, lea
 }
 
 func (c *Coordinate) LeaseReadForKey(ctx context.Context, key []byte) (uint64, error) {
-	c.observeRead(ctx, key)
+	if !leaseReadObservedByCaller(ctx) {
+		c.observeRead(ctx, key)
+	}
 	return c.LeaseRead(ctx)
 }
 

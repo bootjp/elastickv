@@ -449,7 +449,7 @@ func prepareAdminConnCache(ctx context.Context, eg *errgroup.Group, enabled bool
 }
 
 func (r *runtimeServerRunner) prepareAdminForwardServers() error {
-	r.dynamoServer = newDynamoDBServer(r.shardStore, r.coordinate, r.leaderDynamo, r.metricsRegistry, r.readTracker, r.redisTxnAttemptGate())
+	r.dynamoServer = newDynamoDBServer(r.shardStore, r.coordinate, r.leaderDynamo, r.metricsRegistry, r.readTracker, r.txnAttemptGate())
 	if r.storageOnly {
 		// Admin forwarding can start table cleanup before the public gate
 		// opens. Join those workers even when startup fails before Serve.
@@ -513,7 +513,7 @@ func (r *runtimeServerRunner) prepareRedisAndDynamoListeners() error {
 	redisServer, redisListener, err := prepareRedisServer(
 		r.ctx, r.lc, r.redisAddress, r.shardStore, r.coordinate,
 		r.leaderRedis, r.pubsubRelay, r.metricsRegistry, r.readTracker,
-		r.redisApplyObserver, r.redisLuaMaxIdle, r.redisTxnAttemptGate(), r.redisCompactor,
+		r.redisApplyObserver, r.redisLuaMaxIdle, r.txnAttemptGate(), r.redisCompactor,
 	)
 	if err != nil {
 		return err
@@ -552,7 +552,7 @@ func (r *runtimeServerRunner) preparePublicServices() error {
 	sqsServer, sqsListener, err := prepareSQSServer(
 		r.ctx, r.lc, r.sqsAddress, r.shardStore, r.coordinate,
 		r.leaderSQS, r.sqsRegion, r.sqsCredsFile, r.sqsPublicEndpoint,
-		r.sqsPartitionResolver, r.sqsPartitionObserver, r.readTracker,
+		r.sqsPartitionResolver, r.sqsPartitionObserver, r.readTracker, r.txnAttemptGate(),
 	)
 	if err != nil {
 		return err
@@ -580,7 +580,7 @@ func (r *runtimeServerRunner) preparePublicServices() error {
 	return nil
 }
 
-func (r *runtimeServerRunner) redisTxnAttemptGate() func(context.Context, []byte) error {
+func (r *runtimeServerRunner) txnAttemptGate() func(context.Context, []byte) error {
 	return func(ctx context.Context, primary []byte) error {
 		resolver, ok := r.coordinate.(interface{ ResolveOperationGroupForKey([]byte) (uint64, error) })
 		if !ok || len(primary) == 0 {

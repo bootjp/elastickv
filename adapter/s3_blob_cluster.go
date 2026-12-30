@@ -22,8 +22,9 @@ import (
 )
 
 const (
-	// S3BlobGCCapabilityName identifies binaries with chunkref RC accounting.
-	S3BlobGCCapabilityName = "feature_s3_blob_gc"
+	// Distinct from the count-only GC capability. Mixed generations must
+	// fall back to legacy writes in either direction.
+	S3BlobGCCapabilityName = "feature_s3_blob_gc_writer_pins_v1"
 
 	s3BlobCapabilityRefreshInterval = 30 * time.Second
 	s3BlobCapabilityPollTimeout     = 3 * time.Second
@@ -55,7 +56,7 @@ type S3BlobGCCapabilityChecker interface {
 	AllPeersSupportS3BlobGC(ctx context.Context) bool
 }
 
-// S3BlobGCLocalCapability reports support for chunkref RC accounting in this binary.
+// S3BlobGCLocalCapability reports support for chunkref accounting and writer pins.
 func S3BlobGCLocalCapability() bool { return true }
 
 // S3BlobLocalStoreResolver exposes this process's store for a chunkblob key.
