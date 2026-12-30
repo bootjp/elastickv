@@ -43,6 +43,13 @@ func AcquireOfflineMVCCInventoryOwnership(dir string) (io.Closer, error) {
 	return acquireOfflineWALOwnership(dir, true)
 }
 
+// VerifyOfflineMVCCInventoryOwnership rechecks the pinned directory and WAL
+// files before the caller reports the result of its stopped-copy inspection.
+func VerifyOfflineMVCCInventoryOwnership(dir string, owner io.Closer) error {
+	_, err := verifyOfflineWALOwnership(OfflineBaselineOptions{DataDir: dir, Ownership: owner}, true)
+	return err
+}
+
 func acquireOfflineWALOwnership(dir string, ignoreScratch bool) (io.Closer, error) {
 	root, err := baselineLockDirectory(dir)
 	if err != nil {

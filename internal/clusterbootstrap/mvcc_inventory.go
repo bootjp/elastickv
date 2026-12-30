@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine/etcd"
@@ -81,6 +80,10 @@ func (r *MVCCInventory) inspectWithOwnership(ctx context.Context, dir string) {
 		return
 	}
 	r.inspectLocked(ctx, dir, owner)
+	if r.WAL != nil && etcd.VerifyOfflineMVCCInventoryOwnership(dir, owner) != nil {
+		r.WAL, r.FSM = nil, nil
+		r.block("invalid_raft_generation")
+	}
 	if owner.Close() != nil {
 		r.block("release_failed")
 	}
@@ -236,15 +239,15 @@ func (r *MVCCInventory) checkFiles(files *MVCCInventoryFiles) {
 
 func (r *MVCCInventory) inspectKnownPaths(dir string, f *MVCCInventoryFiles) bool {
 	for name, field := range map[string]*bool{
-		raftbootstrap.IntentFile:                                          &f.IntentFile,
-		raftbootstrap.PolicyFile:                                          &f.PolicyFile,
-		"fsm.db/ELASTICKV-MVCC-FORMAT":                                    &f.Declared,
-		"fsm.db/ELASTICKV-MVCC-PROTECTED-MIGRATION":                       &f.SignedProofFile,
-		encryption.SidecarFilename:                                        &f.Sidecar,
-		inventoryEncryptionDir + "/" + encryption.SidecarFilename:         &f.Sidecar,
-		BootstrapOfflineDataPath + "/" + atomicdir.SnapshotGenerationFile: &f.SnapshotGeneration,
-		"mvcc-sender-cutover.v1":                                          &f.SenderCutover,
-		"mvcc-wal.commit":                                                 &f.RecoveryReceipt,
+		raftbootstrap.IntentFile:                                        &f.IntentFile,
+		raftbootstrap.PolicyFile:                                        &f.PolicyFile,
+		"fsm.db/ELASTICKV-MVCC-FORMAT":                                  &f.Declared,
+		"fsm.db/ELASTICKV-MVCC-PROTECTED-MIGRATION":                     &f.SignedProofFile,
+		encryption.SidecarFilename:                                      &f.Sidecar,
+		inventoryEncryptionDir + "/" + encryption.SidecarFilename:       &f.Sidecar,
+		BootstrapOfflineDataPath + "/" + etcd.FSMSnapshotGenerationFile: &f.SnapshotGeneration,
+		"mvcc-sender-cutover.v1":                                        &f.SenderCutover,
+		"mvcc-wal.commit":                                               &f.RecoveryReceipt,
 	} {
 		info, err := os.Lstat(filepath.Join(dir, name))
 		if os.IsNotExist(err) {

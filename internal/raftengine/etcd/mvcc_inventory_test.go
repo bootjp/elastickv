@@ -30,6 +30,23 @@ func TestMVCCInventorySnapshotVerificationCancellation(t *testing.T) {
 	require.GreaterOrEqual(t, cut.reads, 2)
 }
 
+func TestMVCCInventoryInlineSnapshotReadCancellation(t *testing.T) {
+	dir := t.TempDir()
+	data := bytes.Repeat([]byte{'x'}, 64<<10)
+	snapshot := &raftpb.Snapshot{Metadata: testSnapshotMetadata(3, 1, []uint64{7}), Data: data}
+	require.NoError(t, snap.New(zap.NewNop(), dir).SaveSnap(snapshot))
+	path := snapPath(dir, 1, 3)
+	got, err := readBaselineSnapshot(t.Context(), path)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(got, snapshot))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cut := &inventoryPayloadCancelContext{Context: ctx, cancel: cancel}
+	_, err = readBaselineSnapshot(cut, path)
+	require.ErrorIs(t, err, context.Canceled)
+	require.GreaterOrEqual(t, cut.reads, 2)
+}
+
 type inventoryPayloadCancelContext struct {
 	context.Context
 	cancel context.CancelFunc
@@ -51,7 +68,9 @@ func TestMVCCInventoryWAL(t *testing.T) {
 		require.NoError(t, os.MkdirAll(cacheDir, 0o700))
 		saveRestartDigest(cacheDir, [32]byte{1})
 		require.FileExists(t, filepath.Join(cacheDir, restartHeaderFile))
+		classified := false
 		read := func(r io.Reader, index uint64, _ bool) (string, error) {
+			classified = true
 			require.Equal(t, uint64(3), index)
 			data, err := io.ReadAll(r)
 			require.NoError(t, err)
@@ -60,6 +79,7 @@ func TestMVCCInventoryWAL(t *testing.T) {
 		}
 		_, err := InspectOfflineMVCCWAL(t.Context(), o.DataDir, nil, read)
 		require.Error(t, err)
+		require.False(t, classified)
 		result, err := InspectOfflineMVCCWAL(t.Context(), o.DataDir, o.Ownership, read)
 		require.NoError(t, err)
 		require.Equal(t, uint64(3), result.Commit)
@@ -82,13 +102,15 @@ func TestMVCCInventoryWAL(t *testing.T) {
 }
 
 func TestMVCCInventoryJointMembershipJSON(t *testing.T) {
-	wire, err := json.Marshal(OfflineMVCCWAL{Outgoing: inventoryIDs([]uint64{^uint64(0), 7}), LearnersNext: []string{"8"}})
+	wire, err := json.Marshal(OfflineMVCCWAL{Outgoing: inventoryIDs([]uint64{^uint64(0), 7}), LearnersNext: []string{"8"}, AutoLeave: true})
 	require.NoError(t, err)
 	var got struct {
 		Outgoing     []string `json:"outgoing_voters"`
 		LearnersNext []string `json:"learners_next"`
+		AutoLeave    bool     `json:"auto_leave"`
 	}
 	require.NoError(t, json.Unmarshal(wire, &got))
+	require.True(t, got.AutoLeave)
 	require.Equal(t, []string{"7", "18446744073709551615"}, got.Outgoing)
 	require.Equal(t, []string{"8"}, got.LearnersNext)
 }

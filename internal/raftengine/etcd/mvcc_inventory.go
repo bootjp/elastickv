@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
 	"go.etcd.io/raft/v3/confchange"
@@ -21,6 +22,9 @@ import (
 // ErrOfflineMVCCSnapshotPending means startup can change the snapshot
 // selection. Do not identify a recovery boundary for this generation.
 var ErrOfflineMVCCSnapshotPending = errors.New("pending offline snapshot publication")
+
+// FSMSnapshotGenerationFile identifies the durable Raft snapshot installation record.
+const FSMSnapshotGenerationFile = atomicdir.SnapshotGenerationFile
 
 // OfflineMVCCWAL is an observation, not a verified recovery receipt.
 // A zero configuration index means the epoch could not be reconstructed.
@@ -42,6 +46,7 @@ type OfflineMVCCWAL struct {
 	Learners           []string `json:"learners"`
 	Outgoing           []string `json:"outgoing_voters,omitempty"`
 	LearnersNext       []string `json:"learners_next,omitempty"`
+	AutoLeave          bool     `json:"auto_leave,omitempty"`
 	ExternalOrigin     bool     `json:"external_origin"`
 	BoundIdentity      bool     `json:"bound_identity"`
 }
@@ -116,7 +121,7 @@ func inspectInventoryGeneration(ctx context.Context, dir string, image *baseline
 func selectInventorySnapshot(ctx context.Context, dir string, image *baselineWALImage) (*raftpb.Snapshot, error) {
 	var unmatched uint64
 	selected := &raftpb.Snapshot{}
-	err := walkBaselineSnapshots(dir, image, func(name string, candidate *raftpb.Snapshot, matches bool) error {
+	err := walkBaselineSnapshots(ctx, dir, image, func(name string, candidate *raftpb.Snapshot, matches bool) error {
 		meta := candidate.GetMetadata()
 		if meta.GetTerm() == 0 || meta.GetIndex() == 0 || name != raftSnapshotFileName(candidate) {
 			return errors.New("snapshot filename and metadata disagree")
@@ -168,7 +173,7 @@ func inspectWALGeneration(ctx context.Context, image *baselineWALImage, snapshot
 		SnapshotIndex: b.SnapshotIndex, SnapshotTerm: b.SnapshotTerm, BaseDigest: hex.EncodeToString(b.BaseDigest[:]),
 		CommittedDigest: hex.EncodeToString(b.Committed[:]), PhysicalDigest: hex.EncodeToString(b.Physical[:]),
 		ConfigurationIndex: index, Voters: inventoryIDs(state.Voters), Learners: inventoryIDs(state.Learners),
-		Outgoing: inventoryIDs(state.VotersOutgoing), LearnersNext: inventoryIDs(state.LearnersNext),
+		Outgoing: inventoryIDs(state.VotersOutgoing), LearnersNext: inventoryIDs(state.LearnersNext), AutoLeave: state.GetAutoLeave(),
 		BoundIdentity: verifyWALIdentity(image.metadata, nil) != nil,
 	}, nil
 }

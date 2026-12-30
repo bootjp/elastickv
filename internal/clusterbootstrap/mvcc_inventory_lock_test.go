@@ -102,6 +102,34 @@ type inventoryLockProbeContext struct {
 	probe func()
 }
 
+func TestMVCCInventoryRechecksWALAfterReadingFSM(t *testing.T) {
+	dir := inventoryFixture(t, 2, "EKVPBBL2")
+	segments, err := filepath.Glob(filepath.Join(dir, "wal", "*.wal"))
+	require.NoError(t, err)
+	require.Len(t, segments, 1)
+	body, err := os.ReadFile(segments[0])
+	require.NoError(t, err)
+	replacement := filepath.Join(dir, "replacement")
+	require.NoError(t, os.WriteFile(replacement, body, 0o600))
+
+	var report MVCCInventory
+	var checks int
+	ctx := inventoryLockProbeContext{Context: t.Context(), probe: func() {
+		if report.WAL == nil || checks == 2 {
+			return
+		}
+		checks++
+		if checks == 2 {
+			require.NoError(t, os.Rename(replacement, segments[0]))
+		}
+	}}
+	report.inspectWithOwnership(ctx, dir)
+	require.Equal(t, 2, checks)
+	require.Contains(t, report.Blockers, "invalid_raft_generation")
+	require.Nil(t, report.WAL)
+	require.Nil(t, report.FSM)
+}
+
 func (c inventoryLockProbeContext) Err() error {
 	c.probe()
 	return c.Context.Err()

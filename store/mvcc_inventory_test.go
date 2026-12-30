@@ -60,6 +60,14 @@ func TestMVCCInventoryRejectsTruncatedPendingRetention(t *testing.T) {
 	require.True(t, report.History.PendingCompaction)
 }
 
+func TestMVCCInventoryRejectsTruncatedMinimumRetention(t *testing.T) {
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, st.SetDurableAppliedIndex(4))
+	require.NoError(t, st.db.Set(st.keys.meta(metaMinRetainedTSBytes), []byte{1}, pebble.Sync))
+	_, err := InspectOfflineMVCC(t.Context(), st.dir, st.db, 4)
+	require.ErrorContains(t, err, "truncated MVCC retention marker")
+}
+
 func TestMVCCInventoryHistoryCursor(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()

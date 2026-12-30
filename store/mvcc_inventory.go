@@ -514,6 +514,9 @@ func inventoryRowEncryption(key, value []byte) (bool, error) {
 		if bytes.Equal(raw, metaPendingMinRetainedTSBytes) && len(value) < timestampSize {
 			return false, errors.New("truncated pending MVCC retention marker")
 		}
+		if bytes.Equal(raw, metaMinRetainedTSBytes) && len(value) < timestampSize {
+			return false, errors.New("truncated MVCC retention marker")
+		}
 		if !IsRaftControlMetadataKey(raw) {
 			return bytes.Equal(raw, encryptionCheckpointKey) || encryption.IsRegistryKey(raw), nil
 		}
