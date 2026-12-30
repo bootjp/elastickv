@@ -26,7 +26,10 @@ func TestDynamoItemRejectUnframed(t *testing.T) {
 	require.NoError(t, err)
 	for _, data := range [][]byte{single, prependByte(raftEncodeSingle, single), batch, prependByte(raftEncodeBatch, batch)} {
 		st := store.NewMVCCStore()
-		f := NewKvFSMWithHLC(st, NewHLC(), WithRouteHistory(nil, 1))
+		f := newKVFSMWithHLC(st, NewHLC(), WithRouteHistory(nil, 1))
+		require.ErrorIs(t, f.ValidateAttemptProposal(t.Context(), 1, data, func() *raftengine.NativeConfiguration {
+			return &raftengine.NativeConfiguration{Index: 1, Voters: []uint64{1}}
+		}), ErrDynamoReceiptInactive)
 		require.IsType(t, (*haltApplyResponse)(nil), f.Apply(data))
 		require.Zero(t, st.LastCommitTS())
 		require.NoError(t, st.Close())

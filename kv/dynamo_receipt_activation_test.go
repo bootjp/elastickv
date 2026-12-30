@@ -211,6 +211,10 @@ func TestDynamoReceiptFollowerSnapshotCut(t *testing.T) {
 	shards := NewShardStore(routes, map[uint64]*ShardGroup{7: g})
 	key := []byte(DynamoItemPrefix + "t|1|a")
 	require.ErrorIs(t, g.CheckTxnAttempt(ctx), ErrTxnAttemptInactive)
+	canKeepV4, err := shards.CanForwardDynamoTableReceipt(ctx, key)
+	require.NoError(t, err)
+	require.True(t, canKeepV4)
+
 	ok, err := shards.CanForwardDynamoItemReceipt(ctx, key)
 	require.NoError(t, err)
 	require.True(t, ok)

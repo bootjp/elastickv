@@ -395,6 +395,17 @@ func (d *DynamoDBServer) chooseNewItemReceipt(ctx context.Context, req *kv.Opera
 			return false, nil
 		}
 	}
+	if legacy && !d.canStampItemAttempt(key) {
+		if gate, ok := d.store.(interface {
+			CanForwardDynamoTableReceipt(context.Context, []byte) (bool, error)
+		}); ok {
+			forward, err := gate.CanForwardDynamoTableReceipt(ctx, key)
+			if err != nil {
+				return false, errors.WithStack(err)
+			}
+			legacy = !forward
+		}
+	}
 	return legacy, d.selectItemReceipt(ctx, req, key, legacy)
 }
 

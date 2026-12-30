@@ -222,3 +222,34 @@ func (g *ShardGroup) canForwardRecoveredReceipt(ctx context.Context, group uint6
 	}
 	return len(prior) == 1+sha256.Size && prior[0] == raftEncodeTxnAttemptActivation && bytes.Equal(prior[1:], marker[len(marker)-sha256.Size:]), nil
 }
+
+// CanForwardDynamoTableReceipt preserves the V4 attempt when snapshot
+// installation leaves the follower with a conservative configuration index.
+// The owner revalidates its own certificate before admitting that attempt.
+func (s *ShardStore) CanForwardDynamoTableReceipt(ctx context.Context, primary []byte) (bool, error) {
+	_, g, version, ok := s.routeAndGroupForKeyWithVersion(primary)
+	if !ok || g == nil || g.Store == nil || g.Engine == nil {
+		return false, nil
+	}
+	if g.Engine.State() != raftengine.StateFollower {
+		return false, nil
+	}
+	if !s.fenceItemReceiptFormat(ctx, g, version) {
+		return false, ErrTxnAttemptInactive
+	}
+	return g.hasDynamoTableReceiptMarker(ctx)
+}
+
+func (g *ShardGroup) hasDynamoTableReceiptMarker(ctx context.Context) (bool, error) {
+	marker, err := g.Store.GetAt(store.WithInternalControlRead(ctx, attemptControlKey), attemptControlKey, math.MaxUint64)
+	if errors.Is(err, store.ErrKeyNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, errors.WithStack(err)
+	}
+	if len(marker) != 1+sha256.Size || marker[0] != raftEncodeTxnAttemptActivation {
+		return false, ErrTxnAttemptInactive
+	}
+	return true, nil
+}

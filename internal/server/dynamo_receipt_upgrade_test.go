@@ -65,6 +65,7 @@ func TestDynamoReceiptRollingUpgrade(t *testing.T) {
 	target := (leader + 1) % len(c.nodes)
 	c.transfer(leader, target)
 	c.put(target, 5)
+	// No HTTP leader map is configured. This write uses the owner RPC.
 	c.put((target+1)%len(c.nodes), 6)
 	c.drain()
 	require.Equal(t, before, c.checkReplicas(true, 3), "the pre-cut table receipt changed")
@@ -89,10 +90,10 @@ type receiptProcess struct {
 }
 
 type receiptCluster struct {
-	t                *testing.T
-	dir              string
-	nodes            []receiptProcess
-	members, mapping string
+	t       *testing.T
+	dir     string
+	nodes   []receiptProcess
+	members string
 }
 
 func newReceiptCluster(t *testing.T) *receiptCluster {
@@ -100,15 +101,12 @@ func newReceiptCluster(t *testing.T) *receiptCluster {
 	endpoints, listeners := allocateBootstrapE2EEndpoints(t, 3)
 	closeBootstrapE2EListeners(listeners)
 	c := &receiptCluster{t: t, dir: t.TempDir(), members: bootstrapMembersArg(endpoints)}
-	var mapping []string
 	for _, ep := range endpoints {
 		conn, err := grpc.NewClient(ep.raftAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = conn.Close() })
 		c.nodes = append(c.nodes, receiptProcess{bootstrapE2EEndpoint: ep, admin: pb.NewRaftAdminClient(conn)})
-		mapping = append(mapping, ep.raftAddr+"="+ep.dynamoAddr)
 	}
-	c.mapping = strings.Join(mapping, ",")
 	return c
 }
 
@@ -122,7 +120,7 @@ func (c *receiptCluster) start(i int, baseline string, required bool) {
 		args = []string{"-test.run=^TestShutdownProcess$", "--"}
 	}
 	args = append(args, "--raftId="+n.id, "--raftDataDir="+c.dir, "--address="+n.raftAddr, "--raftBootstrapMembers="+c.members,
-		"--raftDynamoMap="+c.mapping, "--dynamoAddress="+n.dynamoAddr, "--healthAddress="+n.redisAddr,
+		"--dynamoAddress="+n.dynamoAddr, "--healthAddress="+n.redisAddr,
 		"--redisAddress=", "--s3Address=", "--sqsAddress=", "--metricsAddress=", "--pprofAddress=")
 	cmd := exec.CommandContext(t.Context(), binary, args...)
 	mode := "0"
