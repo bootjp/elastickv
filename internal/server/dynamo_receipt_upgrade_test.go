@@ -38,6 +38,8 @@ func TestDynamoReceiptRollingUpgrade(t *testing.T) {
 	}
 	leader := c.waitLeader()
 	c.call(leader, "CreateTable", `{"TableName":"receipt-test","AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],"KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],"BillingMode":"PAY_PER_REQUEST"}`)
+	// Allow the V4 capability round to finish before the first item.
+	time.Sleep(6 * time.Second)
 	c.put(leader, 0)
 	// Transfer to an upgraded node while both other replicas are legacy.
 	for j := 1; j <= len(c.nodes); j++ {
@@ -253,8 +255,11 @@ func (c *receiptCluster) checkReplicas(required bool, count int) []*store.KVPair
 		require.NoError(c.t, err)
 		table := c.scan(db, "!txn|meta|attempt|")
 		items := c.scan(db, "!txn|meta|ddb-item|")
-		require.NoError(c.t, db.Close())
 		require.Len(c.t, table, 1)
+		if !required {
+			c.checkTableReceiptHistory(db, table[0].Key)
+		}
+		require.NoError(c.t, db.Close())
 		require.Len(c.t, items, count)
 		all := slices.Concat(table, items)
 		if first == nil {
@@ -271,4 +276,18 @@ func (c *receiptCluster) scan(db store.MVCCStore, prefix string) []*store.KVPair
 	result, err := db.ScanAt(c.t.Context(), []byte(prefix), []byte(strings.TrimSuffix(prefix, "|")+"}"), 20, math.MaxUint64)
 	require.NoError(c.t, err)
 	return result
+}
+
+func (c *receiptCluster) checkTableReceiptHistory(db store.MVCCStore, receipt []byte) {
+	c.t.Helper()
+	items := c.scan(db, "!ddb|item|")
+	require.Len(c.t, items, len(c.nodes)+1)
+	for _, item := range items {
+		ts, found, err := db.LatestCommitTS(c.t.Context(), item.Key)
+		require.NoError(c.t, err)
+		require.True(c.t, found)
+		exists, err := db.CommittedVersionAt(c.t.Context(), receipt, ts)
+		require.NoError(c.t, err)
+		require.True(c.t, exists, "missing V4 receipt at item commit %d", ts)
+	}
 }

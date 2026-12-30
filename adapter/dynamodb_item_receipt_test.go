@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -67,6 +68,7 @@ type itemFormatCoordinator struct {
 	remote            bool
 	otherDefault      bool
 	rejectBeforeApply bool
+	allowFollowup     bool
 	firstLock         func(*kv.OperationGroup[kv.OP]) error
 }
 
@@ -76,7 +78,15 @@ func (c *itemFormatCoordinator) Dispatch(ctx context.Context, req *kv.OperationG
 	if isDynamoSnapshotSealRequest(req) {
 		return c.dedupTestCoordinator.Dispatch(ctx, req)
 	}
-	c.writes = append(c.writes, *req)
+	record := *req
+	record.ReadKeys = make([][]byte, len(req.ReadKeys))
+	for i, key := range req.ReadKeys {
+		record.ReadKeys[i] = bytes.Clone(key)
+	}
+	c.writes = append(c.writes, record)
+	if c.allowFollowup && len(c.writes) > 1 {
+		return c.occAdapterCoordinator.Dispatch(ctx, req)
+	}
 	if c.firstLock != nil {
 		if len(c.writes) == 1 {
 			return nil, c.firstLock(req)
@@ -89,6 +99,10 @@ func (c *itemFormatCoordinator) Dispatch(ctx context.Context, req *kv.OperationG
 	if len(c.writes) > 1 {
 		return nil, store.ErrWriteConflict
 	}
+	return c.applyFirstWrite(ctx, req)
+}
+
+func (c *itemFormatCoordinator) applyFirstWrite(ctx context.Context, req *kv.OperationGroup[kv.OP]) (*kv.CoordinateResponse, error) {
 	resp, err := c.occAdapterCoordinator.Dispatch(ctx, req)
 	if err != nil {
 		return nil, err
@@ -132,6 +146,10 @@ func TestItemWriteDedupPreservesFormatAcrossCut(t *testing.T) {
 		require.Equal(t, first.TxnAttemptID, second.TxnAttemptID)
 		require.Equal(t, first.PrimaryKey, second.PrimaryKey)
 		require.Equal(t, kv.ObservedRouteVersionZero, second.ObservedRouteVersion)
+		key, err := dedupItemTable().itemKeyFromAttributes(appendListInput().Key)
+		require.NoError(t, err)
+		require.Contains(t, first.ReadKeys, dynamoItemSnapshotSealKey("jepsen_append", 1, key))
+		require.Equal(t, first.ReadKeys, second.ReadKeys)
 		require.Equal(t, 1, st.probes, "a reuse must not renegotiate")
 		require.Equal(t, []string{"1", "2", "3"}, readListValues(t, server, dedupItemTable()))
 	}
@@ -455,4 +473,26 @@ func checkItemStampedLock(t *testing.T, verdict error) {
 	require.NotEqual(t, first.TxnAttemptID, next.TxnAttemptID)
 	require.Zero(t, next.PrevCommitTS)
 	require.Equal(t, []string{"1", "2", "3", "3"}, readListValues(t, server, dedupItemTable()))
+}
+
+func TestItemWriteDedupLostReplyRecreatedTable(t *testing.T) {
+	server, st, coord := newItemFormatServer(t, true)
+	coord.allowFollowup = true
+	coord.err = raftengine.ErrLeadershipLost
+	schema := dedupItemTable()
+	old, err := schema.itemKeyFromAttributes(appendListInput().Key)
+	require.NoError(t, err)
+	coord.after = func() {
+		schema.Generation = 2
+		writer := newDynamoFixtureWriter(t, st)
+		writer.nextTS = coord.writes[0].CommitTS + 1
+		writer.writeSchema(schema)
+	}
+	plan, err := server.updateItemWithRetry(t.Context(), appendListInput())
+	require.NoError(t, err)
+	require.NotNil(t, plan)
+	require.Equal(t, uint64(2), plan.generation)
+	_, err = st.GetAt(t.Context(), old, ^uint64(0))
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
+	require.Equal(t, []string{"3"}, readListValues(t, server, schema))
 }
