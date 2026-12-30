@@ -1937,35 +1937,41 @@ func checkV4MissingCutoverEvidence(t *testing.T, peer int, id uint64, missing st
 	require.Contains(t, failure.message, want)
 }
 
+type v4CutoverAttempt struct {
+	name                     string
+	refusal                  error
+	ambiguous, markerApplied bool
+}
+
 func TestV4ReservationCutoverDataFloor(t *testing.T) {
 	lost := status.Error(codes.Canceled, "context canceled while waiting for connections to become ready")
-	for _, tc := range []struct {
-		name      string
-		refusal   error
-		ambiguous bool
-	}{
-		{"initial", nil, false},
-		{"refused", raftadmission.ErrStale, false},
-		{"interrupted", lost, true},
+	for _, tc := range []v4CutoverAttempt{
+		{name: "initial"},
+		{name: "refused", refusal: raftadmission.ErrStale},
+		{name: "interrupted", refusal: lost, ambiguous: true},
+		{name: "term change after marker", refusal: kv.ErrTSONotLeader, markerApplied: true},
+		{name: "disconnect after marker", refusal: status.Error(codes.Unavailable, "lost cutover"), ambiguous: true, markerApplied: true},
 	} {
-		for _, previous := range []uint64{42, 99, 100, 101} {
-			t.Run(fmt.Sprintf("%s/previous=%d", tc.name, previous), func(t *testing.T) {
+		for _, w := range []struct{ previous, timestamp uint64 }{
+			{42, 43}, {42, 101}, {99, 100}, {99, 101}, {100, 101}, {101, 102},
+		} {
+			t.Run(fmt.Sprintf("%s/previous=%d/timestamp=%d", tc.name, w.previous, w.timestamp), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					checkV4CutoverDataFloor(t, tc.refusal, tc.ambiguous, previous)
+					checkV4CutoverDataFloor(t, tc, w.previous, w.timestamp)
 				})
 			})
 		}
 	}
 }
 
-func checkV4CutoverDataFloor(t *testing.T, refusal error, ambiguous bool, previous uint64) {
+func checkV4CutoverDataFloor(t *testing.T, tc v4CutoverAttempt, previous, timestamp uint64) {
 	t.Helper()
 	// The group-zero snapshot still holds 42, while the initial term
 	// floor must include the data commit at 100.
 	state := kv.NewTSOStateMachine(kv.NewHLC())
 	applyV4ReservationEnd(t, state, 42)
 	want := 1
-	if refusal != nil {
+	if tc.refusal != nil {
 		want++
 	}
 	calls := 0
@@ -1973,24 +1979,32 @@ func checkV4CutoverDataFloor(t *testing.T, refusal error, ambiguous bool, previo
 		calls++
 		require.LessOrEqual(t, calls, want)
 		if calls < want {
-			return true, refusal
+			// The term check can fail after commitCutover but before allocation.
+			if tc.markerApplied {
+				require.Nil(t, state.Apply([]byte("\x07TSOC\x01")))
+			}
+			return true, tc.refusal
 		}
-		require.Nil(t, state.Apply([]byte("\x07TSOC\x01")))
+		require.Equal(t, tc.markerApplied, state.CutoverActive())
+		require.Equal(t, uint64(42), state.AllocationFloor())
+		if !tc.markerApplied {
+			require.Nil(t, state.Apply([]byte("\x07TSOC\x01")))
+		}
 		if previous > 100 {
 			applyV4ReservationEnd(t, state, previous)
 		}
-		r.PreviousAllocationFloor, r.Timestamp = previous, max(previous, 100)+1
+		r.PreviousAllocationFloor, r.Timestamp = previous, timestamp
 		applyV4ReservationEnd(t, state, r.Timestamp)
 		return true, nil
 	})
 	peers := v4CutoverTestPeers(t, leader, caller)
-	if previous < 100 || (previous > 100 && ambiguous) {
+	if previous < 100 || (previous > 100 && tc.ambiguous) {
 		failure := &v4ReservationFailure{TB: t}
 		require.PanicsWithValue(t, failure, func() { reserveV4InitialCutover(failure, t.Context(), peers) })
 		if previous < 100 {
 			require.Contains(t, failure.message, "invalid timestamp reservation")
 		} else {
-			require.Contains(t, failure.message, refusal.Error())
+			require.Contains(t, failure.message, tc.refusal.Error())
 		}
 	} else {
 		reserveV4InitialCutover(t, t.Context(), peers)
