@@ -151,6 +151,17 @@ flight at the latest sample. An explicit lost proposal receipt stays
 terminal even before its entry becomes visible. Test disconnects on the
 first and later attempts so a stale admission cannot mask a later loss.
 
+An earlier request can apply while a successful retry is already running.
+If a disconnect remains unresolved, compare the reply's previous floor
+with the pre-disconnect allocation and the validated Phase D marker.
+A value above both makes the earlier outcome ambiguous. Fail the split
+test with the original interruption even though the retry succeeded.
+This conservative check can also reject an unrelated higher term floor.
+A new marker alone, a jump in the issued HLC or a later allocation
+observed after issuance does not establish an intervening window.
+This check reports ambiguity. It cannot undo a committed reservation
+or prove exactly-once issuance when the reply shows no such advance.
+
 For an obsolete session hello, retry the local handshake only if the
 caller has published a newer generation. Sample the generation again
 on each attempt. Recheck the deadline after sampling because reading the
@@ -184,6 +195,12 @@ allocator failures on the first call.
 
 Capability checks embed peer errors in a protocol error. Distinguish a
 temporary probe refusal from a peer that actually lacks the protocol.
+When a floor probe fails, a missing Raft engine, missing local store or
+unexpected read-fence error is terminal. An election with no known
+leader and an explicit leadership transfer remain retryable. All can
+carry the same unavailable-floor status. Check real shard diagnostics
+in both modes and verify cancellation reaches an in-flight request.
+
 During floor discovery a wrong-group or unfenced watermark reports both
 an unavailable floor and a protocol violation. Stop on that violation.
 When a watermark read fails, check the embedded peer refusal before

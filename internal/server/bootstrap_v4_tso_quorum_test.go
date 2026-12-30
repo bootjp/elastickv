@@ -227,7 +227,7 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 			return 0, terminal
 		}
 		if err == nil {
-			return validateV4TimestampReservation(response, phaseD, applied, leader.state)
+			return retries.validateV4TimestampReservation(response, phaseD, applied, leader.state)
 		}
 		// The final term check can fail after commit with the same status
 		// as a preflight check. This fixture expects one reservation at a
@@ -327,13 +327,19 @@ func v4ReservationContextError(ctx context.Context) error {
 	return nil
 }
 
-func validateV4TimestampReservation(r *pb.GetTimestampResponse, phaseD bool, before uint64, state *kv.TSOStateMachine) (uint64, error) {
+func (retries v4ReservationRetries) validateV4TimestampReservation(r *pb.GetTimestampResponse, phaseD bool, before uint64, state *kv.TSOStateMachine) (uint64, error) {
 	floor := r.GetPhaseDFloor()
 	previous := r.GetPreviousAllocationFloor()
 	end := state.AllocationFloor()
 	if previous < max(before, floor) || r.GetTimestamp() <= previous || r.GetTimestamp() > end ||
 		!validV4ReservationHeader(r) || !matchesV4ReservationMode(r, phaseD, state) {
 		return 0, errors.Errorf("invalid timestamp reservation (phase D=%t, before=%d, end=%d): %v", phaseD, before, end, r)
+	}
+	// A disconnected request can apply after the retry has started but
+	// before it reserves its own window. The previous floor exposes this
+	// ambiguity. A new Phase D marker can legitimately raise that floor.
+	if retries.interrupted != nil && previous > max(retries.before, floor) {
+		return 0, errors.Wrapf(retries.interrupted, "intervening allocation on retry (before=%d, marker=%d, previous=%d)", retries.before, floor, previous)
 	}
 	return floor, nil
 }
@@ -481,19 +487,27 @@ func retryableV4Unavailable(message string, phaseD bool) bool {
 		return phaseD && retryableV4ProtocolCheck(detail)
 	}
 	primary, _, _ := strings.Cut(cause, "\n")
-	// A remote watermark read wraps even malformed responses as an
-	// unavailable floor. Keep the actual peer refusal authoritative.
+	// Both elections and permanent shard setup errors carry the same
+	// sentinel. Use the detail from the local fence or the remote probe.
 	if detail, floor := strings.CutSuffix(primary, ": "+kv.ErrTSOCommitFloorUnavailable.Error()); floor {
-		if _, peer, read := strings.Cut(detail, " watermark: "); read {
-			return retryableV4PeerProbe(peer, phaseD)
-		}
+		return retryableV4FloorCheck(detail, phaseD)
+	}
+	return primary == kv.ErrTSOCommitFloorUnavailable.Error() || transientV4AllocatorCause(primary)
+}
+
+func retryableV4FloorCheck(detail string, phaseD bool) bool {
+	if _, peer, read := strings.Cut(detail, " watermark: "); read {
+		return retryableV4PeerProbe(peer, phaseD)
+	}
+	if _, reason, fenced := strings.Cut(detail, " leader: "); fenced {
 		// Local ReadIndex failures are formatted into the floor error.
 		// A missed deadline is distinct from an unavailable leader.
-		if _, reason, fenced := strings.Cut(detail, " leader: "); fenced && v4ProbeDeadline(reason) {
-			return phaseD
-		}
+		reason = strings.TrimPrefix(reason, raftengine.ErrNativeAdmissionDenied.Error()+": ")
+		return retryableV4PeerProbe(reason, phaseD) || transientV4AllocatorCause(reason)
 	}
-	return transientV4AllocatorCause(primary)
+	return detail == "tso initialize leader term commit floor" ||
+		strings.HasSuffix(detail, " has no known leader") ||
+		strings.HasSuffix(detail, " is not led by this node")
 }
 
 func transientV4AllocatorCause(primary string) bool {
@@ -510,7 +524,7 @@ func transientV4AllocatorCause(primary string) bool {
 	}
 	for _, cause := range []string{
 		"etcd raft engine is not leader", "etcd raft leadership transfer is in progress",
-		kv.ErrTSOCommitFloorUnavailable.Error(), kv.ErrCeilingExpired.Error(), kv.ErrTSOPhaseDActivationPending.Error(),
+		kv.ErrCeilingExpired.Error(), kv.ErrTSOPhaseDActivationPending.Error(),
 		raftadmission.ErrClosed.Error(), raftadmission.ErrStale.Error(), raftengine.ErrLeadershipLost.Error(),
 		raftengine.ErrNotLeader.Error(), raftengine.ErrLeadershipTransferInProgress.Error(), raftengine.ErrStaleAdmissionTerm.Error(),
 	} {
@@ -910,6 +924,41 @@ func TestV4ReservationMembershipProbe(t *testing.T) {
 	}
 }
 
+func TestV4ReservationShardSetup(t *testing.T) {
+	for _, tc := range []struct {
+		reason string
+		retry  bool
+	}{
+		{"has no raft engine", false},
+		{"has no local store", false},
+		{"has no known leader", true},
+		{"invalid read fence", false},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			group := &kv.ShardGroup{}
+			if tc.reason != "has no local store" {
+				group.Store = store.NewMVCCStore()
+			}
+			if tc.reason != "has no raft engine" {
+				engine := &raftenginetest.StubEngine{}
+				engine.StateValue = raftengine.StateFollower
+				if tc.reason == "invalid read fence" {
+					engine.StateValue, engine.ReadErr = raftengine.StateLeader, errors.New(tc.reason)
+				}
+				group.Engine = engine
+			}
+			shards := kv.NewShardStore(nil, map[uint64]*kv.ShardGroup{17: group})
+			t.Cleanup(func() { require.NoError(t, shards.Close()) })
+			_, err := shards.GlobalCommittedTimestampFloor(t.Context())
+			require.ErrorIs(t, err, kv.ErrTSOCommitFloorUnavailable)
+			require.ErrorContains(t, err, tc.reason)
+			refusal := status.Error(codes.Unavailable, "reserve dedicated TSO window: tso initialize leader term commit floor: "+err.Error())
+			checkV4ReservationRefusal(t, refusal, false, tc.retry)
+			checkV4ReservationRefusal(t, refusal, true, tc.retry)
+		})
+	}
+}
+
 func TestV4ReservationLocalWatermarkDeadline(t *testing.T) {
 	// ReadIndex errors are rendered into the floor error by the shard store.
 	// Exercise that path to keep the status text in sync with the local leader.
@@ -1226,6 +1275,34 @@ func TestV4ReservationDeadlineDuringBackoff(t *testing.T) {
 	})
 }
 
+func TestV4ReservationParentInterruptsRPC(t *testing.T) {
+	for _, phaseD := range []bool{false, true} {
+		for _, cancelAt := range []int{1, 2, 3} {
+			synctest.Test(t, func(t *testing.T) {
+				parent, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				calls := 0
+				start := time.Now()
+				floor, err := runV4ReservationProbe(t, parent, phaseD, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
+					calls++
+					require.NoError(t, ctx.Err())
+					if calls < cancelAt {
+						return true, raftadmission.ErrStale
+					}
+					time.AfterFunc(20*time.Millisecond, cancel)
+					<-ctx.Done()
+					require.ErrorIs(t, ctx.Err(), context.Canceled)
+					return true, ctx.Err()
+				})
+				require.ErrorIs(t, err, context.Canceled)
+				require.Zero(t, floor)
+				require.Equal(t, cancelAt, calls)
+				require.Equal(t, time.Duration(cancelAt-1)*100*time.Millisecond+20*time.Millisecond, time.Since(start))
+			})
+		}
+	}
+}
+
 func TestV4ReservationCanceledDuringBackoff(t *testing.T) {
 	for _, phaseD := range []bool{false, true} {
 		for _, wantCalls := range []int{1, 2} {
@@ -1525,15 +1602,17 @@ func TestV4ReservationLateApplyAfterDisconnect(t *testing.T) {
 						}
 					}
 				}
-				synctest.Test(t, func(t *testing.T) {
-					checkV4UnchangedAfterDisconnect(t, phaseD, tc.refusal)
-				})
+				for _, replay := range []bool{false, true} {
+					synctest.Test(t, func(t *testing.T) {
+						checkV4UnchangedAfterDisconnect(t, phaseD, tc.refusal, replay)
+					})
+				}
 			}
 		})
 	}
 }
 
-func checkV4UnchangedAfterDisconnect(t *testing.T, phaseD bool, refusal error) {
+func checkV4UnchangedAfterDisconnect(t *testing.T, phaseD bool, refusal error, replay bool) {
 	t.Helper()
 	state := newV4ReservationState(t, phaseD)
 	// The real quorum starts with a legacy allocation at 42.
@@ -1551,12 +1630,22 @@ func checkV4UnchangedAfterDisconnect(t *testing.T, phaseD bool, refusal error) {
 		if calls == 1 {
 			return true, refusal
 		}
+		if replay {
+			r.PreviousAllocationFloor, r.Timestamp = 41, 42
+			return true, nil
+		}
 		r.PreviousAllocationFloor, r.Timestamp = 42, 43
 		applyV4ReservationEnd(t, state, 43)
 		return true, nil
 	})
-	require.NoError(t, err)
 	require.Equal(t, 2, calls)
+	if replay {
+		require.ErrorContains(t, err, "invalid timestamp reservation")
+		require.Zero(t, floor)
+		require.Equal(t, uint64(42), state.AllocationFloor())
+		return
+	}
+	require.NoError(t, err)
 	require.Equal(t, state.PhaseDFloor(), floor)
 	require.Equal(t, uint64(43), state.AllocationFloor())
 }
@@ -1613,6 +1702,94 @@ func checkV4LateApply(t *testing.T, phaseD bool, refusal error, interrupted int,
 	require.Zero(t, floor)
 	require.Equal(t, interrupted, calls)
 	require.Equal(t, end, state.AllocationFloor())
+}
+
+func TestV4ReservationChecksWindowAfterInterruption(t *testing.T) {
+	lost := status.Error(codes.Unavailable, "lost reservation reply")
+	refused := raftadmission.ErrStale
+	for _, tc := range []struct {
+		name                     string
+		failures                 []error
+		previous, timestamp, end uint64
+		ambiguous                bool
+	}{
+		{"late first allocation", []error{lost}, 11, 12, 12, true},
+		{"refusal after disconnect", []error{lost, refused}, 11, 12, 12, true},
+		{"disconnect after refusal", []error{refused, lost}, 11, 12, 12, true},
+		{"physical tick", []error{lost}, 1 << 16, 1<<16 + 1, 1<<16 + 1, true},
+		{"definite refusal", []error{refused}, 11, 12, 12, false},
+		{"later allocation", []error{lost}, 10, 11, 12, false},
+		{"fresh physical tick", []error{lost}, 10, 1 << 16, 1 << 16, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, phaseD := range []bool{false, true} {
+				synctest.Test(t, func(t *testing.T) {
+					state := newV4ReservationState(t, phaseD)
+					applyV4ReservationEnd(t, state, 10)
+					calls := 0
+					floor, err := runV4ReservationWithState(t, t.Context(), phaseD, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
+						calls++
+						require.Equal(t, uint64(10), state.AllocationFloor())
+						if calls <= len(tc.failures) {
+							return true, tc.failures[calls-1]
+						}
+						// The retry is already in flight when the first allocation
+						// applies. Only its reply can now reveal the intervening window.
+						if tc.previous > 10 {
+							applyV4ReservationEnd(t, state, tc.previous)
+						}
+						r.PreviousAllocationFloor, r.Timestamp = tc.previous, tc.timestamp
+						applyV4ReservationEnd(t, state, tc.timestamp)
+						if tc.end > tc.timestamp {
+							applyV4ReservationEnd(t, state, tc.end)
+						}
+						return true, nil
+					})
+					require.Equal(t, len(tc.failures)+1, calls)
+					require.Equal(t, tc.end, state.AllocationFloor())
+					if tc.ambiguous {
+						require.ErrorIs(t, err, lost)
+						require.Zero(t, floor)
+						return
+					}
+					require.NoError(t, err)
+					require.Equal(t, state.PhaseDFloor(), floor)
+				})
+			}
+		})
+	}
+}
+
+func TestV4ReservationChecksFirstMarkerAfterInterruption(t *testing.T) {
+	lost := status.Error(codes.Unavailable, "lost first activation")
+	for _, previous := range []uint64{50, 51} {
+		synctest.Test(t, func(t *testing.T) {
+			state := newV4ReservationState(t, false)
+			applyV4ReservationEnd(t, state, 42)
+			calls := 0
+			floor, err := runV4ReservationWithState(t, t.Context(), true, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
+				calls++
+				if calls == 1 {
+					return true, lost
+				}
+				require.Nil(t, state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOD\x01"), 50)))
+				if previous > 50 {
+					applyV4ReservationEnd(t, state, previous)
+				}
+				r.PhaseDFloor, r.PreviousAllocationFloor, r.Timestamp = 50, previous, previous+1
+				applyV4ReservationEnd(t, state, r.Timestamp)
+				return true, nil
+			})
+			require.Equal(t, 2, calls)
+			if previous > 50 {
+				require.ErrorIs(t, err, lost)
+				require.Zero(t, floor)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, uint64(50), floor)
+		})
+	}
 }
 
 func TestV4ReservationInterruptedAcrossRefusals(t *testing.T) {
