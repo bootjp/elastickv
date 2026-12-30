@@ -128,7 +128,7 @@ Carry the format in the operation and metadata. Set the primary to the first wri
 deleted source), including the table generation and full encoded key,
 even when an index or old location sorts first. V4 retains the original
 minimum-key primary. Use a separate reserved
-`!txn|meta|ddb-item|SHA256(full primary)` receipt whose value binds
+`!txn|meta|ddb-item|<full primary><SHA256(full primary)>` receipt whose value binds
 the attempt ID and the digest. Commit this non-expiring record with
 user mutations and OCC checks. A retry probes its original namespace.
 Other adapters and multi-item transactions retain their existing rule.
@@ -188,8 +188,9 @@ Jepsen. Deployment-default Jepsen alone cannot exercise opt-in mode.
 ## Cost and rollback
 
 Baseline adoption recognizes both committed receipt namespaces. Live
-migration scans exclude both. Export cannot infer a route from either
-digest and requires a verified primary mapping.
+migration scans exclude both. A protected export verifies the V5 digest
+against the primary embedded in its receipt key before routing it by that
+primary. Older digest-only receipts still require a separate primary mapping.
 
 The latest receipt occupies space per written item, including after
 deletion. Reclamation and migration of historical V4 records are outside

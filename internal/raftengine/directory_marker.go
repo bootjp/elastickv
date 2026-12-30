@@ -1,6 +1,9 @@
 package raftengine
 
-import "github.com/bootjp/elastickv/internal/raftbootstrap"
+import (
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/cockroachdb/errors"
+)
 
 // EtcdDirectoryMarker describes the two fences on an unprotected etcd
 // directory. Protected markers always require a matching bootstrap intent
@@ -8,6 +11,12 @@ import "github.com/bootjp/elastickv/internal/raftbootstrap"
 type EtcdDirectoryMarker struct {
 	Fenced         bool
 	DynamoReceipts bool
+}
+
+// ReadDynamoReceiptFence reports the persisted protocol requirement for backup export.
+func ReadDynamoReceiptFence(dir string) (bool, error) {
+	required, err := raftbootstrap.DynamoReceiptFence(dir)
+	return required, errors.WithStack(err)
 }
 
 // ParseEtcdDirectoryMarker accepts only canonical on-disk forms. Legacy

@@ -4,11 +4,23 @@ import (
 	"crypto/sha256"
 	"testing"
 
+	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
+
+func TestDynamoItemReceiptMigrationUsesItemRoute(t *testing.T) {
+	primary := []byte(DynamoItemPrefix + "table|1|item")
+	receipt := store.DynamoItemReceiptKey(primary)
+	start := []byte("!txn|meta|")
+	bracket := distribution.MigrationBracket{Start: start, End: store.PrefixScanEnd(start), RequiresRouteKeyCheck: true}
+	route := dynamoRouteKey(primary)
+	require.Equal(t, route, routeFilterKey(receipt))
+	require.True(t, bracket.ContainsRoutedKey(receipt, route, store.PrefixScanEnd(route), routeFilterKey))
+	require.False(t, bracket.ContainsRoutedKey(receipt, []byte("r"), []byte("s"), routeFilterKey))
+}
 
 // The first two operations are planned against the same snapshot. The
 // unchanged V4 receipt serializes their commits even on different items.
@@ -93,7 +105,8 @@ func TestDynamoItemReceiptGeneration(t *testing.T) {
 		req := onePhaseReq(ts-5, ts, 0, key, []byte("v"))
 		require.NoError(t, applyItemAttempt(t, fsm, req))
 		digest := sha256.Sum256(key)
-		receipt := append([]byte(store.DynamoItemReceiptPrefix), digest[:]...)
+		receipt := append([]byte(store.DynamoItemReceiptPrefix), key...)
+		receipt = append(receipt, digest[:]...)
 		raw, found, err := reader.CommittedValueAt(t.Context(), receipt, ts)
 		require.NoError(t, err)
 		require.True(t, found)

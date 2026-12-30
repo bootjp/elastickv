@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/cockroachdb/errors"
 )
@@ -146,7 +146,7 @@ func buildManifest(
 	}
 	var required bool
 	if opts.GroupID != 0 {
-		required, err = raftbootstrap.DynamoReceiptFence(opts.DataDir)
+		required, err = raftengine.ReadDynamoReceiptFence(opts.DataDir)
 		if err != nil {
 			return nil, errors.Wrap(err, "read source DynamoDB item receipt fence")
 		}

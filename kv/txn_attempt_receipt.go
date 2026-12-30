@@ -30,14 +30,11 @@ func txnAttemptReceiptKey(primary []byte) []byte {
 	return append([]byte(txnAttemptPrefix), digest[:]...)
 }
 
-const dynamoItemReceiptPrefix = store.DynamoItemReceiptPrefix
-
 func (m TxnMeta) attemptReceiptKey() []byte {
 	if !m.DynamoItemReceipt {
 		return txnAttemptReceiptKey(m.PrimaryKey)
 	}
-	digest := sha256.Sum256(m.PrimaryKey)
-	return append([]byte(dynamoItemReceiptPrefix), digest[:]...)
+	return store.DynamoItemReceiptKey(m.PrimaryKey)
 }
 
 // Redis physical keys can contain a commit timestamp, entry ID, or cleanup

@@ -89,9 +89,9 @@ func (p *v4AliasProjection) selectedRoutes(key []byte, ts uint64) (base, delta b
 	if ts > p.cut || !p.containsPosition(key) {
 		return false, false, nil
 	}
-	// A receipt key stores SHA256(primary), not a route key. Neither
-	// selecting it by digest nor silently skipping it proves ownership.
-	if isTxnAttemptReceipt(key) {
+	// A digest alone cannot establish ownership. For V5, validate its
+	// primary mapping before invoking the bracket's normal route selector.
+	if isTxnAttemptReceipt(key) && DynamoItemReceiptPrimary(key) == nil {
 		return false, false, errors.Wrap(ErrMigrationOwnership, "transaction attempt receipt requires verified primary mapping")
 	}
 	if p.selectKey == nil {

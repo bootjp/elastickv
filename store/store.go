@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"io"
 
 	"github.com/cockroachdb/errors"
@@ -14,12 +15,36 @@ import (
 // single definition due to the store→kv import cycle.
 var txnInternalKeyPrefix = []byte("!txn|")
 
-// Attempt receipts are committed metadata. Their digest suffix cannot be
-// interpreted as a routing key by a migration scan.
+// Attempt receipts are committed metadata. V5 retains the physical item
+// primary so protected exports can verify receipt ownership.
 const (
 	TxnAttemptReceiptPrefix = "!txn|meta|attempt|"
 	DynamoItemReceiptPrefix = "!txn|meta|ddb-item|"
 )
+
+// DynamoItemReceiptKey binds a V5 receipt to its physical item primary.
+func DynamoItemReceiptKey(primary []byte) []byte {
+	digest := sha256.Sum256(primary)
+	key := append([]byte(DynamoItemReceiptPrefix), primary...)
+	return append(key, digest[:]...)
+}
+
+// DynamoItemReceiptPrimary returns a digest-verified primary for receipt routing.
+func DynamoItemReceiptPrimary(key []byte) []byte {
+	body, ok := bytes.CutPrefix(key, []byte(DynamoItemReceiptPrefix))
+	if !ok || len(body) <= sha256.Size {
+		return nil
+	}
+	primary := body[:len(body)-sha256.Size]
+	if !bytes.HasPrefix(primary, []byte("!ddb|item|")) {
+		return nil
+	}
+	digest := sha256.Sum256(primary)
+	if !bytes.Equal(digest[:], body[len(primary):]) {
+		return nil
+	}
+	return primary
+}
 
 func isTxnAttemptReceipt(key []byte) bool {
 	return bytes.HasPrefix(key, []byte(TxnAttemptReceiptPrefix)) || bytes.HasPrefix(key, []byte(DynamoItemReceiptPrefix))

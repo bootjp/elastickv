@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"log/slog"
 	"math"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
@@ -181,10 +182,18 @@ func (g *ShardGroup) activateDynamoReceipts(ctx context.Context, probe DynamoRec
 	if !ok {
 		return ErrDynamoReceiptInactive
 	}
+	return proposeDynamoActivation(ctx, p, term, group, n)
+}
+
+func proposeDynamoActivation(ctx context.Context, p raftengine.TermFencedProposer, term, group uint64, n raftengine.NativeConfiguration) error {
 	marker := dynamoActivationMarker(group, n)
 	ctx = context.WithValue(raftengine.WithProposalConfigurationFence(ctx, n.Index), dynamoReceiptProofKey{}, marker)
-	_, err = p.ProposeIfTerm(ctx, term, marker)
-	return errors.WithStack(err)
+	_, err := p.ProposeIfTerm(ctx, term, marker)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	slog.InfoContext(ctx, "DynamoDB item receipts activated", "group", group, "configuration_index", n.Index)
+	return nil
 }
 
 // CanForwardDynamoItemReceipt lets a follower use the replicated format
