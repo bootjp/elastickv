@@ -19,11 +19,12 @@ type inventorySnapshotCapacityRow struct {
 // retained even when the snapshot's own ledger is malformed. Snapshot scan
 // order gives each namespace the same order as a native Pebble range scan.
 type inventorySnapshotV4Capacity struct {
-	overflowed bool
-	rows       map[string][]inventorySnapshotCapacityRow
-	ledger     *v4ControlBudget
-	buffer     v4ControlBudget
-	orphan     bool
+	overflowed                      bool
+	rows                            map[string][]inventorySnapshotCapacityRow
+	ledger                          *v4ControlBudget
+	buffer                          v4ControlBudget
+	orphan                          bool
+	generationUsed, generationLimit GenerationCapacity
 }
 
 func (c *inventorySnapshotV4Capacity) visit(key, metadataKey, value []byte) error {
@@ -31,8 +32,13 @@ func (c *inventorySnapshotV4Capacity) visit(key, metadataKey, value []byte) erro
 	if !ok {
 		return nil
 	}
-	if bytes.Equal(name, []byte(v4IsolatedBudgetKey)) {
+	switch {
+	case bytes.Equal(name, []byte(v4IsolatedBudgetKey)):
 		return c.readLedger(key, value)
+	case bytes.Equal(name, []byte(generationPrefix+"usage")):
+		return c.readGenerationLimit(key, value)
+	case bytes.HasPrefix(name, []byte(generationPrefix+"r")):
+		return c.readGenerationReservation(key, name[len(generationPrefix)+1:], value)
 	}
 	if !c.orphan {
 		c.orphan = inventoryV4Orphan(name)
@@ -43,6 +49,25 @@ func (c *inventorySnapshotV4Capacity) visit(key, metadataKey, value []byte) erro
 		}
 	}
 	return nil
+}
+
+func (c *inventorySnapshotV4Capacity) readGenerationLimit(key, value []byte) error {
+	var decoder pebbleStore
+	body, err := decoder.decodeRaftControlValue(key, value)
+	if err != nil {
+		return err
+	}
+	c.generationLimit, err = decodeCapacity(body)
+	return err
+}
+
+func (c *inventorySnapshotV4Capacity) readGenerationReservation(key, reservation, value []byte) error {
+	var decoder pebbleStore
+	body, err := decoder.decodeRaftControlValue(key, value)
+	if err != nil {
+		return err
+	}
+	return c.generationUsed.addV4GenerationReservation(reservation, body)
 }
 
 func inventoryV4Orphan(key []byte) bool {
@@ -96,6 +121,9 @@ func (c *inventorySnapshotV4Capacity) add(prefix string, key, name, value []byte
 func (c *inventorySnapshotV4Capacity) verify(encrypted bool) error {
 	if encrypted {
 		return nil
+	}
+	if c.generationUsed != c.generationLimit {
+		return ErrInvalidExportBudget
 	}
 	if c.ledger == nil {
 		if c.orphan {

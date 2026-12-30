@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
@@ -70,6 +71,17 @@ func TestMVCCInventoryInlineSnapshotReadCancellation(t *testing.T) {
 	_, err = readBaselineSnapshot(cut, path)
 	require.ErrorIs(t, err, context.Canceled)
 	require.GreaterOrEqual(t, cut.reads, 2)
+}
+
+func TestMVCCInventoryRejectsWrongInlineSnapshotChecksum(t *testing.T) {
+	snapshot := &raftpb.Snapshot{Metadata: testSnapshotMetadata(3, 1, []uint64{7}), Data: []byte("valid payload")}
+	inner, err := proto.Marshal(snapshot)
+	require.NoError(t, err)
+	const wrong = uint32(1)
+	require.NotEqual(t, wrong, crc32.Checksum(inner, crc32cTable))
+	path := writePipelineRaftEnvelope(t, inner, wrong)
+	_, err = readBaselineSnapshot(t.Context(), path)
+	require.ErrorIs(t, err, snap.ErrCRCMismatch)
 }
 
 type inventoryPayloadCancelContext struct {

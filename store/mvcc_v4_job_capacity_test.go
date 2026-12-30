@@ -277,11 +277,16 @@ func TestV4GenerationQuotaRejectsInflatedRestoredReservation(t *testing.T) {
 		return stageV4Metadata(tx, s, []byte(generationPrefix+"usage"), total.encode())
 	}))
 	require.NoError(t, s.verifyV4GenerationQuota(ctx))
+	format, err := InspectMVCCSnapshot(ctx, bytes.NewReader(inventorySnapshotBytes(t, s)), 1)
+	require.NoError(t, err)
+	require.Equal(t, "EKVPBBL2", format)
 	capacity.Rows++
 	require.NoError(t, s.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
 		return stageV4Metadata(tx, s, v4GenerationKey('r', first), capacity.encode())
 	}))
 	require.ErrorIs(t, s.verifyV4GenerationQuota(ctx), ErrInvalidExportBudget)
+	_, err = InspectMVCCSnapshot(ctx, bytes.NewReader(inventorySnapshotBytes(t, s)), 2)
+	require.ErrorIs(t, err, ErrInvalidExportBudget)
 }
 
 func TestV4HistoryPrepareReservesAbortOnFullLedger(t *testing.T) {
