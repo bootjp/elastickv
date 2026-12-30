@@ -1022,6 +1022,36 @@ func TestPebbleStore_SnapshotRestore_MaxSizeKey(t *testing.T) {
 	assert.Equal(t, []byte("val"), got)
 }
 
+func TestPebbleStoreSnapshotRestoresMaximumSizeItemReceipt(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	source, err := NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, source.Close()) })
+	primary, receipt := atLimitDynamoItemReceipt()
+	require.NoError(t, source.PutAt(ctx, primary, []byte("item"), 1, 0))
+	require.NoError(t, source.PutAt(ctx, receipt, []byte("receipt"), 1, 0))
+
+	snapshot, err := source.Snapshot()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, snapshot.Close()) })
+	var body bytes.Buffer
+	_, err = snapshot.WriteTo(&body)
+	require.NoError(t, err)
+
+	target, err := NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, target.Close()) })
+	require.NoError(t, target.Restore(&body))
+	for _, row := range []struct{ key, value []byte }{
+		{primary, []byte("item")}, {receipt, []byte("receipt")},
+	} {
+		got, err := target.GetAt(ctx, row.key, 1)
+		require.NoError(t, err)
+		require.Equal(t, row.value, got)
+	}
+}
+
 func TestPebbleStore_RestoreFromStreamingMVCCPreservesMigrationImportMetadata(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

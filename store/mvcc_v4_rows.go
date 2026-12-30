@@ -172,8 +172,19 @@ func (t *MigrationV4Transfer) rowKey(raw []byte, ts uint64) ([]byte, bool) {
 	return key, false
 }
 
+func validV4EventKey(key []byte) bool {
+	if len(key) <= maxSnapshotKeySize {
+		return true
+	}
+	if len(key) > maxSnapshotKeySize+dynamoItemReceiptKeyEnvelope {
+		return false
+	}
+	primary := DynamoItemReceiptPrimary(key)
+	return primary != nil && len(primary) <= maxSnapshotKeySize
+}
+
 func (t *MigrationV4Transfer) rowRecord(e *v4.Event) ([]byte, []byte, error) {
-	if e.Kind < v4.Value || e.Kind > v4.Absent || len(e.RawKey) > maxSnapshotKeySize {
+	if e.Kind < v4.Value || e.Kind > v4.Absent || !validV4EventKey(e.RawKey) {
 		return nil, nil, errV4Stream
 	}
 	key, overflow := t.rowKey(e.RawKey, e.OriginalTS)
