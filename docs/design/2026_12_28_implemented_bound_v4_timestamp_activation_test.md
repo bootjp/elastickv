@@ -116,10 +116,12 @@ Check the deadline before and after each call even if the timer has yet
 to publish cancellation. A result lost at admission revalidation has an
 unknown outcome and cannot be retried as a stale refusal. Both calls
 must confirm cutover and return timestamps above the previous allocation
-and the applicable Phase D floor. On first activation, verify that the
-previous window covers the new marker even when cutover had already
-allocated a nonzero timestamp. Sample the applied allocation floor
-before issuing each RPC. After a leader change this prevents a stale
+and the applicable Phase D floor. Sample the applied allocation floor
+and Phase D state before each RPC. When activating Phase D, the previous
+floor must equal the new marker and the single timestamp must be its
+immediate successor. If an earlier attempt applied only the marker,
+the next RPC sees Phase D active and may advance with the physical clock.
+After a leader change this prevents a stale
 reply from validating itself against its own earlier window. A lost
 result remains terminal when the receiver sends only its gRPC status.
 A mutating proposal can enter the log before cancellation, a leadership
@@ -161,7 +163,8 @@ snapshot holds 42 even when the data groups already contain much newer
 commits. Before the first RPC, take the maximum of the data-store commit
 times across all peers, excluding group zero. Require the catalog and
 target stores at every peer and check that the seeded data is newer
-than the legacy TSO reservation even without an interruption. Use
+than the legacy TSO reservation even without an interruption. Reject
+an unsampled owner before dispatching the initial RPC. Use
 this pre-existing data floor only to check that
 first cutover reply, never as a substitute for the allocator's leader
 fences. Keep the separate TSO sample unchanged across interruptions.

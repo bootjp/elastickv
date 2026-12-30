@@ -165,7 +165,6 @@ func v4InitialCutoverOwner(t testing.TB, peers []v4DedicatedTSOPeer) v4Dedicated
 func reserveV4InitialCutover(t testing.TB, ctx context.Context, peers []v4DedicatedTSOPeer) {
 	t.Helper()
 	initial := v4InitialCutoverOwner(t, peers)
-	require.Greater(t, initial.cutoverFloor, initial.state.AllocationFloor(), "missing seeded data above legacy allocation")
 	reserveV4DedicatedTimestamp(t, ctx, peers[1], initial, false)
 }
 
@@ -215,6 +214,10 @@ func activateV4DedicatedPhaseD(t *testing.T, ctx context.Context, peers []v4Dedi
 
 func reserveV4DedicatedTimestamp(t testing.TB, ctx context.Context, caller, leader v4DedicatedTSOPeer, phaseD bool) uint64 {
 	t.Helper()
+	// Even a direct initial dispatch must carry a sampled data floor.
+	if !phaseD && !leader.state.CutoverActive() {
+		require.Greater(t, leader.cutoverFloor, leader.state.AllocationFloor(), "missing seeded data above legacy allocation")
+	}
 	started := time.Now()
 	floor, err := requestV4DedicatedTimestamp(ctx, caller, leader, phaseD)
 	if err != nil {
@@ -259,6 +262,7 @@ func (retries *v4ReservationRetries) reserve(ctx context.Context, caller, leader
 		// it first so a replay cannot validate against its own fields.
 		generation := caller.sessionGeneration()
 		applied := leader.state.AllocationFloor()
+		wasActive := leader.state.PhaseDActive()
 		if err := retries.dispatchError(ctx, applied); err != nil {
 			return 0, err
 		}
@@ -269,7 +273,7 @@ func (retries *v4ReservationRetries) reserve(ctx context.Context, caller, leader
 			return 0, terminal
 		}
 		if err == nil {
-			return retries.validateV4TimestampReservation(response, phaseD, applied, leader)
+			return retries.validateV4TimestampReservation(response, phaseD, wasActive, applied, leader)
 		}
 		// The final term check can fail after commit with the same status
 		// as a preflight check. This fixture expects one reservation at a
@@ -388,14 +392,14 @@ func v4ReservationContextError(ctx context.Context) error {
 	return nil
 }
 
-func (retries v4ReservationRetries) validateV4TimestampReservation(r *pb.GetTimestampResponse, phaseD bool, before uint64, leader v4DedicatedTSOPeer) (uint64, error) {
+func (retries v4ReservationRetries) validateV4TimestampReservation(r *pb.GetTimestampResponse, phaseD, wasActive bool, before uint64, leader v4DedicatedTSOPeer) (uint64, error) {
 	state := leader.state
 	floor := r.GetPhaseDFloor()
 	previous := r.GetPreviousAllocationFloor()
 	end := state.AllocationFloor()
 	minimum := max(before, floor, leader.cutoverFloor)
 	if previous < minimum || r.GetTimestamp() <= previous || r.GetTimestamp() > end ||
-		!validV4ReservationHeader(r) || !matchesV4ReservationMode(r, phaseD, state) {
+		!validV4ReservationHeader(r, phaseD && !wasActive) || !matchesV4ReservationMode(r, phaseD, state) {
 		return 0, errors.Errorf("invalid timestamp reservation (phase D=%t, before=%d, minimum=%d, end=%d): %v", phaseD, before, minimum, end, r)
 	}
 	// A disconnected request can apply after the retry has started but
@@ -409,7 +413,12 @@ func (retries v4ReservationRetries) validateV4TimestampReservation(r *pb.GetTime
 }
 
 // Activation uses the ordinary window protocol. A band cannot activate either marker.
-func validV4ReservationHeader(r *pb.GetTimestampResponse) bool {
+func validV4ReservationHeader(r *pb.GetTimestampResponse, activating bool) bool {
+	// resumePendingPhaseD issues exactly marker+1. After activation the HLC
+	// may jump, including on retry if only the marker survived a failed RPC.
+	if activating && (r.GetPreviousAllocationFloor() != r.GetPhaseDFloor() || r.GetTimestamp() != r.GetPhaseDFloor()+1) {
+		return false
+	}
 	return r.GetCount() == 1 && r.GetCommittedByDedicatedTso() &&
 		r.GetReservationProtocolVersion() == 0 && r.GetCommittedBandEnd() == 0 && r.GetPreviousIssuedCursor() == 0
 }
@@ -1615,21 +1624,31 @@ func TestV4ReservationCutoverDoesNotRetryTimeout(t *testing.T) {
 
 func TestV4ReservationActivatesAboveCutoverFloor(t *testing.T) {
 	// The first Phase D reservation can raise the floor above a nonzero
-	// cutover allocation. The previous window must cover the new marker.
-	for _, previous := range []uint64{42, 49, 50} {
-		t.Run(fmt.Sprintf("previous=%d", previous), func(t *testing.T) {
+	// cutover allocation. The activation receipt starts at marker+1.
+	for _, tc := range []struct {
+		previous, timestamp, end uint64
+		valid                    bool
+	}{
+		{42, 51, 51, false},
+		{49, 51, 51, false},
+		{50, 51, 51, true},
+		{50, 51, 52, true}, // a later window may have applied
+		{50, 52, 52, false},
+		{51, 52, 52, false},
+	} {
+		t.Run(fmt.Sprintf("previous=%d/timestamp=%d/end=%d", tc.previous, tc.timestamp, tc.end), func(t *testing.T) {
 			state := newV4ReservationState(t, false)
 			applyV4ReservationEnd(t, state, 42)
 			calls := 0
 			floor, err := runV4ReservationWithState(t, t.Context(), true, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
 				calls++
 				require.Nil(t, state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOD\x01"), 50)))
-				applyV4ReservationEnd(t, state, 51)
-				r.PhaseDFloor, r.PreviousAllocationFloor, r.Timestamp = 50, previous, 51
+				applyV4ReservationEnd(t, state, tc.end)
+				r.PhaseDFloor, r.PreviousAllocationFloor, r.Timestamp = 50, tc.previous, tc.timestamp
 				return true, nil
 			})
 			require.Equal(t, 1, calls)
-			if previous < 50 {
+			if !tc.valid {
 				require.ErrorContains(t, err, "invalid timestamp reservation")
 				require.Zero(t, floor)
 				return
@@ -1654,6 +1673,7 @@ func TestV4ReservationChecksAppliedWindow(t *testing.T) {
 		{"past the durable end", 10, 12, 11, false},
 		{"no allocation", 10, 11, 10, false},
 		{"fresh", 10, 11, 11, true},
+		{"physical clock jump", 10, 1 << kv.HLCLogicalBits, 1 << kv.HLCLogicalBits, true},
 		{"intervening allocation", 11, 12, 12, true},
 		{"later allocation", 10, 11, 12, true},
 	} {
@@ -1870,6 +1890,9 @@ func TestV4ReservationRequiresCutoverEvidence(t *testing.T) {
 			}
 		}
 	}
+	t.Run("unsampled owner", func(t *testing.T) {
+		checkV4MissingCutoverEvidence(t, 0, 0, "unsampled", 42)
+	})
 	// The largest data commit is 100. Both equality and a legacy
 	// allocation above that value must stop the first reservation.
 	for _, legacy := range []uint64{100, 101} {
@@ -1894,12 +1917,19 @@ func checkV4MissingCutoverEvidence(t *testing.T, peer int, id uint64, missing st
 		delete(peers[peer].shards, id)
 	case "store for group":
 		peers[peer].shards[id] = &kv.ShardGroup{}
-	case "seed":
+	case "seed", "unsampled":
 		want = "missing seeded data above legacy allocation"
 	}
 	applyV4ReservationEnd(t, state, legacy)
 	failure := &v4ReservationFailure{TB: t}
-	require.PanicsWithValue(t, failure, func() { reserveV4InitialCutover(failure, t.Context(), peers) })
+	require.PanicsWithValue(t, failure, func() {
+		if missing == "unsampled" {
+			// Calling the original dispatch directly must not skip the data check.
+			reserveV4DedicatedTimestamp(failure, t.Context(), peers[1], peers[0], false)
+			return
+		}
+		reserveV4InitialCutover(failure, t.Context(), peers)
+	})
 	require.Zero(t, calls)
 	require.Contains(t, failure.message, want)
 }
@@ -2043,6 +2073,40 @@ func (tc v4InterruptedWindow) check(t *testing.T, phaseD bool, interrupted error
 	}
 	require.NoError(t, err)
 	require.Equal(t, state.PhaseDFloor(), floor)
+}
+
+func TestV4ReservationRechecksMarkerBeforeRetry(t *testing.T) {
+	// A failed release can leave a marker but no new allocation. Only a
+	// retry against an already active marker may follow the physical clock.
+	for _, markerCall := range []int{1, 2} {
+		t.Run(fmt.Sprintf("markerCall=%d", markerCall), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				state := newV4ReservationState(t, false)
+				applyV4ReservationEnd(t, state, 42)
+				calls := 0
+				floor, err := runV4ReservationWithState(t, t.Context(), true, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
+					calls++
+					if calls == markerCall {
+						require.Nil(t, state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOD\x01"), 50)))
+					}
+					if calls == 1 {
+						return true, kv.ErrTSONotLeader
+					}
+					r.PhaseDFloor, r.PreviousAllocationFloor, r.Timestamp = 50, 50, 1<<kv.HLCLogicalBits
+					applyV4ReservationEnd(t, state, r.Timestamp)
+					return true, nil
+				})
+				require.Equal(t, 2, calls)
+				if markerCall == 2 {
+					require.ErrorContains(t, err, "invalid timestamp reservation")
+					require.Zero(t, floor)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, uint64(50), floor)
+			})
+		})
+	}
 }
 
 func TestV4ReservationChecksFirstMarkerAfterInterruption(t *testing.T) {
