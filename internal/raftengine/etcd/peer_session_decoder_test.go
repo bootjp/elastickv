@@ -53,6 +53,7 @@ func TestPeerSessionDecoderAppliedRoleChanges(t *testing.T) {
 	require.NoError(t, err)
 	_, err = snapshot.Request(&pb.EtcdRaftSnapshotChunk{Metadata: receiptWireTest(1, peerDecoderWire(t, raftpb.MsgSnap, 1, 2))})
 	require.NoError(t, err)
+	checkInlineSnapshotRejected(t, methods[2], b)
 	for _, learner := range []bool{true, false, true, false} {
 		g.Generation++
 		g.Configuration.State = raftbootstrap.ConfState{Voters: []uint64{1, 2}}
@@ -307,13 +308,17 @@ func TestDynamoReceiptBoundPeerSnapshot(t *testing.T) {
 func TestDynamoReceiptBoundPeerSnapshotRejectsInlineData(t *testing.T) {
 	t.Parallel()
 	binding := peersession.Binding{Group: 7, Local: peersession.Node{Member: 1}, Remote: peersession.Node{Member: 2}}
-	makeStream := PeerSessionMethods(7, nil)[2].Stream
+	checkInlineSnapshotRejected(t, PeerSessionMethods(7, nil)[2], binding)
+}
+
+func checkInlineSnapshotRejected(t *testing.T, method peersession.Method, binding peersession.Binding) {
+	t.Helper()
 	header := &raftpb.Message{Type: raftpb.MsgSnap.Enum(), From: proto.Uint64(2), To: proto.Uint64(1)}
 	header.Snapshot = &raftpb.Snapshot{Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(1)}, Data: []byte("inline payload")}
 	raw, err := proto.Marshal(header)
 	require.NoError(t, err)
-	for _, wire := range [][]byte{raw, receiptWireTest(7, raw)} {
-		stream, err := makeStream(binding)
+	for _, wire := range [][]byte{raw, receiptWireTest(binding.Group, raw)} {
+		stream, err := method.Stream(binding)
 		require.NoError(t, err)
 		_, err = stream.Request(&pb.EtcdRaftSnapshotChunk{Metadata: wire, Final: true})
 		require.ErrorIs(t, err, peersession.ErrFormat)

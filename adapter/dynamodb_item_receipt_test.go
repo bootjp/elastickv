@@ -50,13 +50,15 @@ type itemFormatStore struct {
 	forwardTable     bool
 	store.MVCCStore
 	store.ExactValueReader
-	active bool
-	route  uint64
-	probes int
+	active          bool
+	route           uint64
+	probes          int
+	receiptProbeKey []byte
 }
 
-func (s *itemFormatStore) DynamoItemReceiptsActive(context.Context, []byte) (bool, error) {
+func (s *itemFormatStore) DynamoItemReceiptsActive(_ context.Context, key []byte) (bool, error) {
 	s.probes++
+	s.receiptProbeKey = bytes.Clone(key)
 	return s.active, nil
 }
 func (s *itemFormatStore) ReadFenceRouteVersion() uint64 { return s.route }
@@ -178,9 +180,9 @@ func TestItemWriteDedupDeleteSelectsItemReceipt(t *testing.T) {
 
 func TestItemWriteDedupPrimaryBeforeGSI(t *testing.T) {
 	t.Parallel()
-	server, _, coord := newItemFormatServer(t, true)
-	item := []byte(kv.DynamoItemPrefix + "table|1|a")
-	gsi := []byte(kv.DynamoGSIPrefix + "table|1|index|a")
+	server, st, coord := newItemFormatServer(t, true)
+	item := dynamoItemKey("table", 1, []byte("a\x00\x01"), nil)
+	gsi := legacyDynamoGSIKey("table", 1, "index", "a", "", "a", "")
 	elems := []*kv.Elem[kv.OP]{{Op: kv.Put, Key: item, Value: []byte("value")}, {Op: kv.Put, Key: gsi, Value: item}}
 	require.Equal(t, gsi, kv.PrimaryKeyForElems(elems))
 	_, _, err := server.itemWriteFirstAttempt(t.Context(), "jepsen_append", appendListInput().Key, func(uint64) (*itemWritePlan, error) {
@@ -189,6 +191,7 @@ func TestItemWriteDedupPrimaryBeforeGSI(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, coord.writes, 1)
 	require.Equal(t, item, coord.writes[0].PrimaryKey)
+	require.Equal(t, item, st.receiptProbeKey)
 	require.True(t, coord.writes[0].DynamoItemReceipt)
 }
 
@@ -304,7 +307,7 @@ func TestItemWriteDedupRemoteOwnerWireTimestamp(t *testing.T) {
 	shards := kv.NewShardStore(routes, groups)
 	coord := kv.NewShardedCoordinator(routes, groups, 1, kv.NewHLC(), shards)
 	d := NewDynamoDBServer(nil, shards, coord, WithDynamoOnePhaseTxnDedup(true))
-	key := []byte(kv.DynamoItemPrefix + "table|1|a")
+	key := dynamoItemKey("table", 1, []byte("a\x00\x01"), nil)
 	req := &kv.OperationGroup[kv.OP]{IsTxn: true, StartTS: 10, Elems: []*kv.Elem[kv.OP]{{Op: kv.Put, Key: key, Value: []byte("value")}}}
 	legacy, err := d.prepareItemAttempt(ctx, req, d.itemAttemptRoute())
 	require.NoError(t, err)
@@ -336,8 +339,8 @@ func TestItemWriteDedupForwardedV5Stamp(t *testing.T) {
 	txn := &receiptForwardTxn{}
 	server, st, coord := newItemFormatServer(t, true)
 	coord.remote = true
-	key := []byte(kv.DynamoItemPrefix + "table|1|a")
-	seal := []byte(kv.DynamoSealPrefix + "table|1|seal")
+	key := dynamoItemKey("table", 1, []byte("a\x00\x01"), nil)
+	seal := dynamoItemSnapshotSealKey("table", 1, key)
 	req := &kv.OperationGroup[kv.OP]{IsTxn: true, StartTS: 10, ReadKeys: [][]byte{seal}, Elems: []*kv.Elem[kv.OP]{{Op: kv.Put, Key: key, Value: []byte("body")}}}
 	legacy, err := server.prepareItemAttempt(ctx, req, server.itemAttemptRoute())
 	require.NoError(t, err)
@@ -420,7 +423,7 @@ func TestItemWriteDedupFirstLockVerdict(t *testing.T) {
 		checkItemForwardLockVerdict(t, req, verdict, item)
 	}
 	server, _, _ := newItemFormatServer(t, true)
-	plan := &itemWritePlan{req: &kv.OperationGroup[kv.OP]{IsTxn: true, TxnAttemptID: []byte("original-attempt"), PrimaryKey: []byte(kv.DynamoItemPrefix + "t|1|a"), DynamoItemReceipt: true}}
+	plan := &itemWritePlan{req: &kv.OperationGroup[kv.OP]{IsTxn: true, TxnAttemptID: []byte("original-attempt"), PrimaryKey: legacyDynamoItemKey("t", 1, "a", ""), DynamoItemReceipt: true}}
 	_, reuse, err := server.resolveFirstItemFailure(t.Context(), "t", plan, verdict)
 	require.ErrorIs(t, err, kv.ErrTxnLocked)
 	require.NotErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
@@ -432,8 +435,8 @@ func TestItemWriteDedupFirstLockVerdict(t *testing.T) {
 func checkItemForwardLockVerdict(t *testing.T, req *pb.Request, verdict error, item bool) {
 	t.Helper()
 	req = proto.CloneOf(req)
-	key := []byte(kv.DynamoItemPrefix + "t|1|a")
-	gsi := []byte(kv.DynamoGSIPrefix + "t|1|idx|a")
+	key := legacyDynamoItemKey("t", 1, "a", "")
+	gsi := legacyDynamoGSIKey("t", 1, "idx", "a", "", "a", "")
 	meta := kv.TxnMeta{PrimaryKey: key, AttemptID: []byte("original-attempt"), DynamoItemReceipt: item, CommitTS: 12}
 	if !item {
 		meta.PrimaryKey = gsi
