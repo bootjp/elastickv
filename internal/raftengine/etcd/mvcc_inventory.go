@@ -47,7 +47,7 @@ type OfflineMVCCWAL struct {
 // InspectOfflineMVCCWAL uses only the pinned WAL and its matching snapshot.
 // The caller retains ownership through the corresponding store inspection.
 // The native layer is intentionally unaware of FSM serialization.
-func InspectOfflineMVCCWAL(ctx context.Context, dir string, owner io.Closer, classify func(io.Reader, uint64) (string, error)) (*OfflineMVCCWAL, error) {
+func InspectOfflineMVCCWAL(ctx context.Context, dir string, owner io.Closer, classify func(io.Reader, uint64, uint64) (string, error)) (*OfflineMVCCWAL, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -70,7 +70,7 @@ func InspectOfflineMVCCWAL(ctx context.Context, dir string, owner io.Closer, cla
 	return result, err
 }
 
-func inspectInventoryGeneration(ctx context.Context, dir string, image *baselineWALImage, classify func(io.Reader, uint64) (string, error)) (*OfflineMVCCWAL, error) {
+func inspectInventoryGeneration(ctx context.Context, dir string, image *baselineWALImage, classify func(io.Reader, uint64, uint64) (string, error)) (*OfflineMVCCWAL, error) {
 	snapshot, err := selectInventorySnapshot(dir, image)
 	if err != nil {
 		return nil, err
@@ -88,7 +88,7 @@ func inspectInventoryGeneration(ctx context.Context, dir string, image *baseline
 			return errors.New("inventory snapshot classifier required")
 		}
 		var readErr error
-		format, readErr = classify(payload, index)
+		format, readErr = classify(payload, inventoryMinimumApplied(image, index), index)
 		return readErr
 	})
 	if err != nil {
@@ -423,4 +423,17 @@ func checkInventoryPayloads(dir string, snapshot *raftpb.Snapshot) error {
 		}
 	}
 	return nil
+}
+
+// The frozen store image can predate the pin performed at snapshot
+// publication. Never cross a missing, data-bearing or membership entry.
+func inventoryMinimumApplied(image *baselineWALImage, index uint64) uint64 {
+	for index > 1 {
+		entry := image.entries[index]
+		if entry == nil || entry.GetType() != raftpb.EntryNormal || len(entry.Data) != 0 {
+			break
+		}
+		index--
+	}
+	return index
 }

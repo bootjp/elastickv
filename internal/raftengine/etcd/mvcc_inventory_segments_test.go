@@ -115,6 +115,8 @@ func TestMVCCInventoryPhysicalReplay(t *testing.T) {
 	r.indexes = []uint64{1, 3, 2, 3}
 	require.ErrorContains(t, validateInventorySegmentStart(image, nil), "gap")
 	r.indexes = []uint64{1, 2, 3, 2, 3}
+	require.ErrorContains(t, validateInventorySegmentStart(image, nil), "tail disagree")
+	r.indexes = []uint64{1, 2, 3, 2}
 	require.NoError(t, validateInventorySegmentStart(image, nil))
 	image.segmentPaths = append(image.segmentPaths, "0000000000000001-0000000000000000.wal")
 	r.starts = append(r.starts, inventoryStart{entries: len(r.indexes), snapshots: len(image.snapshots)})
@@ -139,4 +141,22 @@ func TestMVCCInventorySparseCommittedRewrite(t *testing.T) {
 	require.NoError(t, w.Close())
 	_, err = readInventoryWAL(dir)
 	require.ErrorContains(t, err, "replaces a committed entry")
+}
+
+func TestMVCCInventorySegmentNames(t *testing.T) {
+	old := wal.SegmentSizeBytes
+	wal.SegmentSizeBytes = 4096
+	t.Cleanup(func() { wal.SegmentSizeBytes = old })
+	dir := inventorySegmentFixture(t, 1, false, false)
+	w, err := wal.Open(zap.NewNop(), filepath.Join(dir, walDirName), &walpb.Snapshot{})
+	require.NoError(t, err)
+	_, _, _, err = w.ReadAll()
+	require.NoError(t, err)
+	entry := &raftpb.Entry{Index: proto.Uint64(3), Term: proto.Uint64(3), Type: raftpb.EntryNormal.Enum(), Data: make([]byte, 1<<20)}
+	require.NoError(t, w.Save(&raftpb.HardState{Term: proto.Uint64(3), Vote: proto.Uint64(7), Commit: proto.Uint64(3)}, []*raftpb.Entry{entry}))
+	require.NoError(t, w.Close())
+	report, err := inspectSegmentFixture(t, dir)
+	require.NoError(t, err)
+	require.Equal(t, genesisWALSegment, report.FirstSegment)
+	require.Equal(t, "0000000000000001-0000000000000004.wal", report.LastSegment)
 }

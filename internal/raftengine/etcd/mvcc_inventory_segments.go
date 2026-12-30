@@ -82,15 +82,22 @@ func (r *inventoryReplay) validateSuffix(image *baselineWALImage, segment int, m
 	if !found {
 		return errors.New("snapshot missing from selected WAL segments")
 	}
-	last := meta.GetIndex()
-	for _, index := range r.indexes[start.entries:] {
-		if index <= meta.GetIndex() {
+	return r.validateTail(image, start.entries, meta.GetIndex())
+}
+
+func (r *inventoryReplay) validateTail(image *baselineWALImage, offset int, cut uint64) error {
+	last := cut
+	for _, index := range r.indexes[offset:] {
+		if index <= cut {
 			continue
 		}
 		if index-1 > last {
 			return errors.New("gap during WAL replay")
 		}
 		last = index
+	}
+	if last != image.lastIndex() {
+		return errors.New("physical WAL replay and projected tail disagree")
 	}
 	if last < image.hardState.GetCommit() {
 		return errors.New("selected WAL suffix omits committed entries")

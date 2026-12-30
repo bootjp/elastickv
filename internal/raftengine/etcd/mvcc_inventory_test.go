@@ -25,7 +25,7 @@ func TestMVCCInventoryWAL(t *testing.T) {
 		require.NoError(t, os.MkdirAll(cacheDir, 0o700))
 		saveRestartDigest(cacheDir, [32]byte{1})
 		require.FileExists(t, filepath.Join(cacheDir, restartHeaderFile))
-		read := func(r io.Reader, index uint64) (string, error) {
+		read := func(r io.Reader, _, index uint64) (string, error) {
 			require.Equal(t, uint64(3), index)
 			data, err := io.ReadAll(r)
 			require.NoError(t, err)
@@ -88,7 +88,7 @@ func TestMVCCInventoryReferencedSnapshot(t *testing.T) {
 	}))
 	b, _, err := readMVCCWALRecoveryBoundary(t.Context(), o.DataDir)
 	require.NoError(t, err)
-	classify := func(r io.Reader, index uint64) (string, error) {
+	classify := func(r io.Reader, _, index uint64) (string, error) {
 		// Even when the classifier only needs the prefix, the boundary
 		// must include all bytes of the referenced snapshot.
 		require.Equal(t, uint64(3), index)
@@ -314,4 +314,14 @@ func TestMVCCInventoryRetainedTerms(t *testing.T) {
 			require.Nil(t, report)
 		})
 	}
+}
+
+func TestMVCCInventoryEmptySuffix(t *testing.T) {
+	image := newBaselineWALImage()
+	image.entries[3] = &raftpb.Entry{Type: raftpb.EntryNormal.Enum()}
+	require.Equal(t, uint64(2), inventoryMinimumApplied(image, 3))
+	image.entries[3].Data = []byte("write")
+	require.Equal(t, uint64(3), inventoryMinimumApplied(image, 3))
+	image.entries[3] = &raftpb.Entry{Type: raftpb.EntryConfChange.Enum()}
+	require.Equal(t, uint64(3), inventoryMinimumApplied(image, 3))
 }

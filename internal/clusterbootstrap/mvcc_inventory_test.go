@@ -607,7 +607,7 @@ func TestMVCCInventoryOuterCutover(t *testing.T) {
 	v2 = binary.BigEndian.AppendUint64(v2, 1)
 	for i, hdr := range [][]byte{v1, v2} {
 		var report MVCCInventory
-		format, err := report.inspectSnapshot(t.Context(), io.MultiReader(bytes.NewReader(hdr), bytes.NewReader(image.Bytes())), 2)
+		format, err := report.inspectSnapshot(t.Context(), io.MultiReader(bytes.NewReader(hdr), bytes.NewReader(image.Bytes())), 2, 2)
 		require.NoError(t, err)
 		require.Equal(t, "EKVPBBL2", format)
 		if i == 0 {

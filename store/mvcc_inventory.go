@@ -67,11 +67,8 @@ func InspectOfflineMVCC(ctx context.Context, dir string, db *pebble.DB, commit u
 		return nil, err
 	}
 	out.Replay = inventoryReplayStatus(record)
-	if out.EncryptionCheckpoint {
-		return out, nil
-	}
 	out.EncryptedRowsOrRegistry, err = s.inventoryEncryptionEvidence(ctx)
-	if err != nil || out.EncryptedRowsOrRegistry {
+	if err != nil || out.EncryptedRowsOrRegistry || out.EncryptionCheckpoint {
 		return out, err
 	}
 	out.ConfigurationIndex, err = s.offlineConfigurationIndex(ctx, out)
@@ -245,6 +242,12 @@ func (s *pebbleStore) offlineMigrationPending(ctx context.Context) (bool, error)
 // the Raft token's CRC. For v2, verify ordering, checksum and applied index
 // without installing the image or retaining the row contents.
 func InspectMVCCSnapshot(ctx context.Context, input io.Reader, index uint64) (string, error) {
+	return InspectMVCCSnapshotRange(ctx, input, index, index)
+}
+
+// InspectMVCCSnapshotRange allows a lower embedded watermark only when
+// the caller established an uninterrupted tail of empty Raft entries.
+func InspectMVCCSnapshotRange(ctx context.Context, input io.Reader, minimum, index uint64) (string, error) {
 	magic, watermark, err := readPebbleNativeHeader(input)
 	if err != nil {
 		return "", err
@@ -253,7 +256,7 @@ func InspectMVCCSnapshot(ctx context.Context, input io.Reader, index uint64) (st
 	case pebbleSnapshotMagic, pebbleSSTIngestSnapshotMagic:
 		return string(magic[:]), nil
 	case pebbleSnapshotV2Magic:
-		if err := verifyInventorySnapshot(ctx, input, watermark, index); err != nil {
+		if err := verifyInventorySnapshot(ctx, input, watermark, minimum, index); err != nil {
 			return "", err
 		}
 		return string(magic[:]), nil
@@ -266,7 +269,7 @@ func InspectMVCCSnapshot(ctx context.Context, input io.Reader, index uint64) (st
 // independent encryption checks even if the outer header is absent.
 var ErrInventorySnapshotEncryption = errors.New("snapshot contains encryption evidence")
 
-func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, index uint64) error {
+func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, minimum, index uint64) error {
 	var applied uint64
 	encrypted := false
 
@@ -289,7 +292,7 @@ func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, in
 	if err != nil {
 		return err
 	}
-	if index == 0 || applied != index {
+	if !validInventoryApplied(applied, minimum, index) {
 		return errors.New("snapshot payload does not match Raft index")
 	}
 	if encrypted {
@@ -335,6 +338,7 @@ func (s *pebbleStore) inventoryEncryptionEvidence(ctx context.Context) (found bo
 		return false, errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, it.Close()) }()
+	checkpoint := s.keys.meta(encryptionCheckpointKey)
 	for ok := it.First(); ok; ok = it.Next() {
 		if err := ctx.Err(); err != nil {
 			return false, errors.WithStack(err)
@@ -343,10 +347,17 @@ func (s *pebbleStore) inventoryEncryptionEvidence(ctx context.Context) (found bo
 		if err != nil {
 			return false, errors.WithStack(err)
 		}
+		if bytes.Equal(it.Key(), checkpoint) {
+			continue
+		}
 		encrypted, err := inventoryRowEncryption(it.Key(), value)
 		if err != nil || encrypted {
 			return encrypted, err
 		}
 	}
 	return false, errors.WithStack(it.Error())
+}
+
+func validInventoryApplied(applied, minimum, index uint64) bool {
+	return applied != 0 && minimum != 0 && applied >= minimum && applied <= index
 }
