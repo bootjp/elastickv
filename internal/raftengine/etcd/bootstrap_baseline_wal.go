@@ -315,6 +315,9 @@ func (w *baselineWALImage) consumeState(data []byte) error {
 	if state.GetTerm() == w.hardState.GetTerm() && w.hardState.GetVote() != 0 && state.GetVote() != w.hardState.GetVote() {
 		return errors.Wrap(ErrOfflineBaseline, "conflicting vote in one term")
 	}
+	if w.inventory != nil {
+		w.inventory.stateSegment = len(w.segmentPaths) - 1
+	}
 	w.hardState = state
 	return nil
 }

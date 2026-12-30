@@ -42,6 +42,7 @@ type MVCCInventoryFiles struct {
 	SignedProofFile    bool     `json:"proof_file"`
 	Sidecar            bool     `json:"sidecar"`
 	SnapshotGeneration bool     `json:"snapshot_generation"`
+	SenderCutover      bool     `json:"sender_cutover"`
 	RecoveryReceipt    bool     `json:"wal_receipt"`
 	Pending            []string `json:"pending"`
 }
@@ -180,7 +181,7 @@ func (r *MVCCInventory) checkFiles(files *MVCCInventoryFiles) {
 	if files.Sidecar {
 		r.block("verify_encryption")
 	}
-	if files.RecoveryReceipt || files.SnapshotGeneration {
+	if files.hasExternalReceipt() {
 		r.block("verify_external_receipt")
 	}
 	if len(files.Pending) > 0 {
@@ -196,6 +197,7 @@ func (r *MVCCInventory) inspectKnownPaths(dir string, f *MVCCInventoryFiles) boo
 		"fsm.db/ELASTICKV-MVCC-PROTECTED-MIGRATION":                       &f.SignedProofFile,
 		inventoryEncryptionDir + "/" + encryption.SidecarFilename:         &f.Sidecar,
 		BootstrapOfflineDataPath + "/" + atomicdir.SnapshotGenerationFile: &f.SnapshotGeneration,
+		"mvcc-sender-cutover.v1":                                          &f.SenderCutover,
 		"mvcc-wal.commit":                                                 &f.RecoveryReceipt,
 	} {
 		info, err := os.Lstat(filepath.Join(dir, name))
@@ -255,7 +257,7 @@ func pendingGroupPath(name string) string {
 		return "replay_stage"
 	case strings.HasPrefix(name, "fsm.db-") && name != "fsm.db-startup-replay.json":
 		return "fsm_stage"
-	case name == "mvcc-wal.prepare", strings.HasPrefix(name, ".mvcc-"),
+	case name == "mvcc-wal.prepare", strings.HasPrefix(name, "mvcc-sender-cutover.v1.tmp-"), strings.HasPrefix(name, ".mvcc-"),
 		strings.HasPrefix(name, "mvcc-wal.prepare.tmp-"), strings.HasPrefix(name, "mvcc-wal.commit.tmp-"):
 		return "wal_or_snapshot"
 	default:
@@ -368,4 +370,8 @@ func sameInventoryDirectory(root, dir string) bool {
 	}
 	resolved, err := os.Stat(dir)
 	return err == nil && os.SameFile(requested, resolved)
+}
+
+func (f *MVCCInventoryFiles) hasExternalReceipt() bool {
+	return f.SenderCutover || f.RecoveryReceipt || f.SnapshotGeneration
 }

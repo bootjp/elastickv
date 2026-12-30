@@ -123,6 +123,10 @@ func TestMVCCInventoryPhysicalReplay(t *testing.T) {
 	require.ErrorContains(t, validateInventorySegmentStart(image, nil), "snapshot missing")
 	image.snapshots = append(image.snapshots, &walpb.Snapshot{Index: proto.Uint64(2), Term: proto.Uint64(3)})
 	snap := &raftpb.Snapshot{Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(2), Term: proto.Uint64(3)}}
+	require.ErrorContains(t, validateInventorySegmentStart(image, snap), "HardState missing")
+	raw, err := proto.Marshal(image.hardState)
+	require.NoError(t, err)
+	require.NoError(t, image.consumeState(raw))
 	require.NoError(t, validateInventorySegmentStart(image, snap))
 	image.snapshots = append(image.snapshots, &walpb.Snapshot{Index: proto.Uint64(2), Term: proto.Uint64(2)})
 	require.ErrorContains(t, validateInventorySegmentStart(image, snap), "conflicting")

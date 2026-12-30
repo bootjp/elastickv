@@ -3,6 +3,8 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -426,4 +428,25 @@ func TestMVCCInventoryInvalidControls(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+func TestMVCCInventoryDeclarationDigest(t *testing.T) {
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, s.SetDurableAppliedIndex(2))
+	path := filepath.Join(s.dir, mvccV2FormatFile)
+	check := func() string {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err)
+		want := sha256.Sum256(raw)
+		report, err := InspectOfflineMVCC(t.Context(), s.dir, s.db, 2)
+		require.NoError(t, err)
+		require.Equal(t, hex.EncodeToString(want[:]), report.FormatDigest)
+		return report.FormatDigest
+	}
+	before := check()
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, append(raw, ' '), 0o600))
+	require.NotEqual(t, before, check())
 }

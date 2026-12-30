@@ -49,8 +49,9 @@ func readInventoryWAL(dir string) (*baselineWALImage, error) {
 // before later entries can repair them, starting at the last eligible segment.
 type inventoryStart struct{ entries, snapshots int }
 type inventoryReplay struct {
-	starts  []inventoryStart
-	indexes []uint64
+	stateSegment int
+	starts       []inventoryStart
+	indexes      []uint64
 }
 
 func validateInventorySegmentStart(image *baselineWALImage, snapshot *raftpb.Snapshot) error {
@@ -81,6 +82,10 @@ func (r *inventoryReplay) validateSuffix(image *baselineWALImage, segment int, m
 	}
 	if !found {
 		return errors.New("snapshot missing from selected WAL segments")
+	}
+	// Native recovery starts with zero HardState at the selected segment.
+	if r.stateSegment < segment && image.hardState.GetCommit() != 0 {
+		return errors.New("HardState missing from selected WAL segments")
 	}
 	return r.validateTail(image, start.entries, meta.GetIndex())
 }

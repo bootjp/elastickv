@@ -184,6 +184,8 @@ func TestMVCCInventoryRejectsIncompleteEvidence(t *testing.T) {
 		{"mvcc-wal.prepare.tmp-123", "pending_publication"},
 		{"mvcc-wal.commit.tmp-456", "pending_publication"},
 		{"mvcc-wal.commit", "verify_external_receipt"},
+		{"mvcc-sender-cutover.v1", "verify_external_receipt"},
+		{"mvcc-sender-cutover.v1.tmp-123", "pending_publication"},
 		{"fsm.db/ELASTICKV-RAFT-SNAPSHOT-GENERATION", "verify_external_receipt"},
 		{"encryption/keys.json.tmp", "pending_publication"},
 		{"encryption/keys.json", "verify_encryption"},
@@ -691,27 +693,37 @@ func TestMVCCInventoryStagedProtection(t *testing.T) {
 }
 
 func TestMVCCInventorySnapshotOnlyProtection(t *testing.T) {
-	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(raftbootstrap.MarkerLegacyFenced), 0o600))
-	st, err := store.NewPebbleStore(filepath.Join(dir, BootstrapOfflineDataPath))
-	require.NoError(t, err)
-	require.NoError(t, testutil.RequireType[interface{ SetDurableAppliedIndex(uint64) error }](t, st).SetDurableAppliedIndex(2))
-	control := testutil.RequireType[store.RaftControlMetadataStore](t, st)
-	key := append([]byte("J/activation-prepared/"), bytes.Repeat([]byte{1}, 24)...)
-	require.NoError(t, control.ApplyRaftControlMetadata(t.Context(), func(ctx context.Context) error {
-		return control.StageRaftControlMetadata(ctx, key, []byte(inventorySecret))
-	}))
-	image, err := st.Snapshot()
-	require.NoError(t, err)
-	var body bytes.Buffer
-	_, err = image.WriteTo(&body)
-	require.NoError(t, err)
-	require.NoError(t, image.Close())
-	require.NoError(t, control.ApplyRaftControlMetadata(t.Context(), func(ctx context.Context) error {
-		return control.DeleteRaftControlMetadata(ctx, key)
-	}))
-	require.NoError(t, st.Close())
-	inventoryFixtureWAL(t, dir, body.Bytes(), true, nil, false)
-	report := inspectInventoryCopy(t, dir)
-	require.Contains(t, report.Blockers, "verify_protection")
+	for _, registry := range []bool{false, true} {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(raftbootstrap.MarkerLegacyFenced), 0o600))
+		st, err := store.NewPebbleStore(filepath.Join(dir, BootstrapOfflineDataPath))
+		require.NoError(t, err)
+		require.NoError(t, testutil.RequireType[interface{ SetDurableAppliedIndex(uint64) error }](t, st).SetDurableAppliedIndex(2))
+		control := testutil.RequireType[store.RaftControlMetadataStore](t, st)
+		key := append([]byte("J/activation-prepared/"), bytes.Repeat([]byte{1}, 24)...)
+		require.NoError(t, control.ApplyRaftControlMetadata(t.Context(), func(ctx context.Context) error {
+			return control.StageRaftControlMetadata(ctx, key, []byte(inventorySecret))
+		}))
+		if registry {
+			reg, err := store.WriterRegistryFor(st)
+			require.NoError(t, err)
+			require.NoError(t, reg.SetRegistryRow(encryption.RegistryKey(5, 3), encryption.EncodeRegistryValue(encryption.RegistryValue{})))
+		}
+		image, err := st.Snapshot()
+		require.NoError(t, err)
+		var body bytes.Buffer
+		_, err = image.WriteTo(&body)
+		require.NoError(t, err)
+		require.NoError(t, image.Close())
+		require.NoError(t, control.ApplyRaftControlMetadata(t.Context(), func(ctx context.Context) error {
+			return control.DeleteRaftControlMetadata(ctx, key)
+		}))
+		require.NoError(t, st.Close())
+		inventoryFixtureWAL(t, dir, body.Bytes(), true, nil, false)
+		report := inspectInventoryCopy(t, dir)
+		require.Contains(t, report.Blockers, "verify_protection")
+		if registry {
+			require.Contains(t, report.Blockers, "verify_encryption")
+		}
+	}
 }
