@@ -33,6 +33,10 @@ func TestV4SelectsMappedItemReceiptByPrimary(t *testing.T) {
 	owned, _, err = projection.selectedRoutes(receipt, 10)
 	require.NoError(t, err)
 	require.True(t, owned)
+	stage := &v4Staging{v4AliasProjection: projection}
+	included, err := stage.includesLiveScanKey(receipt)
+	require.NoError(t, err)
+	require.False(t, included, "live scans exclude receipt metadata")
 	receipt[len(receipt)-1] ^= 1
 	_, _, err = projection.selectedRoutes(receipt, 10)
 	require.ErrorIs(t, err, ErrMigrationOwnership)

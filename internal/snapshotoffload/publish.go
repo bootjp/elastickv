@@ -144,12 +144,9 @@ func buildManifest(
 	if createdAt.IsZero() {
 		createdAt = time.Now().UTC()
 	}
-	var required raftengine.RequiredFeatures
-	if opts.GroupID != 0 {
-		required, err = raftengine.ReadRequiredFeatures(opts.DataDir)
-		if err != nil {
-			return nil, errors.Wrap(err, "read source format fences")
-		}
+	required, err := raftengine.ReadRequiredFeatures(opts.DataDir)
+	if err != nil {
+		return nil, errors.Wrap(err, "read source format fences")
 	}
 	return &Manifest{
 		SchemaVersion:  ManifestSchemaVersion,

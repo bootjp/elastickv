@@ -104,6 +104,16 @@ func TestPhysicalSnapshotPreservesRequiredFormats(t *testing.T) {
 	require.Equal(t, first.ManifestKey, enrolled.ManifestKey)
 	require.Equal(t, first.Payload, enrolled.Payload)
 
+	tso := *enrolled
+	tso.GroupID = 0
+	require.ErrorIs(t, validateManifest(tso), ErrInvalidOptions)
+	tso.DynamoReceipts = false
+	require.NoError(t, validateManifest(tso))
+	tsoPublish := opts
+	tsoPublish.GroupID = 0
+	_, err = PublishPersistedSnapshot(ctx, tsoPublish)
+	require.ErrorContains(t, err, "the TSO group cannot require a data group transaction format")
+
 	require.NoError(t, os.WriteFile(marker, []byte("etcd+ddi1+own1\n"), 0o600))
 	both, err := PublishPersistedSnapshot(ctx, opts)
 	require.NoError(t, err)
