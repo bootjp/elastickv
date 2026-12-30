@@ -1759,6 +1759,8 @@ func TestV4ReservationActivatesAboveCutoverFloor(t *testing.T) {
 	}{
 		{42, 51, 51, false},
 		{49, 51, 51, false},
+		{50, 51, 42, false}, // the seal alone does not commit its successor
+		{50, 51, 50, false},
 		{50, 51, 51, true},
 		{50, 51, 52, true}, // a later window may have applied
 		{50, 52, 52, false},
@@ -1770,12 +1772,18 @@ func TestV4ReservationActivatesAboveCutoverFloor(t *testing.T) {
 			calls := 0
 			floor, err := runV4ReservationWithState(t, t.Context(), true, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
 				calls++
+				require.Nil(t, state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOP\x01"), 50)))
 				require.Nil(t, state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOD\x01"), 50)))
-				applyV4ReservationEnd(t, state, tc.end)
+				require.Equal(t, uint64(42), state.AllocationFloor())
+				if tc.end > 42 {
+					applyV4ReservationEnd(t, state, tc.end)
+				}
 				r.PhaseDFloor, r.PreviousAllocationFloor, r.Timestamp = 50, tc.previous, tc.timestamp
 				return true, nil
 			})
 			require.Equal(t, 1, calls)
+			require.Equal(t, uint64(50), state.PhaseDFloor())
+			require.Equal(t, tc.end, state.AllocationFloor())
 			if !tc.valid {
 				require.ErrorContains(t, err, "invalid timestamp reservation")
 				require.Zero(t, floor)
