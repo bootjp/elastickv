@@ -221,7 +221,7 @@ func ParseMarker(data []byte) (MarkerState, error) {
 	switch base {
 	case MarkerV1, MarkerV2:
 		return MarkerRequired, nil
-	case "etcd", "etcd\n", MarkerLegacyFenced:
+	case "etcd", legacyEtcdMarker, MarkerLegacyFenced:
 		return MarkerLegacy, nil
 	case "":
 		return MarkerCorrupt, ErrInvalid
@@ -239,8 +239,12 @@ func (s *Store) Inspect(e Evidence) (Inspection, error) {
 }
 
 func (s *Store) inspect(e Evidence) (Inspection, error) {
-	r := Inspection{Class: Recovery}
 	b, present, err := readBounded(s.dir, MarkerFile)
+	return s.inspectMarker(e, b, present, err)
+}
+
+func (s *Store) inspectMarker(e Evidence, b []byte, present bool, err error) (Inspection, error) {
+	r := Inspection{Class: Recovery}
 	if err != nil {
 		return classifiedError(r, err)
 	}

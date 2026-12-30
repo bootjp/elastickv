@@ -60,6 +60,21 @@ func TestDynamoReceiptFencePublicationBoundaries(t *testing.T) {
 	}
 }
 
+func TestDynamoReceiptRequiredRestartPropagatesDirectorySyncFailure(t *testing.T) {
+	dir := t.TempDir()
+	put(t, dir, MarkerFile, []byte("etcd+m1b+ddi1\n"))
+	reopened := NewStore(dir)
+	instrument(reopened, func(event string) error {
+		if event == ":dir-sync" {
+			return errDisk
+		}
+		return nil
+	}, func(string) {}, 0, "")
+	require.ErrorIs(t, reopened.RequireDynamoReceipts(nil), errDisk)
+	require.Equal(t, "etcd+m1b+ddi1\n", string(diskBytes(t, dir, MarkerFile)))
+	require.NoError(t, NewStore(dir).RequireDynamoReceipts(nil))
+}
+
 func TestDynamoReceiptFenceRequiresCompletePair(t *testing.T) {
 	t.Parallel()
 	in, e := fixture(t)
@@ -155,5 +170,24 @@ func TestDynamoReceiptFencePreservesCopiedLegacyMarker(t *testing.T) {
 		} else {
 			require.ErrorIs(t, err, ErrInvalid)
 		}
+	}
+}
+
+func TestDynamoReceiptEnrollsCopiedLegacyMarkers(t *testing.T) {
+	for _, tc := range []struct {
+		marker, canonical string
+	}{
+		{MarkerLegacyFenced, "etcd+m1b+ddi1\n"},
+		{" ETCD \n", "etcd+ddi1\n"},
+	} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, MarkerFile)
+		require.NoError(t, os.WriteFile(path, []byte(tc.marker), 0o640))
+		require.NoError(t, os.Chmod(path, 0o640))
+		require.NoError(t, NewStore(dir).RequireDynamoReceipts(nil))
+		require.Equal(t, tc.canonical, string(diskBytes(t, dir, MarkerFile)))
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 	}
 }

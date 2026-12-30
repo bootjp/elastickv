@@ -10,13 +10,15 @@ import (
 
 const dynamoMarkerSuffix = "+ddi1\n"
 
+const legacyEtcdMarker = "etcd\n"
+
 // SplitDynamoReceiptMarker recognizes only canonical extensions. The
 // original parser must still reject a truncated or repeated suffix.
 func SplitDynamoReceiptMarker(raw string) (string, bool) {
 	prefix, ok := strings.CutSuffix(raw, dynamoMarkerSuffix)
 	if ok {
 		switch base := prefix + "\n"; base {
-		case "etcd\n", MarkerLegacyFenced, MarkerV1, MarkerV2:
+		case legacyEtcdMarker, MarkerLegacyFenced, MarkerV1, MarkerV2:
 			return base, true
 		}
 	}
@@ -39,7 +41,7 @@ func DynamoReceiptFence(dir string) (bool, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
-	if errors.Is(err, ErrInvalid) && isCopiedLegacyEngineMarker(dir) {
+	if errors.Is(err, ErrInvalid) && readLegacyEngineMarker(dir) != "" {
 		return false, nil
 	}
 	if err != nil || !present {
@@ -55,16 +57,22 @@ func DynamoReceiptFence(dir string) (bool, error) {
 // Ordinary engine markers predate the stricter receipt fence. Preserve
 // startup of conventional copies of those markers without accepting a
 // protected or receipt-required marker in the legacy file mode.
-func isCopiedLegacyEngineMarker(dir string) bool {
+func readLegacyEngineMarker(dir string) string {
 	data, present, err := readBoundedFile(dir, MarkerFile, false)
 	if err != nil || !present {
-		return false
+		return ""
 	}
 	// Match the ordinary engine reader's legacy spelling rules. Fenced
 	// markers retain their exact spelling, and extensions are never legacy.
 	raw := string(data)
+	if raw == MarkerLegacyFenced {
+		return raw
+	}
 	plain := strings.TrimSpace(raw)
-	return raw == MarkerLegacyFenced || plain == "" || strings.EqualFold(plain, "etcd")
+	if plain == "" || strings.EqualFold(plain, "etcd") {
+		return legacyEtcdMarker
+	}
+	return ""
 }
 
 // RequireDynamoReceipts publishes only under the server's exclusive Raft
@@ -73,16 +81,13 @@ func isCopiedLegacyEngineMarker(dir string) bool {
 func (s *Store) RequireDynamoReceipts(expected *Intent) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	old, err := s.inspect(Evidence{})
+	data, present, readErr := s.readReceiptEnrollmentMarker(expected == nil)
+	old, err := s.inspectMarker(Evidence{}, data, present, readErr)
 	if err != nil {
 		return err
 	}
 	if err := matchDynamoReceiptDirectory(old, expected); err != nil {
 		return err
-	}
-	data, present, err := readBounded(s.dir, MarkerFile)
-	if err != nil || !present {
-		return errors.Join(ErrInconsistent, err)
 	}
 	base, required := SplitDynamoReceiptMarker(string(data))
 	if required {
@@ -95,6 +100,19 @@ func (s *Store) RequireDynamoReceipts(expected *Intent) error {
 		return errors.WithStack(errors.CombineErrors(dir.Sync(), dir.Close()))
 	}
 	return s.replace(MarkerFile, []byte(WithDynamoReceiptMarker(base, true)))
+}
+
+// An ordinary group may have a readable unprotected marker in a
+// legacy mode or spelling. Validate the bootstrap pair before publishing
+// the canonical extended marker. Protected markers always use strict reads.
+func (s *Store) readReceiptEnrollmentMarker(ordinary bool) ([]byte, bool, error) {
+	data, present, err := readBounded(s.dir, MarkerFile)
+	if ordinary && (present || errors.Is(err, ErrInvalid)) {
+		if legacy := readLegacyEngineMarker(s.dir); legacy != "" {
+			return []byte(legacy), true, nil
+		}
+	}
+	return data, present, err
 }
 
 func matchDynamoReceiptDirectory(old Inspection, expected *Intent) error {
