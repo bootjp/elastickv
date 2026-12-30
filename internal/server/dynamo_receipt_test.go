@@ -207,17 +207,31 @@ func TestDynamoReceiptGroupSelection(t *testing.T) {
 func TestDynamoReceiptStartupAcceptsCopiedLegacyMarker(t *testing.T) {
 	t.Setenv(dynamoReceiptEnv, "0")
 	t.Setenv(dynamoReceiptGroupsEnv, "")
-	dir := t.TempDir()
-	marker := filepath.Join(dir, raftbootstrap.MarkerFile)
-	require.NoError(t, os.WriteFile(marker, []byte(raftbootstrap.MarkerLegacyFenced), 0o644))
-	require.NoError(t, os.Chmod(marker, 0o644))
-	builder := shardGroupBuilder{}
-	st, err := builder.openDataGroupFSMStore(dir, 7, dataGroupMVCCStartup{})
-	require.NoError(t, err)
-	require.NoError(t, st.Close())
-	retained, err := os.Stat(marker)
-	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0o644), retained.Mode().Perm())
+	for _, tc := range []struct {
+		marker string
+		mode   os.FileMode
+	}{
+		{raftbootstrap.MarkerLegacyFenced, 0o644},
+		{" ETCD \n", 0o640},
+	} {
+		dir := t.TempDir()
+		marker := filepath.Join(dir, raftbootstrap.MarkerFile)
+		require.NoError(t, os.WriteFile(marker, []byte(tc.marker), 0o600))
+		require.NoError(t, os.Chmod(marker, tc.mode))
+		builder := shardGroupBuilder{}
+		st, err := builder.openDataGroupFSMStore(dir, 7, dataGroupMVCCStartup{})
+		require.NoError(t, err)
+		require.NoError(t, st.Close())
+		retained, err := os.Stat(marker)
+		require.NoError(t, err)
+		require.Equal(t, tc.mode, retained.Mode().Perm())
+		content, err := os.ReadFile(marker)
+		require.NoError(t, err)
+		require.Equal(t, tc.marker, string(content))
+		required, err := raftbootstrap.DynamoReceiptFence(dir)
+		require.NoError(t, err)
+		require.False(t, required)
+	}
 }
 
 func TestDynamoReceiptStartupHonorsGroupSelection(t *testing.T) {

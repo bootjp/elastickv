@@ -56,14 +56,15 @@ func DynamoReceiptFence(dir string) (bool, error) {
 // startup of conventional copies of those markers without accepting a
 // protected or receipt-required marker in the legacy file mode.
 func isCopiedLegacyEngineMarker(dir string) bool {
-	const legacyCopyMode = 0o644
-	data, present, err := readBoundedWithMode(dir, MarkerFile, legacyCopyMode)
+	data, present, err := readBoundedFile(dir, MarkerFile, false)
 	if err != nil || !present {
 		return false
 	}
-	_, required := SplitDynamoReceiptMarker(string(data))
-	state, err := ParseMarker(data)
-	return !required && err == nil && state == MarkerLegacy
+	// Match the ordinary engine reader's legacy spelling rules. Fenced
+	// markers retain their exact spelling, and extensions are never legacy.
+	raw := string(data)
+	plain := strings.TrimSpace(raw)
+	return raw == MarkerLegacyFenced || plain == "" || strings.EqualFold(plain, "etcd")
 }
 
 // RequireDynamoReceipts publishes only under the server's exclusive Raft

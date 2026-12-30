@@ -134,15 +134,26 @@ func TestDynamoReceiptFenceRetrySyncsRequiredMarker(t *testing.T) {
 func TestDynamoReceiptFencePreservesCopiedLegacyMarker(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, MarkerFile)
-	for _, marker := range []string{"etcd", "etcd\n", MarkerLegacyFenced, MarkerV2, "etcd+m1b+ddi1\n"} {
-		require.NoError(t, os.WriteFile(path, []byte(marker), 0o644))
-		require.NoError(t, os.Chmod(path, 0o644))
+	for _, tc := range []struct {
+		marker string
+		mode   os.FileMode
+		legacy bool
+	}{
+		{"etcd", 0o644, true},
+		{" ETCD \n", 0o640, true},
+		{"", 0o644, true},
+		{MarkerLegacyFenced, 0o644, true},
+		{MarkerV2, 0o644, false},
+		{"etcd+m1b+ddi1\n", 0o644, false},
+	} {
+		require.NoError(t, os.WriteFile(path, []byte(tc.marker), 0o600))
+		require.NoError(t, os.Chmod(path, tc.mode))
 		required, err := DynamoReceiptFence(dir)
 		require.False(t, required)
-		if marker == MarkerV2 || marker == "etcd+m1b+ddi1\n" {
-			require.ErrorIs(t, err, ErrInvalid)
-		} else {
+		if tc.legacy {
 			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, ErrInvalid)
 		}
 	}
 }

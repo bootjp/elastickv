@@ -52,7 +52,13 @@ func TestDynamoReceiptRollingUpgrade(t *testing.T) {
 		if j == 1 {
 			c.transfer(leader, i)
 		}
-		c.put(c.waitLeader(), j)
+		owner := c.waitLeader()
+		if j == len(c.nodes) {
+			// Exercise the upgraded follower while item receipts are still off.
+			c.put((owner+1)%len(c.nodes), j)
+		} else {
+			c.put(owner, j)
+		}
 	}
 	c.drain()
 	before := c.checkReplicas(false, 0)

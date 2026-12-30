@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/bootjp/elastickv/adapter"
+	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	"github.com/bootjp/elastickv/internal/nodeauth"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
@@ -68,6 +69,10 @@ func receiptRequired(engine raftengine.Engine) bool {
 // Keep the shared DistributionServer concrete for protected split gates.
 // Add the durable wire capability only to successful probes on this listener,
 // including static answers from the ordinary learner startup gate.
+func withRuntimeReceiptCapabilities(auth nodeauth.AdminGRPCInterceptors, rt *clusterbootstrap.GroupRuntime, raftID string) nodeauth.AdminGRPCInterceptors {
+	return withReceiptCapabilities(auth, clusterbootstrap.RuntimeCore(rt).SnapshotEngine(), rt.Spec.ID, raftID)
+}
+
 func withReceiptCapabilities(auth nodeauth.AdminGRPCInterceptors, engine raftengine.Engine, group uint64, id string) nodeauth.AdminGRPCInterceptors {
 	if group == 0 || id == "" || !receiptRequired(engine) {
 		return auth

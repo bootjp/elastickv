@@ -862,7 +862,7 @@ func bootstrapBoundGRPCOptions(rt *clusterbootstrap.GroupRuntime, raftID string,
 	} else if !receiptRequired(rt.Engine) {
 		return nil
 	}
-	return raftGRPCServerOptions(withReceiptCapabilities(auth, rt.Engine, rt.Spec.ID, raftID))
+	return raftGRPCServerOptions(withRuntimeReceiptCapabilities(auth, rt, raftID))
 }
 
 func startBoundGRPCServer(
