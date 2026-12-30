@@ -236,7 +236,9 @@
                              db-port (assoc db-port port)
                              (:s3-offload opts) (assoc :s3-offload true
                                                        :server-env {"ELASTICKV_S3_BLOB_OFFLOAD" "true"})
-                             (= adapter :redis) (update :server-env assoc "ELASTICKV_LIST_TRACE" "1")
+                             (= adapter :redis) (update :server-env assoc
+                                                        "ELASTICKV_LIST_TRACE" "1"
+                                                        "ELASTICKV_JEPSEN_LIST_FINGERPRINTS" "1")
                              (= adapter :grpc-raw) (update :server-env assoc "ELASTICKV_RAW_TRACE" "1")
                              mount-dir (assoc :filesystem-mount mount-dir)))
           workload (workload (assoc opts :key-count key-count :sqs-region "us-east-1"

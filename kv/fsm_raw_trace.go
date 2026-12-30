@@ -2,6 +2,7 @@ package kv
 
 import (
 	"log/slog"
+	"os"
 
 	"github.com/bootjp/elastickv/internal/rawtrace"
 	pb "github.com/bootjp/elastickv/proto"
@@ -11,15 +12,39 @@ import (
 
 const rawApplyRejected = "rejected"
 
+// The route-history option identifies the local group even on servers
+// without a protected bootstrap. Never re-route the key after apply.
+func (f *kvFSM) traceGroupID() uint64 {
+	if f.shardGroupID != 0 {
+		return f.shardGroupID
+	}
+	return f.raftBootstrapIdentity.Group
+}
+
+// Each event describes an input mutation and the transaction verdict.
+// A successful dedup or a later mutation at the same physical key may
+// leave no corresponding new value. Check the stored sequence separately.
 func (f *kvFSM) traceListApply(muts []*pb.Mutation, start, commit, before, previous uint64, dedup bool, result error) {
 	outcome := rawApplyTraceOutcome(applyErrorResponse(result), 0)
+	// The caller already gates this path on ELASTICKV_LIST_TRACE.
+	// Synthetic list tokens are enumerable. Keep ordinary traces anonymous.
+	fingerprints := os.Getenv("ELASTICKV_JEPSEN_LIST_FINGERPRINTS") == "1"
 	for _, mut := range muts {
 		key := mut.GetKey()
-		seq, ok := store.ExtractListItemSeq(key, store.ExtractListUserKey(key))
+		user := store.ExtractListUserKey(key)
+		seq, ok := store.ExtractListItemSeq(key, user)
 		if !ok {
 			continue
 		}
-		f.log.Warn("list apply trace", "entry_index", f.pendingApplyIdx, "start_ts", start, "commit_ts", commit,
+		logger := f.log
+		if fingerprints {
+			logger = logger.With("key_fp", rawtrace.Fingerprint(user))
+			if mut.GetOp() == pb.Op_PUT {
+				logger = logger.With("value_fp", rawtrace.Fingerprint(mut.GetValue()))
+			}
+		}
+		logger.Warn("list apply trace", "group_id", f.traceGroupID(), "op", mut.GetOp().String(),
+			"entry_index", f.pendingApplyIdx, "start_ts", start, "commit_ts", commit,
 			"watermark", before, "previous_ts", previous, "sequence", seq, "dedup", dedup,
 			"outcome", outcome, "failure_kind", rawApplyTraceFailureKind(result))
 	}
@@ -38,12 +63,14 @@ func (f *kvFSM) traceRawApply(reqs []*pb.Request, response any) {
 		}
 		outcome := rawApplyTraceOutcome(response, i)
 		failureKind := rawApplyTraceFailureKind(rawApplyTraceError(response, i))
-		for _, mut := range req.GetMutations() {
+		for j, mut := range req.GetMutations() {
 			if mut == nil {
 				continue
 			}
 			f.log.Warn("raw apply trace",
-				slog.Uint64("group_id", f.raftBootstrapIdentity.Group),
+				slog.Uint64("group_id", f.traceGroupID()),
+				slog.Int("request_index", i),
+				slog.Int("mutation_index", j),
 				slog.Uint64("entry_index", f.pendingApplyIdx),
 				slog.Uint64("commit_ts", req.GetTs()),
 				slog.String("outcome", outcome),
