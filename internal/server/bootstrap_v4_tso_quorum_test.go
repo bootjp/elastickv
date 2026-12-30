@@ -19,10 +19,12 @@ import (
 	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftadmission"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/raftengine/raftenginetest"
 	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/internal/tsowiring"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -474,6 +476,11 @@ func retryableV4Unavailable(message string, phaseD bool) bool {
 		if _, peer, read := strings.Cut(detail, " watermark: "); read {
 			return retryableV4PeerProbe(peer, phaseD)
 		}
+		// Local ReadIndex failures are formatted into the floor error.
+		// A missed deadline is distinct from an unavailable leader.
+		if _, reason, fenced := strings.Cut(detail, " leader: "); fenced && v4ProbeDeadline(reason) {
+			return phaseD
+		}
 	}
 	return transientV4AllocatorCause(primary)
 }
@@ -513,13 +520,17 @@ func retryableV4ProtocolCheck(detail string) bool {
 	return ok && retryableV4PeerProbe(reason, true) // Only Phase D checks the protocol.
 }
 
-func retryableV4PeerProbe(reason string, phaseD bool) bool {
-	// A remote watermark timeout is embedded in an Unavailable status.
-	// Preserve the same phase restriction as a direct timeout.
+func v4ProbeDeadline(reason string) bool {
 	reason = strings.TrimPrefix(reason, "rpc error: code = Unknown desc = ")
-	if reason == context.DeadlineExceeded.Error() || strings.HasPrefix(reason, "rpc error: code = DeadlineExceeded desc = ") {
+	return reason == context.DeadlineExceeded.Error() || strings.HasPrefix(reason, "rpc error: code = DeadlineExceeded desc = ")
+}
+
+func retryableV4PeerProbe(reason string, phaseD bool) bool {
+	// A remote watermark timeout can be embedded in an Unavailable status.
+	if v4ProbeDeadline(reason) {
 		return phaseD
 	}
+	reason = strings.TrimPrefix(reason, "rpc error: code = Unknown desc = ")
 	for _, code := range []codes.Code{codes.Canceled, codes.Unavailable, codes.ResourceExhausted, codes.Aborted} {
 		if strings.HasPrefix(reason, "rpc error: code = "+code.String()+" desc = ") {
 			return true
@@ -742,7 +753,10 @@ func checkV4LostProposal(t *testing.T, refusal error) {
 	t.Helper()
 	for _, phaseD := range []bool{false, true} {
 		// Include a single logical tick after an existing reservation.
-		for _, window := range []struct{ before, end uint64 }{{0, 10}, {10, 11}} {
+		for _, window := range []struct {
+			before, end uint64
+			attempt     int
+		}{{0, 10, 1}, {10, 11, 1}, {10, 11, 2}, {10, 11, 3}} {
 			synctest.Test(t, func(t *testing.T) {
 				state := newV4ReservationState(t, phaseD)
 				if window.before != 0 {
@@ -751,7 +765,10 @@ func checkV4LostProposal(t *testing.T, refusal error) {
 				calls := 0
 				floor, err := runV4ReservationWithState(t, t.Context(), phaseD, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
 					calls++
-					if calls == 1 {
+					if calls < window.attempt {
+						return true, raftadmission.ErrStale
+					}
+					if calls == window.attempt {
 						applyV4ReservationEnd(t, state, window.end)
 						return true, refusal
 					}
@@ -762,7 +779,7 @@ func checkV4LostProposal(t *testing.T, refusal error) {
 				})
 				require.ErrorIs(t, err, refusal)
 				require.Zero(t, floor)
-				require.Equal(t, 1, calls)
+				require.Equal(t, window.attempt, calls)
 				require.Equal(t, window.end, state.AllocationFloor())
 			})
 		}
@@ -836,6 +853,34 @@ func TestV4ReservationMembershipProbe(t *testing.T) {
 			refusal := status.Error(codes.Unavailable, prefix+tc.cause+": "+kv.ErrTSOProtocolUnsupported.Error())
 			checkV4ReservationRefusal(t, refusal, false, false)
 			checkV4ReservationRefusal(t, refusal, true, tc.retry)
+		})
+	}
+}
+
+func TestV4ReservationLocalWatermarkDeadline(t *testing.T) {
+	// ReadIndex errors are rendered into the floor error by the shard store.
+	// Exercise that path to keep the status text in sync with the local leader.
+	for _, tc := range []struct {
+		name         string
+		readErr      error
+		retryCutover bool
+	}{
+		{"deadline", context.DeadlineExceeded, false},
+		{"transfer", raftengine.ErrLeadershipTransferInProgress, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := &raftenginetest.StubEngine{}
+			engine.StateValue, engine.ReadErr = raftengine.StateLeader, tc.readErr
+			shards := kv.NewShardStore(nil, map[uint64]*kv.ShardGroup{
+				1: {Engine: engine, Store: store.NewMVCCStore()},
+			})
+			t.Cleanup(func() { require.NoError(t, shards.Close()) })
+			_, err := shards.GlobalCommittedTimestampFloor(t.Context())
+			require.ErrorIs(t, err, kv.ErrTSOCommitFloorUnavailable)
+			require.ErrorContains(t, err, tc.readErr.Error())
+			refusal := status.Error(codes.Unavailable, "reserve dedicated TSO window: tso initialize leader term commit floor: "+err.Error())
+			checkV4ReservationRefusal(t, refusal, false, tc.retryCutover)
+			checkV4ReservationRefusal(t, refusal, true, true)
 		})
 	}
 }
@@ -1578,17 +1623,26 @@ func TestV4ReservationStopsOnInvalidReply(t *testing.T) {
 		{"premature activation", false, func(r *pb.GetTimestampResponse) { r.PhaseDActive = true }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			calls := 0
-			floor, err := runV4ReservationProbe(t, t.Context(), tc.phaseD, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
-				calls++
-				if calls == 1 {
-					tc.invalidate(r)
-				}
-				return true, nil
-			})
-			require.ErrorContains(t, err, "invalid timestamp reservation")
-			require.Zero(t, floor)
-			require.Equal(t, 1, calls)
+			for _, firstReply := range []int{1, 2} {
+				synctest.Test(t, func(t *testing.T) {
+					calls := 0
+					start := time.Now()
+					floor, err := runV4ReservationProbe(t, t.Context(), tc.phaseD, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
+						calls++
+						if calls < firstReply {
+							return true, raftadmission.ErrStale
+						}
+						if calls == firstReply {
+							tc.invalidate(r)
+						}
+						return true, nil
+					})
+					require.ErrorContains(t, err, "invalid timestamp reservation")
+					require.Zero(t, floor)
+					require.Equal(t, firstReply, calls)
+					require.Equal(t, time.Duration(firstReply-1)*100*time.Millisecond, time.Since(start))
+				})
+			}
 		})
 	}
 }

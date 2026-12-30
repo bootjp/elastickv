@@ -182,7 +182,10 @@ an unavailable floor and a protocol violation. Stop on that violation.
 When a watermark read fails, check the embedded peer refusal before
 retrying an unavailable floor. A timeout remains terminal on ordinary
 cutover even if the outer status is Unavailable and the deadline is
-only present in the embedded peer error. Phase D may retry it while
+only present in the embedded peer error. A local leader can also
+report a ReadIndex timeout as text inside the unavailable floor.
+Exercise this path through the shard store and distinguish it from
+a leadership transfer. Phase D may retry a read timeout while
 the caller is live. Malformed requests stay terminal.
 
 Membership inspection can be canceled on the receiver while the caller
@@ -197,6 +200,11 @@ can retry within the remaining budget, but must fail if the ceiling
 stays expired. Renewal resumes before the later leader revalidation.
 The virtual-clock stall cases test the RPC budget, not the availability
 of a live clock lease after two stalled calls.
+
+At each attempt, check for an allocation committed before a lost
+reply. A later success must never conceal it, even if an earlier
+attempt ended with a definite refusal. Check the first successful
+reply after a refusal as strictly as an immediate success.
 
 A local attempt deadline can precede a late commit. Apply it halfway
 through backoff and check that the next request is suppressed. A
