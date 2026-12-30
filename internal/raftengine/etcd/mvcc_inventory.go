@@ -144,8 +144,23 @@ func readInventoryPeerCache(dir string) (_ persistedPeers, exists bool, err erro
 	if err != nil || !os.SameFile(info, opened) {
 		return persistedPeers{}, false, errors.Join(errors.New("persisted peers file changed"), err)
 	}
-	peers, err := readPersistedPeers(file)
+	peers, err := readUniqueInventoryPeers(file)
 	return peers, err == nil, err
+}
+
+func readUniqueInventoryPeers(input io.Reader) (persistedPeers, error) {
+	cache, err := readPersistedPeers(input)
+	if err != nil {
+		return persistedPeers{}, err
+	}
+	nodes := make(map[uint64]string, len(cache.Peers))
+	identities := make(map[string]struct{}, len(cache.Peers))
+	for _, peer := range cache.Peers {
+		if err := ensureUniquePeer(peer, nodes, identities); err != nil {
+			return persistedPeers{}, errors.Wrap(errClusterMismatch, "duplicate identity in peer cache")
+		}
+	}
+	return cache, nil
 }
 
 // The cache cannot establish Raft membership. Compare it with the selected

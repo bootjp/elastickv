@@ -332,6 +332,32 @@ func TestMVCCInventoryBaselineJournalPublication(t *testing.T) {
 	check(true)
 }
 
+func TestMVCCInventoryRejectsDuplicatePeerCache(t *testing.T) {
+	dir := t.TempDir()
+	voter := Peer{NodeID: 7, ID: "voter", Address: "127.0.0.1:17007", Suffrage: SuffrageVoter}
+	learner := Peer{NodeID: 8, ID: "learner", Address: "127.0.0.1:17008", Suffrage: SuffrageLearner}
+	require.NoError(t, savePersistedPeers(dir, 4, []Peer{voter, learner}))
+	cache, exists, err := readInventoryPeerCache(dir)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Equal(t, []Peer{voter, learner}, cache.Peers)
+	for _, tc := range []struct {
+		name string
+		peer Peer
+	}{
+		{name: "identical learner", peer: learner},
+		{name: "logical ID", peer: Peer{NodeID: 9, ID: learner.ID, Address: "127.0.0.1:17009", Suffrage: SuffrageLearner}},
+		{name: "numeric ID", peer: Peer{NodeID: learner.NodeID, ID: "other learner", Address: "127.0.0.1:17009", Suffrage: SuffrageLearner}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, savePersistedPeers(dir, 4, []Peer{voter, learner, tc.peer}))
+			_, _, err := readInventoryPeerCache(dir)
+			require.ErrorIs(t, err, errClusterMismatch)
+			require.NotContains(t, err.Error(), learner.ID)
+		})
+	}
+}
+
 func TestMVCCInventoryRejectsPeerCacheAheadOfCommit(t *testing.T) {
 	for _, withSnapshot := range []bool{false, true} {
 		t.Run(fmt.Sprintf("snapshot=%t", withSnapshot), func(t *testing.T) {

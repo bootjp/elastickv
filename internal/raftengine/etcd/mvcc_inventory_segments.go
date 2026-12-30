@@ -78,13 +78,10 @@ func (r *inventoryReplay) recordSnapshot(marker *walpb.Snapshot, commit uint64) 
 
 func (r *inventoryReplay) recordEntry(index, commit uint64) {
 	r.indexes = append(r.indexes, index)
-	if _, tracked := r.replacements[index]; !tracked {
-		return
-	}
 	// Only a new entry written while its position was still uncommitted
 	// can prove that a previously recorded snapshot was superseded.
-	r.replacements[index] = 0
-	if index > commit {
+	// A retry of that entry after commit must preserve the evidence.
+	if _, tracked := r.replacements[index]; tracked && index > commit {
 		r.replacements[index] = len(r.indexes)
 	}
 }

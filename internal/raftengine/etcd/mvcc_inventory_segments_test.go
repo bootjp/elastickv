@@ -362,6 +362,7 @@ func TestMVCCInventoryAllowsSupersededSnapshotMarker(t *testing.T) {
 	require.NoError(t, err)
 	entries := []*raftpb.Entry{{Index: proto.Uint64(3), Term: proto.Uint64(4)}, {Index: proto.Uint64(4), Term: proto.Uint64(4)}}
 	require.NoError(t, w.Save(&raftpb.HardState{Commit: proto.Uint64(4), Term: proto.Uint64(4)}, entries))
+	require.NoError(t, w.Save(nil, entries[1:]))
 	require.NoError(t, w.Close())
 
 	selected, err = loadPersistedSnapshot(lg, walDir, snapshotter)
