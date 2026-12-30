@@ -273,6 +273,27 @@ func TestMVCCInventoryRejectsMalformedPersistedPeers(t *testing.T) {
 	require.Nil(t, report)
 }
 
+func TestMVCCInventoryValidatesMatchingPeerCache(t *testing.T) {
+	opts, _ := offlineBaselineFixture(t, true)
+	classify := func(io.Reader, uint64, bool) (string, error) { return "fixture", nil }
+	original, err := InspectOfflineMVCCWAL(t.Context(), opts.DataDir, opts.Ownership, classify)
+	require.NoError(t, err)
+	require.Equal(t, []string{"7"}, original.Voters)
+	require.NotZero(t, original.SnapshotIndex)
+
+	voter := Peer{NodeID: 7, ID: "n7", Address: "127.0.0.1:17007", Suffrage: SuffrageVoter}
+	require.NoError(t, savePersistedPeers(opts.DataDir, original.SnapshotIndex, []Peer{voter}))
+	matching, err := InspectOfflineMVCCWAL(t.Context(), opts.DataDir, opts.Ownership, classify)
+	require.NoError(t, err)
+	require.Equal(t, original, matching)
+
+	voter.NodeID, voter.ID = 8, "n8"
+	require.NoError(t, savePersistedPeers(opts.DataDir, original.SnapshotIndex, []Peer{voter}))
+	report, err := InspectOfflineMVCCWAL(t.Context(), opts.DataDir, opts.Ownership, classify)
+	require.ErrorIs(t, err, errClusterMismatch)
+	require.Nil(t, report)
+}
+
 func TestMVCCInventorySnapshotMarker(t *testing.T) {
 	for _, name := range []string{"zero term", "future term", "retained log term", "route fence", "different valid route fence"} {
 		t.Run(name, func(t *testing.T) {

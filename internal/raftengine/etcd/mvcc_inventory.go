@@ -84,9 +84,6 @@ func InspectOfflineMVCCWAL(ctx context.Context, dir string, owner io.Closer, cla
 	if err := checkInventorySnapshotFiles(dir); err != nil {
 		return nil, err
 	}
-	if err := inspectInventoryPeers(dir); err != nil {
-		return nil, err
-	}
 	image, err := readInventoryWAL(ctx, filepath.Join(dir, walDirName))
 	if err != nil {
 		return nil, err
@@ -99,33 +96,50 @@ func InspectOfflineMVCCWAL(ctx context.Context, dir string, owner io.Closer, cla
 	return result, err
 }
 
-// The peer cache is optional and does not establish Raft membership.
-// If present, it must be readable by the native startup parser.
-func inspectInventoryPeers(dir string) (err error) {
+func readInventoryPeerCache(dir string) (_ persistedPeers, exists bool, err error) {
 	path := peersFilePath(dir)
 	info, err := atomicdir.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return persistedPeers{}, false, nil
 	}
 	if err != nil || !info.Mode().IsRegular() {
-		return errors.Join(errors.New("invalid persisted peers file"), err)
+		return persistedPeers{}, false, errors.Join(errors.New("invalid persisted peers file"), err)
 	}
 	file, err := atomicdir.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
-		return errors.WithStack(err)
+		return persistedPeers{}, false, errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, file.Close()) }()
 	opened, err := file.Stat()
 	if err != nil || !os.SameFile(info, opened) {
-		return errors.Join(errors.New("persisted peers file changed"), err)
+		return persistedPeers{}, false, errors.Join(errors.New("persisted peers file changed"), err)
 	}
-	_, err = readPersistedPeers(file)
-	return err
+	peers, err := readPersistedPeers(file)
+	return peers, err == nil, err
+}
+
+// The cache cannot establish Raft membership. Compare it with the selected
+// cut when native startup cannot replace it with newer WAL snapshot peers.
+func validateInventoryPeerCache(dir string, image *baselineWALImage, snapshot *raftpb.Snapshot) error {
+	cache, exists, err := readInventoryPeerCache(dir)
+	if err != nil || !exists {
+		return err
+	}
+	if cache.Index < snapshot.GetMetadata().GetIndex() {
+		peers, err := readWALSnapshotPeers(inventorySnapshotMarker(image, snapshot), snapshot)
+		if err != nil || len(peers) != 0 {
+			return err
+		}
+	}
+	return validateOpenPeers(*snapshot, cache.Peers, cache, true)
 }
 
 func inspectInventoryGeneration(ctx context.Context, dir string, image *baselineWALImage, classify func(io.Reader, uint64, bool) (string, error)) (*OfflineMVCCWAL, error) {
 	snapshot, err := selectInventorySnapshot(ctx, dir, image)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateInventoryPeerCache(dir, image, snapshot); err != nil {
 		return nil, err
 	}
 	origin, err := validateInventoryOrigin(ctx, dir, snapshot)
@@ -356,17 +370,25 @@ func validateInventoryMarker(image *baselineWALImage, snapshot *raftpb.Snapshot)
 	if term == 0 || term > image.hardState.GetTerm() {
 		return errors.New("snapshot term outside hard state")
 	}
-	// Match the most recent WAL marker, as loadPersistedSnapshotMarker
-	// does, and check the route and enrollment fences before reporting it.
+	marker := inventorySnapshotMarker(image, snapshot)
+	if marker == nil {
+		return errors.New("snapshot marker missing")
+	}
+	if err := validateInventoryMarkerPrefix(image, marker); err != nil {
+		return err
+	}
+	return validateInventorySnapshotEvidence(marker, snapshot)
+}
+
+// Match the most recent WAL marker, as loadPersistedSnapshotMarker does.
+func inventorySnapshotMarker(image *baselineWALImage, snapshot *raftpb.Snapshot) *walpb.Snapshot {
+	meta := snapshot.GetMetadata()
 	for _, marker := range slices.Backward(image.snapshots) {
-		if marker.GetIndex() == index && marker.GetTerm() == term {
-			if err := validateInventoryMarkerPrefix(image, marker); err != nil {
-				return err
-			}
-			return validateInventorySnapshotEvidence(marker, snapshot)
+		if marker.GetIndex() == meta.GetIndex() && marker.GetTerm() == meta.GetTerm() {
+			return marker
 		}
 	}
-	return errors.New("snapshot marker missing")
+	return nil
 }
 
 func inventoryCutTermMatches(image *baselineWALImage, index, term uint64) bool {

@@ -58,6 +58,15 @@ func TestMVCCInventoryRejectsTruncatedPendingRetention(t *testing.T) {
 	report, err := InspectOfflineMVCC(t.Context(), st.dir, st.db, 4)
 	require.NoError(t, err)
 	require.True(t, report.History.PendingCompaction)
+
+	batch := st.db.NewBatch()
+	require.NoError(t, st.keys.stageCompactionCursor(batch, 1, st.keys.point([]byte("cursor"), 1), nil))
+	require.NoError(t, batch.Commit(pebble.Sync))
+	require.NoError(t, batch.Close())
+	report, err = InspectOfflineMVCC(t.Context(), st.dir, st.db, 4)
+	require.NoError(t, err)
+	require.Equal(t, uint64(4), report.AppliedIndex)
+	require.True(t, report.History.PendingCompaction)
 }
 
 func TestMVCCInventoryRequiresExactMinimumRetentionLength(t *testing.T) {

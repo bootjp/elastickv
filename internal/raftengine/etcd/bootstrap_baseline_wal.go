@@ -134,8 +134,8 @@ func scanWALSegmentNames(dir string, preallocating bool) ([]string, error) {
 	var previous uint64
 	for _, file := range files {
 		name := file.Name()
-		if preallocating && isWALScratchSegment(name) {
-			continue // etcd's scratch segment has not joined the WAL.
+		if preallocating && isRegularWALScratchSegment(file) {
+			continue // etcd's regular scratch file has not joined the WAL.
 		}
 		seq, err := verifyWALSegmentName(dir, name)
 		if err != nil {
@@ -153,8 +153,9 @@ func scanWALSegmentNames(dir string, preallocating bool) ([]string, error) {
 	return names, nil
 }
 
-func isWALScratchSegment(name string) bool {
-	return name == "0.tmp" || name == "1.tmp"
+func isRegularWALScratchSegment(file os.DirEntry) bool {
+	name := file.Name()
+	return file.Type().IsRegular() && (name == "0.tmp" || name == "1.tmp")
 }
 
 func verifyWALSegmentName(dir, name string) (uint64, error) {

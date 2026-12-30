@@ -232,6 +232,18 @@ func TestMVCCInventoryIgnoresUnpublishedWALPreallocation(t *testing.T) {
 	require.Equal(t, before, inspectInventoryCopy(t, dir))
 }
 
+func TestMVCCInventoryRejectsDirectoriesAtWALScratchPaths(t *testing.T) {
+	for _, name := range []string{"0.tmp", "1.tmp"} {
+		t.Run(name, func(t *testing.T) {
+			dir := inventoryFixture(t, 2, "")
+			require.NoError(t, os.Mkdir(filepath.Join(dir, "wal", name), 0o700))
+			report := inspectInventoryCopy(t, dir)
+			require.Equal(t, []string{"directory_or_wal_unavailable"}, report.Blockers)
+			require.Nil(t, report.WAL)
+		})
+	}
+}
+
 func TestMVCCInventoryKeepsCancellationInWALInspection(t *testing.T) {
 	dir := inventoryFixture(t, 2, "")
 	ctx, cancel := context.WithCancel(t.Context())

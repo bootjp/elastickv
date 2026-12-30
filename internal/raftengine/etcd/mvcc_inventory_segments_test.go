@@ -222,6 +222,36 @@ func TestMVCCInventoryPhysicalReplay(t *testing.T) {
 	require.ErrorContains(t, validateInventorySegmentStart(image, snap), "conflicting")
 }
 
+func TestMVCCInventoryRejectsPhysicalGapBeforeWALRewrite(t *testing.T) {
+	dir := t.TempDir()
+	walDir := filepath.Join(dir, walDirName)
+	logger := zap.NewNop()
+	w, err := wal.Create(logger, walDir, nil)
+	require.NoError(t, err)
+	data, err := proto.Marshal(&raftpb.ConfChange{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(7)})
+	require.NoError(t, err)
+	require.NoError(t, w.Save(&raftpb.HardState{Term: proto.Uint64(3), Commit: proto.Uint64(1)}, []*raftpb.Entry{
+		{Index: proto.Uint64(1), Term: proto.Uint64(3), Type: raftpb.EntryConfChange.Enum(), Data: data},
+		{Index: proto.Uint64(3), Term: proto.Uint64(3)},
+	}))
+	require.NoError(t, w.Save(&raftpb.HardState{Term: proto.Uint64(3), Commit: proto.Uint64(3)}, []*raftpb.Entry{
+		{Index: proto.Uint64(2), Term: proto.Uint64(3)},
+		{Index: proto.Uint64(3), Term: proto.Uint64(3)},
+	}))
+	require.NoError(t, w.Close())
+	reader, err := wal.OpenForRead(logger, walDir, &walpb.Snapshot{})
+	require.NoError(t, err)
+	_, _, _, err = reader.ReadAll()
+	require.Error(t, err)
+	if err := reader.Close(); err != nil {
+		require.ErrorIs(t, err, os.ErrInvalid)
+	}
+
+	report, err := inspectSegmentFixture(t, dir)
+	require.ErrorContains(t, err, "gap during WAL replay")
+	require.Nil(t, report)
+}
+
 func TestMVCCInventorySparseCommittedRewrite(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), walDirName)
 	w, err := wal.Create(zap.NewNop(), dir, nil)
@@ -256,7 +286,7 @@ func TestMVCCInventorySegmentNames(t *testing.T) {
 }
 
 func TestMVCCInventoryCommittedDigest(t *testing.T) {
-	read := func(learner uint64, tail string) *OfflineMVCCWAL {
+	read := func(learner uint64, committed, tail string) *OfflineMVCCWAL {
 		t.Helper()
 		dir := t.TempDir()
 		w, err := wal.Create(zap.NewNop(), filepath.Join(dir, walDirName), nil)
@@ -267,14 +297,22 @@ func TestMVCCInventoryCommittedDigest(t *testing.T) {
 			require.NoError(t, err)
 			return &raftpb.Entry{Index: proto.Uint64(index), Term: proto.Uint64(3), Type: raftpb.EntryConfChange.Enum(), Data: data}
 		}
-		entries := []*raftpb.Entry{change(1, 7, raftpb.ConfChangeAddNode), change(2, learner, raftpb.ConfChangeAddLearnerNode), {Index: proto.Uint64(3), Term: proto.Uint64(3), Type: raftpb.EntryNormal.Enum(), Data: []byte(tail)}}
-		require.NoError(t, w.Save(&raftpb.HardState{Term: proto.Uint64(3), Vote: proto.Uint64(7), Commit: proto.Uint64(2)}, entries))
+		entries := []*raftpb.Entry{
+			change(1, 7, raftpb.ConfChangeAddNode), change(2, learner, raftpb.ConfChangeAddLearnerNode),
+			{Index: proto.Uint64(3), Term: proto.Uint64(3), Type: raftpb.EntryNormal.Enum(), Data: []byte(committed)},
+			{Index: proto.Uint64(4), Term: proto.Uint64(3), Type: raftpb.EntryNormal.Enum(), Data: []byte(tail)},
+		}
+		require.NoError(t, w.Save(&raftpb.HardState{Term: proto.Uint64(3), Vote: proto.Uint64(7), Commit: proto.Uint64(3)}, entries))
 		require.NoError(t, w.Close())
 		r, err := inspectSegmentFixture(t, dir)
 		require.NoError(t, err)
 		return r
 	}
-	a, b, c := read(8, "x"), read(9, "x"), read(8, "y")
+	a, b, c := read(8, "same", "x"), read(9, "same", "x"), read(8, "same", "y")
+	changed := read(8, "different", "x")
+	require.Equal(t, a.Commit, changed.Commit)
+	require.Equal(t, a.BaseDigest, changed.BaseDigest)
+	require.NotEqual(t, a.CommittedDigest, changed.CommittedDigest)
 	require.Equal(t, a.BaseDigest, b.BaseDigest)
 	require.NotEqual(t, a.CommittedDigest, b.CommittedDigest)
 	require.Equal(t, a.CommittedDigest, c.CommittedDigest)
