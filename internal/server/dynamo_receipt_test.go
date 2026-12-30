@@ -14,7 +14,9 @@ import (
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
+	"github.com/bootjp/elastickv/internal/raftmembership"
 	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -141,4 +143,38 @@ func TestDynamoReceiptKeepsCatalogServer(t *testing.T) {
 			t.Fatal("startup gate did not run")
 		}
 	}
+}
+
+func TestDynamoReceiptRequiredMembership(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	engine := receiptTestEngine{required: true}
+	runtime := &clusterbootstrap.GroupRuntime{GroupRuntime: &noderuntime.GroupRuntime{Store: st, Engine: engine}}
+	runtime.Spec.ID = 7
+	gate, ok := migrationMembershipInterceptor(runtime, nil, &capabilityConfigEngine{}, t.Name(), nil).(raftmembership.Gate)
+	require.True(t, ok)
+	require.IsType(t, &adapter.MigrationNamespaceMembershipGate{}, gate.Next)
+	var adds, promotes int
+	gate.Next = migrationMembershipNext{add: func() { adds++ }, promote: func() { promotes++ }}
+	start := func(group uint64) string {
+		t.Helper()
+		dist := adapter.NewDistributionServer(distribution.NewEngine(), nil)
+		auth := withReceiptCapabilities(nodeauth.AdminGRPCInterceptors{}, engine, group, "n1")
+		return startDistributionTestServer(t, dist, raftGRPCServerOptions(auth)...)
+	}
+	legacy, wrong, matching := start(0), start(8), start(7)
+	require.NoError(t, adapter.ProbeTxnAttemptCapabilityPeerWithDial(ctx, legacy))
+	for _, check := range []func(context.Context, string, string) error{gate.PreAddMember, gate.PrePromoteMember} {
+		require.Error(t, check(ctx, "n1", legacy))
+		require.Error(t, check(ctx, "n1", wrong))
+		require.Error(t, check(ctx, "n2", matching))
+	}
+	require.Zero(t, adds)
+	require.Zero(t, promotes)
+	require.NoError(t, gate.PreAddMember(ctx, "n1", matching))
+	require.NoError(t, gate.PrePromoteMember(ctx, "n1", matching))
+	require.Equal(t, 1, adds)
+	require.Equal(t, 1, promotes)
 }

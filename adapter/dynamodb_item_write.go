@@ -311,17 +311,21 @@ func (d *DynamoDBServer) itemWriteFirstAttempt(
 	}
 	commitTS := plan.req.CommitTS
 	if dispErr := d.commitItemWrite(ctx, readTimestamp, plan.req); dispErr != nil {
-		if !legacy && (commitTS == 0 || errors.Is(dispErr, kv.ErrTransactionOutcomeUnknown)) {
-			return d.resolveForwardedItem(ctx, tableName, plan, dispErr)
+		if reconcileFirstItemFailure(legacy, commitTS, dispErr) {
+			return d.resolveFirstItemFailure(ctx, tableName, plan, dispErr)
 		}
 		return itemWriteDispatchFailure(plan, readTimestamp, commitTS, legacy, dispErr)
 	}
 	return d.finishItemWriteAttempt(ctx, tableName, plan)
 }
 
-// Without a returned timestamp a forwarded attempt can only be proved
-// by its own receipt. Never infer rejection from a miss or resubmit it.
-func (d *DynamoDBServer) resolveForwardedItem(ctx context.Context, tableName string, plan *itemWritePlan, dispatchErr error) (*itemWritePlan, *reusableItemWrite, error) {
+func reconcileFirstItemFailure(legacy bool, commitTS uint64, dispErr error) bool {
+	return !legacy && (commitTS == 0 || errors.Is(dispErr, kv.ErrTransactionOutcomeUnknown) || errors.Is(dispErr, kv.ErrTxnLocked) && kv.IsCertifiedOnePhaseConflict(dispErr))
+}
+
+// Reconcile both locally stamped and forwarded first attempts. Without a
+// returned timestamp only the matching receipt can prove success.
+func (d *DynamoDBServer) resolveFirstItemFailure(ctx context.Context, tableName string, plan *itemWritePlan, dispatchErr error) (*itemWritePlan, *reusableItemWrite, error) {
 	// Only the initial dispatch has no earlier attempt that could have
 	// succeeded. An indexed lock rejection therefore permits a fresh read.
 	if (errors.Is(dispatchErr, kv.ErrTxnLocked) || errors.Is(dispatchErr, store.ErrWriteConflict)) && kv.IsCertifiedOnePhaseConflict(dispatchErr) {

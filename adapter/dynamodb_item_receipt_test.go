@@ -67,6 +67,7 @@ type itemFormatCoordinator struct {
 	remote            bool
 	otherDefault      bool
 	rejectBeforeApply bool
+	firstLock         func(*kv.OperationGroup[kv.OP]) error
 }
 
 func (c *itemFormatCoordinator) IsLeader() bool             { return !c.otherDefault }
@@ -76,6 +77,12 @@ func (c *itemFormatCoordinator) Dispatch(ctx context.Context, req *kv.OperationG
 		return c.dedupTestCoordinator.Dispatch(ctx, req)
 	}
 	c.writes = append(c.writes, *req)
+	if c.firstLock != nil {
+		if len(c.writes) == 1 {
+			return nil, c.firstLock(req)
+		}
+		return c.occAdapterCoordinator.Dispatch(ctx, req)
+	}
 	if c.rejectBeforeApply {
 		return nil, c.err
 	}
@@ -365,6 +372,7 @@ func TestItemWriteDedupFirstLockVerdict(t *testing.T) {
 	_, verdict := tm.Commit(t.Context(), []*pb.Request{req})
 	require.ErrorIs(t, verdict, kv.ErrTxnLocked)
 	require.True(t, kv.IsCertifiedOnePhaseConflict(verdict))
+	checkItemStampedLock(t, verdict)
 	key := []byte(kv.DynamoItemPrefix + "t|1|a")
 	meta := kv.TxnMeta{PrimaryKey: key, AttemptID: []byte("original-attempt"), DynamoItemReceipt: true, CommitTS: 12}
 	req.Mutations[1].Key = key
@@ -383,11 +391,11 @@ func TestItemWriteDedupFirstLockVerdict(t *testing.T) {
 	}
 	server, _, _ := newItemFormatServer(t, true)
 	plan := &itemWritePlan{req: &kv.OperationGroup[kv.OP]{IsTxn: true, TxnAttemptID: []byte("original-attempt"), PrimaryKey: []byte(kv.DynamoItemPrefix + "t|1|a"), DynamoItemReceipt: true}}
-	_, reuse, err := server.resolveForwardedItem(t.Context(), "t", plan, verdict)
+	_, reuse, err := server.resolveFirstItemFailure(t.Context(), "t", plan, verdict)
 	require.ErrorIs(t, err, kv.ErrTxnLocked)
 	require.NotErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
 	require.Nil(t, reuse)
-	_, _, err = server.resolveForwardedItem(t.Context(), "t", plan, kv.ErrTxnLocked)
+	_, _, err = server.resolveFirstItemFailure(t.Context(), "t", plan, kv.ErrTxnLocked)
 	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
 }
 
@@ -425,4 +433,26 @@ func TestItemWriteDedupStampedLostReply(t *testing.T) {
 			require.NotNil(t, plan)
 		}
 	}
+}
+
+func checkItemStampedLock(t *testing.T, verdict error) {
+	t.Helper()
+	server, _, coord := newItemFormatServer(t, true)
+	coord.firstLock = func(req *kv.OperationGroup[kv.OP]) error {
+		competing := *req
+		competing.TxnAttemptID = []byte("different-writer")
+		_, err := coord.occAdapterCoordinator.Dispatch(t.Context(), &competing)
+		require.NoError(t, err)
+		return verdict
+	}
+	plan, err := server.updateItemWithRetry(t.Context(), appendListInput())
+	require.NoError(t, err)
+	require.NotNil(t, plan)
+	require.Len(t, coord.writes, 2)
+	first, next := coord.writes[0], coord.writes[1]
+	require.NotZero(t, first.CommitTS)
+	require.Greater(t, next.StartTS, first.StartTS)
+	require.NotEqual(t, first.TxnAttemptID, next.TxnAttemptID)
+	require.Zero(t, next.PrevCommitTS)
+	require.Equal(t, []string{"1", "2", "3", "3"}, readListValues(t, server, dedupItemTable()))
 }
