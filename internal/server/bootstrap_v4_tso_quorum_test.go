@@ -1726,53 +1726,98 @@ func checkV4LateApply(t *testing.T, phaseD bool, refusal error, interrupted int,
 	require.Equal(t, end, state.AllocationFloor())
 }
 
-func TestV4ReservationCutoverDataFloor(t *testing.T) {
-	// The group-zero snapshot still holds 42. The highest data commit
-	// can be on either group and a different peer from the TSO owner.
-	shard := func(at uint64) *kv.ShardGroup {
-		t.Helper()
-		st := store.NewMVCCStore()
-		require.NoError(t, st.PutAt(t.Context(), []byte("key"), []byte("value"), at, 0))
-		return &kv.ShardGroup{Store: st}
-	}
-	lost := status.Error(codes.Canceled, "context canceled while waiting for connections to become ready")
-	for _, previous := range []uint64{42, 99, 100, 101} {
-		t.Run(fmt.Sprintf("previous=%d", previous), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				state := kv.NewTSOStateMachine(kv.NewHLC())
-				applyV4ReservationEnd(t, state, 42)
-				calls := 0
-				caller, leader := newV4ReservationPeers(t, false, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
-					calls++
-					if calls == 1 {
-						return true, lost
+func v4DataShardAt(t *testing.T, at uint64) *kv.ShardGroup {
+	t.Helper()
+	st := store.NewMVCCStore()
+	require.NoError(t, st.PutAt(t.Context(), []byte("key"), []byte("value"), at, 0))
+	return &kv.ShardGroup{Store: st}
+}
+
+func TestV4ReservationSamplesEveryDataGroup(t *testing.T) {
+	// Any data replica can hold the largest pre-existing commit. Neither
+	// the group-zero store nor the order of the peers determines the floor.
+	const high = uint64(1<<55 + 3)
+	for peer := range 3 {
+		for _, group := range []uint64{1, 2} {
+			t.Run(fmt.Sprintf("peer=%d/group=%d", peer, group), func(t *testing.T) {
+				peers := make([]v4DedicatedTSOPeer, 3)
+				for i := range peers {
+					peers[i].shards = map[uint64]*kv.ShardGroup{
+						0: v4DataShardAt(t, high+1), 1: v4DataShardAt(t, 72), 2: v4DataShardAt(t, 80),
 					}
-					require.Nil(t, state.Apply([]byte("\x07TSOC\x01")))
-					if previous > 100 {
-						applyV4ReservationEnd(t, state, previous)
-					}
-					r.PreviousAllocationFloor, r.Timestamp = previous, max(previous, 100)+1
-					applyV4ReservationEnd(t, state, r.Timestamp)
-					return true, nil
-				})
-				leader.shards = map[uint64]*kv.ShardGroup{0: shard(130), 1: shard(72), 2: shard(80)}
-				caller.shards = map[uint64]*kv.ShardGroup{1: shard(85), 2: shard(100)}
-				owner := v4InitialCutoverOwner([]v4DedicatedTSOPeer{leader, caller})
-				require.Equal(t, uint64(100), owner.cutoverFloor)
-				require.Zero(t, leader.cutoverFloor)
-				floor, err := requestV4DedicatedTimestamp(t.Context(), caller, owner, false)
-				require.Equal(t, 2, calls)
-				require.Zero(t, floor)
-				switch {
-				case previous < 100:
-					require.ErrorContains(t, err, "invalid timestamp reservation")
-				case previous == 100:
-					require.NoError(t, err)
-				default:
-					require.ErrorIs(t, err, lost)
+				}
+				peers[peer].shards[group] = v4DataShardAt(t, high)
+				owner := v4InitialCutoverOwner(peers)
+				require.Equal(t, high, owner.cutoverFloor)
+				for i := range peers {
+					require.Zero(t, peers[i].cutoverFloor)
 				}
 			})
-		})
+		}
+	}
+}
+
+func TestV4ReservationCutoverDataFloor(t *testing.T) {
+	lost := status.Error(codes.Canceled, "context canceled while waiting for connections to become ready")
+	for _, tc := range []struct {
+		name      string
+		refusal   error
+		ambiguous bool
+	}{
+		{"initial", nil, false},
+		{"refused", raftadmission.ErrStale, false},
+		{"interrupted", lost, true},
+	} {
+		for _, previous := range []uint64{42, 99, 100, 101} {
+			t.Run(fmt.Sprintf("%s/previous=%d", tc.name, previous), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					checkV4CutoverDataFloor(t, tc.refusal, tc.ambiguous, previous)
+				})
+			})
+		}
+	}
+}
+
+func checkV4CutoverDataFloor(t *testing.T, refusal error, ambiguous bool, previous uint64) {
+	t.Helper()
+	// The group-zero snapshot still holds 42, while the initial term
+	// floor must include the data commit at 100.
+	state := kv.NewTSOStateMachine(kv.NewHLC())
+	applyV4ReservationEnd(t, state, 42)
+	want := 1
+	if refusal != nil {
+		want++
+	}
+	calls := 0
+	caller, leader := newV4ReservationPeers(t, false, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
+		calls++
+		require.LessOrEqual(t, calls, want)
+		if calls < want {
+			return true, refusal
+		}
+		require.Nil(t, state.Apply([]byte("\x07TSOC\x01")))
+		if previous > 100 {
+			applyV4ReservationEnd(t, state, previous)
+		}
+		r.PreviousAllocationFloor, r.Timestamp = previous, max(previous, 100)+1
+		applyV4ReservationEnd(t, state, r.Timestamp)
+		return true, nil
+	})
+	leader.shards = map[uint64]*kv.ShardGroup{0: v4DataShardAt(t, 130), 1: v4DataShardAt(t, 72), 2: v4DataShardAt(t, 80)}
+	caller.shards = map[uint64]*kv.ShardGroup{1: v4DataShardAt(t, 85), 2: v4DataShardAt(t, 100)}
+	owner := v4InitialCutoverOwner([]v4DedicatedTSOPeer{leader, caller})
+	require.Equal(t, uint64(100), owner.cutoverFloor)
+	require.Zero(t, leader.cutoverFloor)
+	floor, err := requestV4DedicatedTimestamp(t.Context(), caller, owner, false)
+	require.Equal(t, want, calls)
+	require.Zero(t, floor)
+	switch {
+	case previous < 100:
+		require.ErrorContains(t, err, "invalid timestamp reservation")
+	case previous > 100 && ambiguous:
+		require.ErrorIs(t, err, refusal)
+	default:
+		require.NoError(t, err)
 	}
 }
 
