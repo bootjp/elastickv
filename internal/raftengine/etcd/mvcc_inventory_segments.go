@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"path/filepath"
+	"slices"
 
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/raft/v3/raftpb"
@@ -25,7 +26,11 @@ func readInventoryWAL(dir string) (*baselineWALImage, error) {
 		if index > commit {
 			return nil
 		}
-		for i := index; i <= commit && image.entries[i] != nil; i++ {
+		start, _ := slices.BinarySearch(image.entryIndexes, index)
+		for _, i := range image.entryIndexes[start:] {
+			if i > commit {
+				break
+			}
 			retried[i] = image.entries[i]
 		}
 		if previous := retried[index]; previous != nil && !proto.Equal(previous, entry) {

@@ -25,6 +25,7 @@ func TestInventoryFailureOutput(t *testing.T) {
 	target := filepath.Join(dir, "private-artifact-name")
 	var out bytes.Buffer
 	require.Equal(t, 2, run(t.Context(), nil, &out))
+	require.Equal(t, 2, run(t.Context(), []string{"--raft-data-dir", target, "--raft-data-dir", dir}, &out))
 	out.Reset()
 	require.Equal(t, 1, run(t.Context(), []string{"--raft-data-dir", target}, &out))
 	var report struct {

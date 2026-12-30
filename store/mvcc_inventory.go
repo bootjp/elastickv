@@ -72,16 +72,8 @@ func InspectOfflineMVCC(ctx context.Context, dir string, db *pebble.DB, commit u
 	if err != nil {
 		return nil, err
 	}
-	a, found, err := s.readMVCCActivation(db)
-	if err != nil {
+	if err := s.inspectInventoryActivation(out, format, record, commit); err != nil {
 		return nil, err
-	}
-	if err := out.checkReplay(format, record, a, commit); err != nil {
-		return nil, err
-	}
-	if found {
-		out.Activation = &OfflineMVCCActivation{Group: a.Group, Index: a.Index, Term: a.Term, ConfigurationIndex: a.ConfigurationIndex,
-			Lineage: hex.EncodeToString(a.Lineage[:]), EntryDigest: hex.EncodeToString(a.EntryDigest[:])}
 	}
 	out.History, err = s.inspectOfflineHistory(ctx, out.AppliedIndex)
 	return out, err
@@ -295,6 +287,24 @@ func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, in
 	}
 	if encrypted {
 		return ErrInventorySnapshotEncryption
+	}
+	return nil
+}
+
+func (s *pebbleStore) inspectInventoryActivation(out *OfflineMVCCInventory, format MemComparableMigrationResult, record *mvccStartupReplayRecord, commit uint64) error {
+	a, found, err := s.readMVCCActivation(s.db)
+	if err != nil {
+		return err
+	}
+	if !found && format.requiresActivation() {
+		return errors.New("migrated FSM has no durable activation")
+	}
+	if err := out.checkReplay(format, record, a, commit); err != nil {
+		return err
+	}
+	if found {
+		out.Activation = &OfflineMVCCActivation{Group: a.Group, Index: a.Index, Term: a.Term, ConfigurationIndex: a.ConfigurationIndex,
+			Lineage: hex.EncodeToString(a.Lineage[:]), EntryDigest: hex.EncodeToString(a.EntryDigest[:])}
 	}
 	return nil
 }

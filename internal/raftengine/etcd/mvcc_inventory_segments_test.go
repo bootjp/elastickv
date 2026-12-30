@@ -125,3 +125,18 @@ func TestMVCCInventoryPhysicalReplay(t *testing.T) {
 	image.snapshots = append(image.snapshots, &walpb.Snapshot{Index: proto.Uint64(2), Term: proto.Uint64(2)})
 	require.ErrorContains(t, validateInventorySegmentStart(image, snap), "conflicting")
 }
+
+func TestMVCCInventorySparseCommittedRewrite(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), walDirName)
+	w, err := wal.Create(zap.NewNop(), dir, nil)
+	require.NoError(t, err)
+	entry := func(i uint64, value string) *raftpb.Entry {
+		return &raftpb.Entry{Index: proto.Uint64(i), Term: proto.Uint64(3), Type: raftpb.EntryNormal.Enum(), Data: []byte(value)}
+	}
+	state := &raftpb.HardState{Term: proto.Uint64(3), Commit: proto.Uint64(2)}
+	require.NoError(t, w.Save(state, []*raftpb.Entry{entry(2, "before")}))
+	require.NoError(t, w.Save(state, []*raftpb.Entry{entry(1, "prefix"), entry(2, "after")}))
+	require.NoError(t, w.Close())
+	_, err = readInventoryWAL(dir)
+	require.ErrorContains(t, err, "replaces a committed entry")
+}

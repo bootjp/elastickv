@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/encryption"
@@ -297,4 +299,17 @@ func TestMVCCInventoryCheckpointInBody(t *testing.T) {
 	require.NoError(t, snap.Close())
 	_, err = InspectMVCCSnapshot(t.Context(), &image, 8)
 	require.ErrorIs(t, err, ErrInventorySnapshotEncryption)
+}
+
+func TestMVCCInventoryMissingActivation(t *testing.T) {
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, st.SetDurableAppliedIndex(4))
+	format, err := readMigrationFormat(st.dir)
+	require.NoError(t, err)
+	format.Cut.AppliedIndex = 4
+	data, err := json.Marshal(format)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(st.dir, mvccV2FormatFile), data, 0o600))
+	_, err = InspectOfflineMVCC(t.Context(), st.dir, st.db, 4)
+	require.ErrorContains(t, err, "no durable activation")
 }

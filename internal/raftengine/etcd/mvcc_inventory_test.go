@@ -2,7 +2,9 @@ package etcd
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -105,6 +107,24 @@ func TestMVCCInventoryReferencedSnapshot(t *testing.T) {
 	path := fsmSnapPath(dir, 3)
 	image, err := os.ReadFile(path)
 	require.NoError(t, err)
+	digest := sha256.Sum256(image[:len(image)-fsmFooterSize])
+	origin := externalRestoreOrigin{Version: 2, Index: 3, Term: 4, CRC32C: crc, Completed: true, PayloadSHA256: hex.EncodeToString(digest[:])}
+	for _, valid := range []bool{false, true} {
+		marker := origin
+		if !valid {
+			marker.PayloadSHA256 = hex.EncodeToString(make([]byte, sha256.Size))
+		}
+		raw, err := json.Marshal(marker)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(o.DataDir, externalRestoreOriginFile), raw, 0o600))
+		_, err = InspectOfflineMVCCWAL(t.Context(), o.DataDir, o.Ownership, classify)
+		if valid {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, ErrExternalSnapshotRestoreOrigin)
+		}
+	}
+	require.NoError(t, os.Remove(filepath.Join(o.DataDir, externalRestoreOriginFile)))
 	image[len(data)-1] ^= 1
 	require.NoError(t, os.WriteFile(path, image, 0o600))
 	_, err = InspectOfflineMVCCWAL(t.Context(), o.DataDir, o.Ownership, classify)
