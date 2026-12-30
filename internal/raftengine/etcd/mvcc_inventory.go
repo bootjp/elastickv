@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
 	"go.etcd.io/raft/v3/confchange"
@@ -459,10 +460,14 @@ func checkInventoryPayloads(dir string, snapshot *raftpb.Snapshot) error {
 func inventoryMinimumApplied(image *baselineWALImage, index uint64) uint64 {
 	for index > 1 {
 		entry := image.entries[index]
-		if entry == nil || entry.GetType() != raftpb.EntryNormal || len(entry.Data) != 0 {
+		if entry == nil || entry.GetType() != raftpb.EntryNormal || !inventoryVolatileEntry(entry.Data) {
 			break
 		}
 		index--
 	}
 	return index
+}
+
+func inventoryVolatileEntry(data []byte) bool {
+	return len(data) == 0 || raftengine.IsHLCLeaseFrame(data)
 }

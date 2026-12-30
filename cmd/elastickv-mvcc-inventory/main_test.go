@@ -165,6 +165,8 @@ func TestInventoryCLIProcess(t *testing.T) {
 	require.NotContains(t, string(goodJSON), path)
 	usage := runInventoryProcess(t, 2)
 	require.Contains(t, string(usage), "Usage:")
+	help := runInventoryProcess(t, 0, "--help")
+	require.Contains(t, string(help), "Usage:")
 	other := filepath.Join(t.TempDir(), "other-missing")
 	duplicate := runInventoryProcess(t, 2, "--raft-data-dir", path, "--raft-data-dir", other)
 	require.Contains(t, string(duplicate), "Usage:")
@@ -177,7 +179,10 @@ func runInventoryProcess(t *testing.T, want int, args ...string) []byte {
 	processArgs := append([]string{"-test.run=^TestInventoryCLIProcess$", "--"}, args...)
 	cmd := exec.CommandContext(t.Context(), os.Args[0], processArgs...)
 	cmd.Env = append(os.Environ(), inventoryProcessTestEnv+"=1")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	out, err := cmd.Output()
+	require.Empty(t, stderr.String())
 	if want == 0 {
 		require.NoError(t, err)
 		return out

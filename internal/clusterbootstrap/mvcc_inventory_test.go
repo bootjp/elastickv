@@ -17,6 +17,7 @@ import (
 
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/bootjp/elastickv/store"
@@ -56,11 +57,11 @@ func inventoryFixtureWithPrefix(t *testing.T, applied uint64, format string, ret
 	}
 	require.NoError(t, st.Close())
 	require.NoError(t, os.WriteFile(filepath.Join(dbDir, "LOCK"), []byte("retain this lock file"), 0o600))
-	inventoryFixtureWAL(t, dir, body.Bytes(), retained, nil, false)
+	inventoryFixtureWAL(t, dir, body.Bytes(), retained, nil, nil)
 	return dir
 }
 
-func inventoryFixtureWAL(t *testing.T, dir string, data []byte, retained bool, metadata []byte, noop bool) {
+func inventoryFixtureWAL(t *testing.T, dir string, data []byte, retained bool, metadata, tail []byte) {
 	t.Helper()
 	change, err := proto.Marshal(&raftpb.ConfChange{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(7)})
 	require.NoError(t, err)
@@ -71,9 +72,9 @@ func inventoryFixtureWAL(t *testing.T, dir string, data []byte, retained bool, m
 		{Index: proto.Uint64(2), Term: proto.Uint64(3), Type: raftpb.EntryNormal.Enum(), Data: []byte(inventorySecret)},
 	}
 	index := uint64(2)
-	if noop {
+	if tail != nil {
 		index++
-		entries = append(entries, &raftpb.Entry{Index: proto.Uint64(index), Term: proto.Uint64(3), Type: raftpb.EntryNormal.Enum()})
+		entries = append(entries, &raftpb.Entry{Index: proto.Uint64(index), Term: proto.Uint64(3), Type: raftpb.EntryNormal.Enum(), Data: tail})
 	}
 	if !retained {
 		entries = nil
@@ -175,29 +176,30 @@ func TestMVCCInventoryStoppedCopy(t *testing.T) {
 }
 
 func TestMVCCInventoryRejectsIncompleteEvidence(t *testing.T) {
-	for _, tc := range []struct{ path, blocker string }{
-		{".bootstrap-intent-123.tmp", "pending_publication"},
-		{"raft.db", "mixed_raft_engine"},
-		{"fsm.db/ELASTICKV-MVCC-BUILD", "pending_publication"},
-		{"fsm.db/ELASTICKV-MVCC-FORMAT.tmp-pending", "pending_publication"},
-		{"fsm.db-restore-backup-abc", "pending_publication"},
-		{"fsm.db-learner-initial-abc", "pending_publication"},
-		{".mvcc-received-wal", "pending_publication"},
-		{"mvcc-wal.prepare", "pending_publication"},
-		{"mvcc-wal.prepare.tmp-123", "pending_publication"},
-		{"mvcc-wal.commit.tmp-456", "pending_publication"},
-		{"mvcc-wal.commit", "verify_external_receipt"},
-		{"mvcc-sender-cutover.v1", "verify_external_receipt"},
-		{"mvcc-sender-cutover.v1.tmp-123", "pending_publication"},
-		{"fsm.db/ELASTICKV-RAFT-SNAPSHOT-GENERATION", "verify_external_receipt"},
-		{"encryption/keys.json.tmp", "pending_publication"},
-		{"encryption/keys.json", "verify_encryption"},
-		{"keys.json", "verify_encryption"},
-		{"keys.json.tmp", "pending_publication"},
-		{"bootstrap-intent", "verify_protection"},
-		{"bootstrap-policy", "verify_protection"},
-		{"fsm.db/ELASTICKV-MVCC-PROTECTED-MIGRATION", "verify_protection"},
-		{"fsm.db-startup-replay.json", "fsm_unverified"},
+	for _, tc := range []struct{ path, blocker, pending string }{
+		{".bootstrap-intent-123.tmp", "pending_publication", "bootstrap"},
+		{"raft.db", "mixed_raft_engine", ""},
+		{"etcd-raft-peers.bin.tmp-123", "pending_publication", "peer_metadata"},
+		{"fsm.db/ELASTICKV-MVCC-BUILD", "pending_publication", "migration"},
+		{"fsm.db/ELASTICKV-MVCC-FORMAT.tmp-pending", "pending_publication", "migration"},
+		{"fsm.db-restore-backup-abc", "pending_publication", "restore"},
+		{"fsm.db-learner-initial-abc", "pending_publication", "fsm_stage"},
+		{".mvcc-received-wal", "pending_publication", "wal_or_snapshot"},
+		{"mvcc-wal.prepare", "pending_publication", "wal_or_snapshot"},
+		{"mvcc-wal.prepare.tmp-123", "pending_publication", "wal_or_snapshot"},
+		{"mvcc-wal.commit.tmp-456", "pending_publication", "wal_or_snapshot"},
+		{"mvcc-wal.commit", "verify_external_receipt", ""},
+		{"mvcc-sender-cutover.v1", "verify_external_receipt", ""},
+		{"mvcc-sender-cutover.v1.tmp-123", "pending_publication", "wal_or_snapshot"},
+		{"fsm.db/ELASTICKV-RAFT-SNAPSHOT-GENERATION", "verify_external_receipt", ""},
+		{"encryption/keys.json.tmp", "pending_publication", "encryption"},
+		{"encryption/keys.json", "verify_encryption", ""},
+		{"keys.json", "verify_encryption", ""},
+		{"keys.json.tmp", "pending_publication", "encryption"},
+		{"bootstrap-intent", "verify_protection", ""},
+		{"bootstrap-policy", "verify_protection", ""},
+		{"fsm.db/ELASTICKV-MVCC-PROTECTED-MIGRATION", "verify_protection", ""},
+		{"fsm.db-startup-replay.json", "fsm_unverified", ""},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			dir := inventoryFixture(t, 2, "")
@@ -215,7 +217,7 @@ func TestMVCCInventoryRejectsIncompleteEvidence(t *testing.T) {
 			require.Equal(t, tc.path == "mvcc-sender-cutover.v1", r.Files.SenderCutover)
 			require.Equal(t, tc.path == "fsm.db/ELASTICKV-RAFT-SNAPSHOT-GENERATION", r.Files.SnapshotGeneration)
 			if tc.blocker == "pending_publication" {
-				require.NotEmpty(t, r.Files.Pending)
+				require.Equal(t, []string{tc.pending}, r.Files.Pending)
 				require.Nil(t, r.WAL)
 				require.Nil(t, r.FSM)
 			}
@@ -660,7 +662,7 @@ func TestMVCCInventoryLogicalWorkingDirectory(t *testing.T) {
 func TestMVCCInventoryBoundWALAlone(t *testing.T) {
 	dir := inventoryFixture(t, 2, "")
 	require.NoError(t, os.Rename(filepath.Join(dir, "wal"), filepath.Join(filepath.Dir(dir), "previous")))
-	inventoryFixtureWAL(t, dir, nil, true, []byte("EKVWID01"), false)
+	inventoryFixtureWAL(t, dir, nil, true, []byte("EKVWID01"), nil)
 	report := inspectInventoryCopy(t, dir)
 	require.NotNil(t, report.WAL)
 	require.True(t, report.WAL.BoundIdentity)
@@ -716,11 +718,14 @@ func TestMVCCInventoryOuterCutover(t *testing.T) {
 }
 
 func TestMVCCInventoryEmptySnapshotTail(t *testing.T) {
-	testInventoryEmptySnapshotTail(t, 1)
-	testInventoryEmptySnapshotTail(t, 2)
+	testInventoryEmptySnapshotTail(t, 1, []byte{}, false)
+	testInventoryEmptySnapshotTail(t, 2, []byte{}, true)
+	lease := binary.BigEndian.AppendUint64([]byte{raftengine.HLCLeaseTag}, 12)
+	testInventoryEmptySnapshotTail(t, 2, lease, true)
+	testInventoryEmptySnapshotTail(t, 2, lease[:len(lease)-1], false)
 }
 
-func testInventoryEmptySnapshotTail(t *testing.T, applied uint64) {
+func testInventoryEmptySnapshotTail(t *testing.T, applied uint64, tail []byte, valid bool) {
 	t.Helper()
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(raftbootstrap.MarkerLegacyFenced), 0o600))
@@ -735,9 +740,9 @@ func testInventoryEmptySnapshotTail(t *testing.T, applied uint64) {
 	require.NoError(t, image.Close())
 	require.NoError(t, testutil.RequireType[interface{ SetDurableAppliedIndex(uint64) error }](t, st).SetDurableAppliedIndex(3))
 	require.NoError(t, st.Close())
-	inventoryFixtureWAL(t, dir, body.Bytes(), true, nil, true)
+	inventoryFixtureWAL(t, dir, body.Bytes(), true, nil, tail)
 	report := inspectInventoryCopy(t, dir)
-	if applied == 1 {
+	if !valid {
 		require.Contains(t, report.Blockers, "invalid_raft_generation")
 		require.Nil(t, report.WAL)
 		require.Nil(t, report.FSM)
@@ -813,7 +818,7 @@ func TestMVCCInventorySnapshotOnlyProtection(t *testing.T) {
 			return control.DeleteRaftControlMetadata(ctx, key)
 		}))
 		require.NoError(t, st.Close())
-		inventoryFixtureWAL(t, dir, body.Bytes(), true, nil, false)
+		inventoryFixtureWAL(t, dir, body.Bytes(), true, nil, nil)
 		report := inspectInventoryCopy(t, dir)
 		require.Contains(t, report.Blockers, "verify_protection")
 		if registry {
@@ -865,7 +870,7 @@ func TestMVCCInventorySnapshotActivationMatchesFSM(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, image.Close())
 	require.NoError(t, st.Close())
-	inventoryFixtureWAL(t, dir, body.Bytes(), true, nil, false)
+	inventoryFixtureWAL(t, dir, body.Bytes(), true, nil, nil)
 	report := inspectInventoryCopy(t, dir)
 	require.NotNil(t, report.FSM)
 	require.NotNil(t, report.FSM.Activation)
@@ -895,5 +900,6 @@ func TestMVCCInventoryClosesStoreAfterInspectionPanic(t *testing.T) {
 	dir := inventoryFixture(t, 2, "")
 	err := withInventoryData(t.Context(), dir, func(*pebble.DB) error { panic("internal inspection failure") })
 	require.ErrorContains(t, err, "could not inspect")
+	assertInventoryLockAvailable(t, filepath.Join(dir, BootstrapOfflineDataPath, "LOCK"), true)
 	require.NoError(t, withInventoryData(t.Context(), dir, func(*pebble.DB) error { return nil }))
 }

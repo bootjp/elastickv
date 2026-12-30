@@ -306,20 +306,34 @@ func pendingGroupPath(name string) string {
 		return ""
 	case pendingBootstrapPublication(name):
 		return "bootstrap"
+	case name == encryption.SidecarTmpFilename:
+		return "encryption"
+	case strings.HasPrefix(name, "etcd-raft-peers.bin.tmp-"):
+		return "peer_metadata"
+	case pendingGroupWALPublication(name):
+		return "wal_or_snapshot"
+	default:
+		return pendingGroupFSMPath(name)
+	}
+}
+
+func pendingGroupFSMPath(name string) string {
+	switch {
 	case name == "fsm.db.restore-tmp", strings.HasPrefix(name, "fsm.db-restore-"):
 		return "restore"
 	case strings.HasPrefix(name, "fsm.db-startup-replay-"):
 		return "replay_stage"
 	case strings.HasPrefix(name, "fsm.db-") && name != "fsm.db-startup-replay.json":
 		return "fsm_stage"
-	case name == encryption.SidecarTmpFilename:
-		return "encryption"
-	case name == "wal.tmp", name == "mvcc-wal.prepare", strings.HasPrefix(name, "mvcc-sender-cutover.v1.tmp-"), strings.HasPrefix(name, ".mvcc-"),
-		strings.HasPrefix(name, "mvcc-wal.prepare.tmp-"), strings.HasPrefix(name, "mvcc-wal.commit.tmp-"):
-		return "wal_or_snapshot"
 	default:
 		return ""
 	}
+}
+
+func pendingGroupWALPublication(name string) bool {
+	return name == "wal.tmp" || name == "mvcc-wal.prepare" || strings.HasPrefix(name, ".mvcc-") ||
+		strings.HasPrefix(name, "mvcc-wal.prepare.tmp-") || strings.HasPrefix(name, "mvcc-wal.commit.tmp-") ||
+		strings.HasPrefix(name, "mvcc-sender-cutover.v1.tmp-")
 }
 
 func (r *MVCCInventory) checkRaft() {

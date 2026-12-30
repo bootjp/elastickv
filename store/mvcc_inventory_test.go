@@ -155,8 +155,11 @@ func TestMVCCInventorySnapshot(t *testing.T) {
 		copy(old, prefix)
 		format, err = InspectMVCCSnapshot(t.Context(), bytes.NewReader(old), 8)
 		require.NoError(t, err)
-		require.NotEqual(t, "EKVPBBL2", format)
-		require.NotEqual(t, "", format)
+		expected := prefix
+		if prefix == "unknown!" {
+			expected = "unknown"
+		}
+		require.Equal(t, expected, format)
 	}
 }
 

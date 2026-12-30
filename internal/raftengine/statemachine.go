@@ -303,3 +303,13 @@ type SnapshotHeaderApplier interface {
 type VolatileEntryClassifier interface {
 	IsVolatileOnlyPayload(payload []byte) bool
 }
+
+// HLCLeaseTag identifies a normal entry with an in-memory HLC effect only.
+// The payload is a big-endian signed Unix millisecond ceiling.
+const HLCLeaseTag byte = 0x02
+
+const HLCLeasePayloadSize = 8
+
+func IsHLCLeaseFrame(data []byte) bool {
+	return len(data) == 1+HLCLeasePayloadSize && data[0] == HLCLeaseTag
+}
