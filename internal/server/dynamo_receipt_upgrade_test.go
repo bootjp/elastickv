@@ -15,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bootjp/elastickv/adapter"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/assert"
@@ -32,7 +34,7 @@ func TestDynamoReceiptRollingUpgrade(t *testing.T) {
 		t.Skip("set ELASTICKV_RECEIPT_BASELINE to a pre-activation server binary")
 	}
 	require.True(t, filepath.IsAbs(baseline))
-	c := newReceiptCluster(t)
+	c := newReceiptCluster(t, 3, 0)
 	for i := range c.nodes {
 		c.start(i, baseline, false)
 	}
@@ -96,11 +98,11 @@ type receiptCluster struct {
 	members string
 }
 
-func newReceiptCluster(t *testing.T) *receiptCluster {
+func newReceiptCluster(t *testing.T, voters, learners int) *receiptCluster {
 	t.Helper()
-	endpoints, listeners := allocateBootstrapE2EEndpoints(t, 3)
+	endpoints, listeners := allocateBootstrapE2EEndpoints(t, voters+learners)
 	closeBootstrapE2EListeners(listeners)
-	c := &receiptCluster{t: t, dir: t.TempDir(), members: bootstrapMembersArg(endpoints)}
+	c := &receiptCluster{t: t, dir: t.TempDir(), members: bootstrapMembersArg(endpoints[:voters])}
 	for _, ep := range endpoints {
 		conn, err := grpc.NewClient(ep.raftAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		require.NoError(t, err)
@@ -110,7 +112,7 @@ func newReceiptCluster(t *testing.T) *receiptCluster {
 	return c
 }
 
-func (c *receiptCluster) start(i int, baseline string, required bool) {
+func (c *receiptCluster) start(i int, baseline string, required bool, joining ...string) {
 	t, n := c.t, &c.nodes[i]
 	t.Helper()
 	binary := baseline
@@ -119,9 +121,14 @@ func (c *receiptCluster) start(i int, baseline string, required bool) {
 		binary = os.Args[0]
 		args = []string{"-test.run=^TestShutdownProcess$", "--"}
 	}
-	args = append(args, "--raftId="+n.id, "--raftDataDir="+c.dir, "--address="+n.raftAddr, "--raftBootstrapMembers="+c.members,
+	args = append(args, "--raftId="+n.id, "--raftDataDir="+c.dir, "--address="+n.raftAddr,
 		"--dynamoAddress="+n.dynamoAddr, "--healthAddress="+n.redisAddr,
 		"--redisAddress=", "--s3Address=", "--sqsAddress=", "--metricsAddress=", "--pprofAddress=")
+	if len(joining) == 0 {
+		args = append(args, "--raftBootstrapMembers="+c.members)
+	} else {
+		args = append(args, "--raftJoinAsLearner", "--raftJoinMembers="+joining[0])
+	}
 	cmd := exec.CommandContext(t.Context(), binary, args...)
 	mode := "0"
 	if required {
@@ -289,4 +296,23 @@ func (c *receiptCluster) checkTableReceiptHistory(db store.MVCCStore, receipt []
 		require.NoError(c.t, err)
 		require.True(c.t, exists, "missing V4 receipt at item commit %d", ts)
 	}
+}
+
+func TestDynamoReceiptLearnerAdvertisesBeforeEnrollment(t *testing.T) {
+	c := newReceiptCluster(t, 1, 1)
+	c.start(0, "", true)
+	leader := c.waitLeader()
+	learner := c.nodes[1]
+	c.start(1, "", true, c.members+","+learner.id+"="+learner.raftAddr)
+	require.EventuallyWithT(t, func(ct *assert.CollectT) {
+		ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2ERPCRequestTimeout)
+		defer cancel()
+		require.NoError(ct, adapter.ProbeDynamoReceiptPeer(ctx, learner.raftAddr, 1, raftengine.DeriveNodeID(learner.id)))
+	}, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
+	ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2EWaitTimeout)
+	defer cancel()
+	added, err := c.nodes[leader].admin.AddLearner(ctx, &pb.RaftAdminAddLearnerRequest{Id: learner.id, Address: learner.raftAddr, PreviousIndex: c.status(leader).GetConfigurationIndex()})
+	require.NoError(t, err)
+	c.waitApplied(1, added.GetIndex())
+	c.drain()
 }
