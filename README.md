@@ -157,6 +157,41 @@ The deployment guides cover private networking, persistent storage, cluster boot
 Use the [monitoring guide](monitoring/README.md) for operational visibility and the [backup and restore runbook](docs/operations/backup_restore.md) to protect stored data.
 Protocol and POSIX compatibility follow the documented operation scope.
 
+### Mutual TLS between ordinary Raft nodes
+
+Group gRPC listeners and node-to-node dials share the TLS configuration.
+Start with server TLS on every node. Use a dedicated CA that issues client
+certificates only to trusted nodes. Give each node a distinct certificate
+valid for both server and client authentication. Include its advertised
+DNS name or IP in the certificate SANs. The following extra server flags
+enable the first rollout stage.
+
+```sh
+--grpcTLSCAFile=/etc/elastickv/peers/ca.pem \
+--grpcTLSCertFile=/etc/elastickv/peers/node-chain.pem \
+--grpcTLSKeyFile=/etc/elastickv/peers/node.key \
+--grpcTLSPeerAuth=optional
+```
+
+Roll one node at a time from `off` to `optional`. In this stage nodes present
+their certificate when asked and validate presented certificates. Older
+TLS nodes can still connect. Verify replication and forwarding on every
+voter and learner before rolling to `required`. That stage requires a
+verified certificate for peer RPCs including Raft, internal forwarding
+and S3 blob transfers. Public and operator RPCs still use their existing
+checks. Keep all application tokens in place.
+
+The default `off` preserves the configured transport, including plaintext
+when no TLS files are supplied. Introducing TLS to a plaintext fleet
+requires a coordinated restart. To roll back enforcement, restore
+`optional` everywhere before switching any member to `off`.
+
+Ordinary dials verify the target host by default. Only set
+`--grpcTLSServerName` if all peers use the same verified service name.
+This mode authenticates CA membership. Protected bootstrap
+(`--raftBootstrapPeerConfigDir`) uses its own pinned credentials and
+rejects these new options. See the [rollout and rotation procedure](docs/design/2026_12_27_proposed_grpc_peer_mtls.md#rollout-rollback-and-failure-behavior).
+
 ## Example Usage
 
 This section provides sample commands to demonstrate how to use the project. Make sure you have the necessary dependencies installed before running these commands.
