@@ -203,7 +203,7 @@ func boundaryFromWALImage(ctx context.Context, image *baselineWALImage, base, ba
 		}
 	}
 	committed, err := boundary.hashEntrySuffix(ctx, previous, entries[offset:])
-	if err == nil && boundary.FirstSegment == boundary.LastSegment {
+	if err == nil {
 		image.retainDecoderSuffix(entries)
 		separateWALProjection(entries, priorLog, committed.boundary.Commit-base)
 		committed.decoded = &walDecodedPrefix{boundary: committed.boundary, image: image}
@@ -286,7 +286,7 @@ func readMVCCWALSegments(dir, first string, readback *mvccWALSaveReadback) (*bas
 	image.genesisAllowed = names[0] == genesisWALSegment
 	var crc uint32
 	if readback.canResume(names) {
-		if err := readback.resume(filepath.Join(dir, names[0]), image); err != nil {
+		if err := readback.resumeSegments(dir, names, image); err != nil {
 			return nil, err
 		}
 		return image, nil
@@ -327,6 +327,7 @@ func (readback *mvccWALSaveReadback) finish(image *baselineWALImage) func(*os.Fi
 		if err := verifyAndHashMVCCWALSegment(image.segmentWitness, file, end, readback.before); err != nil {
 			return err
 		}
+		image.segmentEnds = append(image.segmentEnds, end)
 		image.lastSegment, image.lastRecordEnd = filepath.Base(file.Name()), end
 		readback.verifiedPrefix = true
 		return nil

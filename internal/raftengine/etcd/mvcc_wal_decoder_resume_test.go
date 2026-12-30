@@ -5,9 +5,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/server/v3/storage/wal"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -130,4 +132,113 @@ func TestMVCCWALResumeReusesOnlyUnchangedProjection(t *testing.T) {
 	require.NoError(t, storage.Save(nil, []*raftpb.Entry{testMVCCWALEntry(n, b.Term, "replacement")}))
 	require.Equal(t, "replacement", string(j.log[len(j.log)-1].Data))
 	require.NotSame(t, original, j.log[len(j.log)-1])
+}
+
+func openRolledJournal(t *testing.T) (*mvccWALJournal, *nativeRaftStorage) {
+	t.Helper()
+	old := wal.SegmentSizeBytes
+	wal.SegmentSizeBytes = 4 << 10
+	t.Cleanup(func() { wal.SegmentSizeBytes = old })
+	j, s := openMVCCWALTestJournal(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	for range 4 {
+		b := j.current.Boundary
+		n := b.Last + 1
+		require.NoError(t, s.Save(&raftpb.HardState{Term: proto.Uint64(b.Term), Vote: proto.Uint64(b.Vote), Commit: proto.Uint64(n)}, []*raftpb.Entry{testMVCCWALEntry(n, b.Term, strings.Repeat("a", 16384))}))
+	}
+	require.NotNil(t, j.committed.decoded)
+	require.GreaterOrEqual(t, len(j.committed.decoded.image.segmentPaths), 3)
+	return j, s
+}
+
+func TestMVCCWALResumeAcrossSegments(t *testing.T) {
+	j, s := openRolledJournal(t)
+	b := j.current.Boundary
+	index := b.Last + 1
+	for i, body := range []string{"old", "new", ""} {
+		prev := j.committed.decoded.image
+		var entries []*raftpb.Entry
+		term, commit := b.Term+uint64(i)+1, b.Commit
+		if body != "" {
+			entries = []*raftpb.Entry{testMVCCWALEntry(index, term, body)}
+		} else {
+			commit = index
+		}
+		require.NoError(t, s.Save(&raftpb.HardState{Term: proto.Uint64(term), Commit: proto.Uint64(commit)}, entries))
+		require.NotNil(t, j.committed.decoded)
+		require.NotNil(t, prev.entries[b.Last])
+		require.Same(t, prev.entries[b.Last], j.committed.decoded.image.entries[b.Last])
+		full, log, err := readMVCCWALRecoveryBoundary(t.Context(), j.dir)
+		require.NoError(t, err)
+		require.Equal(t, full, j.current.Boundary)
+		require.Len(t, j.log, len(log))
+		for k, e := range log {
+			require.True(t, proto.Equal(e, j.log[k]))
+		}
+	}
+}
+
+func TestMVCCWALResumeRejectsSealedDamage(t *testing.T) {
+	for _, kind := range []string{"changed", "short", "padding"} {
+		t.Run(kind, func(t *testing.T) {
+			j, s := openRolledJournal(t)
+			b := j.current.Boundary
+			img := j.committed.decoded.image
+			path, end := img.segmentPaths[1], img.segmentEnds[1]
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			switch kind {
+			case "changed":
+				data[end/2] ^= 1
+			case "short":
+				data = data[:end-1]
+			case "padding":
+				data = append(data, 1)
+			}
+			require.NoError(t, os.WriteFile(path, data, 0600))
+			err = s.Save(&raftpb.HardState{Term: proto.Uint64(b.Term + 1), Commit: proto.Uint64(b.Commit)}, nil)
+			require.Error(t, err)
+			require.True(t, j.pending)
+			require.Equal(t, b, j.current.Boundary)
+		})
+	}
+}
+
+// Keep the record count high enough to expose decoder allocation costs.
+func BenchmarkMVCCWALMultiSegmentResume(b *testing.B) {
+	for _, mode := range []string{"full", "resume"} {
+		b.Run(mode, func(b *testing.B) {
+			old := wal.SegmentSizeBytes
+			wal.SegmentSizeBytes = 32 << 20
+			b.Cleanup(func() { wal.SegmentSizeBytes = old })
+			const count = 130000
+			history := make([]*raftpb.Entry, count)
+			body := make([]byte, (42<<20)/count)
+			for i := range history {
+				history[i] = &raftpb.Entry{Term: proto.Uint64(1), Index: proto.Uint64(uint64(i) + 4), Data: body}
+			}
+			j, s := benchmarkMVCCWALSnapshot(b, 64, history...)
+			s.mvccJournal = j
+			before := j.current.Boundary
+			require.NotEqual(b, before.FirstSegment, before.LastSegment)
+			term := before.Term
+			save := func() {
+				term++
+				if err := s.Save(&raftpb.HardState{Term: proto.Uint64(term), Commit: proto.Uint64(before.Last)}, nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+			save()
+			var seconds float64
+			j.observeReadback = func(v float64) { seconds += v }
+			b.ReportAllocs()
+			for b.Loop() {
+				if mode == "full" {
+					j.committed.decoded = nil
+				}
+				save()
+			}
+			b.ReportMetric(seconds*1000/float64(b.N), "ms/readback")
+		})
+	}
 }

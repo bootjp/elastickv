@@ -39,6 +39,7 @@ type baselineWALImage struct {
 	entryDigests   map[uint64]raftbootstrap.Digest
 	entrySequence  hash.Hash
 	segmentPaths   []string
+	segmentEnds    []int64 // Logical ends in segmentPaths order for witnessed images.
 	segmentWitness hash.Hash
 	lastSegment    string
 	lastRecordEnd  int64
@@ -196,6 +197,7 @@ func (w *baselineWALImage) finishSegment(file *os.File, end int64, empty bool) e
 	if w.segmentWitness == nil {
 		return nil
 	}
+	w.segmentEnds = append(w.segmentEnds, end)
 	w.lastSegment, w.lastRecordEnd = filepath.Base(file.Name()), end
 	return hashSynchronizedWALSegment(w.segmentWitness, file, end)
 }
