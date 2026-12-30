@@ -786,8 +786,59 @@ func TestV4ReservationLostAfterCommit(t *testing.T) {
 			checkV4ReservationRefusal(t, err, true, true)
 			checkV4LostProposal(t, err)
 			checkV4LostProposal(t, errors.WithStack(status.Error(tc.code, err.Error())))
+			for _, phaseD := range []bool{false, true} {
+				for _, prior := range [][]error{nil, {raftadmission.ErrStale}, {status.Error(codes.Unavailable, "disconnected"), raftadmission.ErrStale}} {
+					synctest.Test(t, func(t *testing.T) {
+						checkV4LostActivation(t, phaseD, prior, err)
+					})
+				}
+			}
 		})
 	}
+}
+
+// The last term check may lose a window in the very RPC that made the
+// marker active. A second, successful reservation must not mask it.
+func checkV4LostActivation(t *testing.T, phaseD bool, prior []error, refusal error) {
+	t.Helper()
+	state := kv.NewTSOStateMachine(kv.NewHLC())
+	if phaseD {
+		require.Nil(t, state.Apply([]byte("\x07TSOC\x01")))
+	}
+	applyV4ReservationEnd(t, state, 42)
+	calls := 0
+	caller, leader := newV4ReservationPeers(t, phaseD, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
+		calls++
+		if calls <= len(prior) {
+			return true, prior[calls-1]
+		}
+		if calls == len(prior)+1 {
+			if phaseD {
+				require.Nil(t, state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOP\x01"), 50)))
+				require.Nil(t, state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOD\x01"), 50)))
+			} else {
+				require.Nil(t, state.Apply([]byte("\x07TSOC\x01")))
+			}
+			applyV4ReservationEnd(t, state, 51)
+			return true, refusal
+		}
+		r.PhaseDFloor, r.PreviousAllocationFloor, r.Timestamp = state.PhaseDFloor(), 51, 52
+		applyV4ReservationEnd(t, state, 52)
+		return true, nil
+	})
+	if !phaseD {
+		leader.cutoverFloor = 50
+	}
+	floor, err := requestV4DedicatedTimestamp(t.Context(), caller, leader, phaseD)
+	require.ErrorIs(t, err, refusal)
+	if len(prior) > 1 {
+		require.ErrorIs(t, err, prior[0])
+	}
+	require.Zero(t, floor)
+	require.Equal(t, len(prior)+1, calls)
+	require.Equal(t, uint64(51), state.AllocationFloor())
+	require.Equal(t, phaseD, state.PhaseDActive())
+	require.True(t, state.CutoverActive())
 }
 
 func TestV4ReservationLostNativeResult(t *testing.T) {
@@ -2158,17 +2209,24 @@ func TestV4ReservationChecksFirstMarkerAfterInterruption(t *testing.T) {
 	lost := status.Error(codes.Unavailable, "lost first activation")
 	pending := status.Error(codes.ResourceExhausted, kv.ErrTSOPhaseDActivationPending.Error())
 	for _, tc := range []struct {
-		refusal             error
+		failures            []error
 		previous, timestamp uint64
 		invalid             bool
 	}{
-		{lost, 50, 51, false}, // the second call completes activation
-		{lost, 50, 52, false}, // the first marker applies just before the allocator runs
-		{lost, 51, 52, false}, // the first window also committed
+		{[]error{lost}, 50, 51, false}, // the second call completes activation
+		{[]error{lost}, 50, 52, false}, // the first marker applies just before the allocator runs
+		{[]error{lost}, 51, 52, false}, // the first window also committed
+		// An intervening refusal cannot settle an earlier disconnect.
+		{[]error{lost, raftadmission.ErrStale}, 50, 52, false},
+		{[]error{lost, raftadmission.ErrStale}, 51, 52, false},
+		{[]error{pending, lost, raftadmission.ErrStale}, 50, 52, false},
+		{[]error{pending, lost, raftadmission.ErrStale}, 51, 52, false},
 		// A pending seal alone cannot enable the active clock.
-		{pending, 50, 51, false},
-		{pending, 50, 52, true},
-		{pending, 51, 52, true},
+		{[]error{pending}, 50, 51, false},
+		{[]error{pending}, 50, 52, true},
+		{[]error{pending}, 51, 52, true},
+		{[]error{pending, raftadmission.ErrStale}, 50, 51, false},
+		{[]error{pending, raftadmission.ErrStale}, 50, 52, true},
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			state := newV4ReservationState(t, false)
@@ -2178,10 +2236,12 @@ func TestV4ReservationChecksFirstMarkerAfterInterruption(t *testing.T) {
 				calls++
 				if calls == 1 {
 					require.Nil(t, state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOP\x01"), 50)))
-					return true, tc.refusal
 				}
 				require.False(t, state.PhaseDActive())
 				require.Equal(t, uint64(50), state.PendingPhaseDFloor())
+				if calls <= len(tc.failures) {
+					return true, tc.failures[calls-1]
+				}
 				require.Nil(t, state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOD\x01"), 50)))
 				if tc.previous > 50 {
 					applyV4ReservationEnd(t, state, tc.previous)
@@ -2190,7 +2250,7 @@ func TestV4ReservationChecksFirstMarkerAfterInterruption(t *testing.T) {
 				applyV4ReservationEnd(t, state, r.Timestamp)
 				return true, nil
 			})
-			require.Equal(t, 2, calls)
+			require.Equal(t, len(tc.failures)+1, calls)
 			if tc.invalid {
 				require.ErrorContains(t, err, "invalid timestamp reservation")
 				require.Zero(t, floor)
