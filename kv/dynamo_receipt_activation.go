@@ -136,15 +136,18 @@ func (s *ShardStore) DynamoItemReceiptsActive(ctx context.Context, primary []byt
 	if err != nil || marker == nil {
 		return false, err
 	}
+	// A promoted route uses the generation-scoped OCC frame, which cannot
+	// carry a V5 item receipt. Only choose here, before an attempt is pinned.
+	if g.generationRoute(ctx, route) {
+		return false, nil
+	}
 	// A restart can conservatively advance the configuration index to
 	// a newer snapshot. A previous cut still forbids opening new V4 plans.
 	n, _, stable := g.attemptCut()
 	if !stable || !bytes.Equal(marker, dynamoActivationMarker(route.GroupID, n)) {
 		return false, ErrDynamoReceiptInactive
 	}
-	// A promoted route uses the generation-scoped OCC frame, which cannot
-	// carry a V5 item receipt. Only choose here, before an attempt is pinned.
-	return !g.generationRoute(ctx, route), nil
+	return true, nil
 }
 
 func (g *ShardGroup) activateDynamoReceipts(ctx context.Context, probe DynamoReceiptProbe) error {
