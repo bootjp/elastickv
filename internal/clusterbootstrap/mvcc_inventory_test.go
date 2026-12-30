@@ -495,8 +495,24 @@ func TestMVCCInventoryConfigurationCut(t *testing.T) {
 func TestMVCCInventoryExternalOrigin(t *testing.T) {
 	dir := inventoryFixture(t, 2, "")
 	path := filepath.Join(dir, "external-restore-origin.json")
-	for _, raw := range []string{"{", `{"version":2,"index":7,"term":1,"fsm_payload_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}`} {
+	const base = `{"version":2,"index":7,"term":1,"fsm_payload_sha256":"0000000000000000000000000000000000000000000000000000000000000000"`
+	for _, raw := range []string{"{", base + "}", base + `,"completed":true}`} {
 		require.NoError(t, os.WriteFile(path, []byte(raw), 0o600))
 		require.Contains(t, InspectStoppedMVCC(t.Context(), dir).Blockers, "invalid_raft_generation")
 	}
+}
+
+func TestMVCCInventoryConfigurationMembers(t *testing.T) {
+	r := MVCCInventory{WAL: &etcd.OfflineMVCCWAL{Commit: 4, ConfigurationIndex: 3, Voters: []string{"7"}, Learners: []string{"8"}}, FSM: &store.OfflineMVCCInventory{AppliedIndex: 4, ConfigurationIndex: 3, ConfigurationMembers: []uint64{7, 8}, History: &store.OfflineMVCCHistory{}}}
+	r.checkFSM()
+	require.Empty(t, r.Blockers)
+	r.FSM.ConfigurationMembers = []uint64{7, 9}
+	r.checkFSM()
+	require.Equal(t, []string{"configuration_members_mismatch"}, r.Blockers)
+}
+
+func TestMVCCInventoryHistoricalActivation(t *testing.T) {
+	r := MVCCInventory{WAL: &etcd.OfflineMVCCWAL{Commit: 4}, FSM: &store.OfflineMVCCInventory{AppliedIndex: 4, Activation: &store.OfflineMVCCActivation{Index: 2}, History: &store.OfflineMVCCHistory{}}}
+	r.checkFSM()
+	require.Equal(t, []string{"verify_external_receipt"}, r.Blockers)
 }

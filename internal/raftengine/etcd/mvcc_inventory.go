@@ -127,7 +127,7 @@ func selectInventorySnapshot(dir string, image *baselineWALImage) (*raftpb.Snaps
 	if err := validateSelectedBaselineSnapshot(dir, image, selected); err != nil {
 		return nil, err
 	}
-	return selected, nil
+	return selected, validateInventoryOrigin(dir, selected)
 }
 
 func inspectWALGeneration(ctx context.Context, image *baselineWALImage, snapshot *raftpb.Snapshot, base [32]byte) (*OfflineMVCCWAL, error) {
@@ -163,18 +163,51 @@ func inspectWALGeneration(ctx context.Context, image *baselineWALImage, snapshot
 // Inventory must never replay the startup cleanup sequence. A backup
 // beside a replacement can be selected instead of the replacement on the
 // next boot. Omit the boundary even when the visible .snap is valid.
-func checkInventorySnapshotFiles(dir string) error {
-	origin, err := readExternalRestoreOrigin(dir)
+func validateInventoryOrigin(dir string, snapshot *raftpb.Snapshot) error {
+	marker, err := readExternalRestoreOrigin(dir)
+	if err != nil || marker == nil {
+		return err
+	}
+	meta := snapshot.GetMetadata()
+	if !marker.Completed || meta.GetIndex() < marker.Index || meta.GetTerm() < marker.Term {
+		return ErrExternalSnapshotRestoreOrigin
+	}
+	return validateInventoryToken(dir, snapshot, marker)
+}
+
+func validateInventoryToken(dir string, snapshot *raftpb.Snapshot, marker *externalRestoreOrigin) error {
+	meta := snapshot.GetMetadata()
+	token, err := decodeSnapshotToken(snapshot.Data)
+	if err != nil || token.Index != meta.GetIndex() {
+		return ErrExternalSnapshotRestoreOrigin
+	}
+	// A later native generation is checked by the full inventory payload scan.
+	if token.Index > marker.Index {
+		return nil
+	}
+	if !marker.matchesSnapshot(*snapshot, token) {
+		return ErrExternalSnapshotRestoreOrigin
+	}
+	return verifyInventoryOriginPayload(dir, token, marker)
+}
+
+func verifyInventoryOriginPayload(dir string, token snapshotToken, marker *externalRestoreOrigin) error {
+	f, err := os.Open(fsmSnapPath(filepath.Join(dir, fsmSnapDirName), token.Index))
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	defer f.Close()
+	digest, _, err := verifiedExternalRestorePayload(f, token.CRC32C)
 	if err != nil {
 		return err
 	}
-	if origin != nil && !origin.Completed {
+	if digest != marker.PayloadSHA256 {
 		return ErrExternalSnapshotRestoreOrigin
 	}
-	return checkInventoryPublications(dir)
+	return nil
 }
 
-func checkInventoryPublications(dir string) error {
+func checkInventorySnapshotFiles(dir string) error {
 	for _, folder := range []string{".", snapDirName, fsmSnapDirName} {
 		entries, err := os.ReadDir(filepath.Join(dir, folder))
 		if os.IsNotExist(err) {

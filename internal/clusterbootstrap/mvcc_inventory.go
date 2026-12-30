@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/bootjp/elastickv/internal/encryption"
@@ -101,16 +102,12 @@ func (r *MVCCInventory) inspectLocked(ctx context.Context, dir string, owner io.
 		return
 	}
 	wal, err := etcd.InspectOfflineMVCCWAL(ctx, dir, owner, func(payload io.Reader, index uint64) (string, error) {
-		reader := bufio.NewReader(payload)
-		_, cutover, cp, readErr := kv.ReadSnapshotHeaderWithCheckpoint(reader)
-		if readErr != nil {
-			return "", errors.WithStack(readErr)
-		}
-		if cutover != 0 || cp != (encryption.SnapshotCheckpoint{}) {
-			r.block("verify_encryption")
-		}
-		return store.InspectMVCCSnapshot(ctx, reader, index)
+		return r.inspectSnapshot(ctx, payload, index)
 	})
+	if errors.Is(err, store.ErrInventorySnapshotEncryption) {
+		r.block("verify_encryption")
+		return
+	}
 	if errors.Is(err, etcd.ErrOfflineMVCCSnapshotPending) {
 		r.Files.Pending = append(r.Files.Pending, "snapshot")
 		r.block("pending_publication")
@@ -282,6 +279,8 @@ func (r *MVCCInventory) checkAppliedPosition() {
 		r.block("replay_required")
 	case r.FSM.ConfigurationIndex != 0 && r.WAL.ConfigurationIndex != 0 && r.FSM.ConfigurationIndex != r.WAL.ConfigurationIndex:
 		r.block("configuration_epoch_mismatch")
+	case !r.matchesConfigurationMembers():
+		r.block("configuration_members_mismatch")
 	}
 }
 
@@ -308,4 +307,39 @@ func (r *MVCCInventory) checkHistory(h *store.OfflineMVCCHistory) {
 	} else if h.Held || h.UnfinishedMigration || h.PendingReclamations != 0 {
 		r.block("history_or_export_pending")
 	}
+}
+
+// Joining acknowledgements precede membership. Compare only applied members.
+func (r *MVCCInventory) matchesConfigurationMembers() bool {
+	if len(r.FSM.ConfigurationMembers) == 0 {
+		return true
+	}
+	peers := make(map[string]struct{})
+	for _, set := range [][]string{r.WAL.Voters, r.WAL.Learners, r.WAL.Outgoing, r.WAL.LearnersNext} {
+		for _, id := range set {
+			peers[id] = struct{}{}
+		}
+	}
+	if len(peers) != len(r.FSM.ConfigurationMembers) {
+		return false
+	}
+	for _, id := range r.FSM.ConfigurationMembers {
+		if _, ok := peers[strconv.FormatUint(id, 10)]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *MVCCInventory) inspectSnapshot(ctx context.Context, payload io.Reader, index uint64) (string, error) {
+	reader := bufio.NewReader(payload)
+	_, cutover, cp, readErr := kv.ReadSnapshotHeaderWithCheckpoint(reader)
+	if readErr != nil {
+		return "", errors.WithStack(readErr)
+	}
+	if cutover != 0 || cp != (encryption.SnapshotCheckpoint{}) {
+		r.block("verify_encryption")
+	}
+	format, err := store.InspectMVCCSnapshot(ctx, reader, index)
+	return format, errors.WithStack(err)
 }

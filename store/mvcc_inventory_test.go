@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -275,6 +276,25 @@ func TestMVCCInventoryConfiguration(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got.ConfigurationIndex)
+			if tc.name == "namespace" {
+				require.Equal(t, []uint64{7}, got.ConfigurationMembers)
+			} else {
+				require.Empty(t, got.ConfigurationMembers)
+			}
 		})
 	}
+}
+
+func TestMVCCInventoryCheckpointInBody(t *testing.T) {
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, s.SaveEncryptionSnapshotCheckpoint(encryption.SnapshotCheckpoint{Index: 3, State: [32]byte{1}}))
+	require.NoError(t, s.SetDurableAppliedIndex(8))
+	snap, err := s.Snapshot()
+	require.NoError(t, err)
+	var image bytes.Buffer
+	_, err = snap.WriteTo(&image)
+	require.NoError(t, err)
+	require.NoError(t, snap.Close())
+	_, err = InspectMVCCSnapshot(t.Context(), &image, 8)
+	require.ErrorIs(t, err, ErrInventorySnapshotEncryption)
 }

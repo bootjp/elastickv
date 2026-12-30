@@ -19,6 +19,7 @@ type OfflineMVCCInventory struct {
 	Comparer             string                 `json:"comparer"`
 	FormatDigest         string                 `json:"format_sha256"`
 	AppliedIndex         uint64                 `json:"applied_index,string"`
+	ConfigurationMembers []uint64               `json:"-"`
 	ConfigurationIndex   uint64                 `json:"configuration_index,string,omitempty"`
 	EncryptionCheckpoint bool                   `json:"encryption_checkpoint"`
 	ProtectedEvidence    bool                   `json:"protected_evidence"`
@@ -67,7 +68,7 @@ func InspectOfflineMVCC(ctx context.Context, dir string, db *pebble.DB, commit u
 	if out.EncryptionCheckpoint {
 		return out, nil
 	}
-	out.ConfigurationIndex, err = s.offlineConfigurationIndex(ctx, out.AppliedIndex)
+	out.ConfigurationIndex, err = s.offlineConfigurationIndex(ctx, out)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +89,7 @@ func InspectOfflineMVCC(ctx context.Context, dir string, db *pebble.DB, commit u
 
 // Inspect the newest physical version. A visibility read would treat a
 // deleted or expiring projection like a store that never recorded an epoch.
-func (s *pebbleStore) offlineConfigurationIndex(ctx context.Context, applied uint64) (index uint64, err error) {
+func (s *pebbleStore) offlineConfigurationIndex(ctx context.Context, out *OfflineMVCCInventory) (index uint64, err error) {
 	key := MigrationConfigurationIndexKey()
 	it, err := s.db.NewIterWithContext(ctx, &pebble.IterOptions{
 		LowerBound: s.keys.versionStart(key), UpperBound: s.keys.versionEnd(key),
@@ -114,11 +115,12 @@ func (s *pebbleStore) offlineConfigurationIndex(ctx context.Context, applied uin
 	if value.Tombstone || value.ExpireAt != 0 || value.EncState != encStateCleartext {
 		return 0, errors.New("unverifiable durable configuration")
 	}
-	index, err = DecodeMigrationConfigurationIndex(value.Value)
-	if index > applied {
+	state, err := DecodeMigrationNamespaceConfiguration(value.Value)
+	if state.Index > out.AppliedIndex {
 		return 0, errors.New("durable configuration is ahead of the FSM")
 	}
-	return index, err
+	out.ConfigurationMembers = state.Members
+	return state.Index, err
 }
 
 func inventoryReplayStatus(record *mvccStartupReplayRecord) string {
@@ -262,12 +264,21 @@ func InspectMVCCSnapshot(ctx context.Context, input io.Reader, index uint64) (st
 	}
 }
 
+// ErrInventorySnapshotEncryption indicates that the inner snapshot requires
+// independent encryption checks even if the outer header is absent.
+var ErrInventorySnapshotEncryption = errors.New("snapshot contains encryption checkpoint")
+
 func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, index uint64) error {
 	var applied uint64
+	encrypted := false
+	checkpoint := pebbleMemComparableKeys.meta(encryptionCheckpointKey)
 	key := pebbleMemComparableKeys.meta(metaAppliedIndexBytes)
 	err := verifyBaselineBody(ctx, input, watermark, func(raw, value []byte) error {
 		if _, err := validateMemComparableSnapshotKey(nil, raw); err != nil {
 			return err
+		}
+		if bytes.Equal(raw, checkpoint) {
+			encrypted = true
 		}
 		if bytes.Equal(raw, key) {
 			var err error
@@ -281,6 +292,9 @@ func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, in
 	}
 	if index == 0 || applied != index {
 		return errors.New("snapshot payload does not match Raft index")
+	}
+	if encrypted {
+		return ErrInventorySnapshotEncryption
 	}
 	return nil
 }
