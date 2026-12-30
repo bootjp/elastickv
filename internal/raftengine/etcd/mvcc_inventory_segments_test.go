@@ -160,3 +160,29 @@ func TestMVCCInventorySegmentNames(t *testing.T) {
 	require.Equal(t, genesisWALSegment, report.FirstSegment)
 	require.Equal(t, "0000000000000001-0000000000000004.wal", report.LastSegment)
 }
+
+func TestMVCCInventoryCommittedDigest(t *testing.T) {
+	read := func(learner uint64, tail string) *OfflineMVCCWAL {
+		t.Helper()
+		dir := t.TempDir()
+		w, err := wal.Create(zap.NewNop(), filepath.Join(dir, walDirName), nil)
+		require.NoError(t, err)
+		change := func(index, id uint64, kind raftpb.ConfChangeType) *raftpb.Entry {
+			t.Helper()
+			data, err := proto.Marshal(&raftpb.ConfChange{Type: kind.Enum(), NodeId: proto.Uint64(id)})
+			require.NoError(t, err)
+			return &raftpb.Entry{Index: proto.Uint64(index), Term: proto.Uint64(3), Type: raftpb.EntryConfChange.Enum(), Data: data}
+		}
+		entries := []*raftpb.Entry{change(1, 7, raftpb.ConfChangeAddNode), change(2, learner, raftpb.ConfChangeAddLearnerNode), {Index: proto.Uint64(3), Term: proto.Uint64(3), Type: raftpb.EntryNormal.Enum(), Data: []byte(tail)}}
+		require.NoError(t, w.Save(&raftpb.HardState{Term: proto.Uint64(3), Vote: proto.Uint64(7), Commit: proto.Uint64(2)}, entries))
+		require.NoError(t, w.Close())
+		r, err := inspectSegmentFixture(t, dir)
+		require.NoError(t, err)
+		return r
+	}
+	a, b, c := read(8, "x"), read(9, "x"), read(8, "y")
+	require.Equal(t, a.BaseDigest, b.BaseDigest)
+	require.NotEqual(t, a.CommittedDigest, b.CommittedDigest)
+	require.Equal(t, a.CommittedDigest, c.CommittedDigest)
+	require.NotEqual(t, a.PhysicalDigest, c.PhysicalDigest)
+}

@@ -373,3 +373,22 @@ func TestMVCCInventoryRegistryOnly(t *testing.T) {
 		require.ErrorIs(t, err, ErrInventorySnapshotEncryption)
 	}
 }
+
+func TestMVCCInventoryReclamationAfterRestore(t *testing.T) {
+	source := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	reclaim, _ := prepareMVCCReclamation(t, source)
+	target := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, target.RestoreRaftSnapshotGeneration(snapshotReclamation(t, source), 13, []byte("new-raft-generation"), func() error { return nil }))
+	check := func(want int) {
+		t.Helper()
+		report, err := InspectOfflineMVCC(t.Context(), target.dir, target.db, 13)
+		require.NoError(t, err)
+		require.NotNil(t, report.History)
+		require.Equal(t, want, report.History.PendingReclamations)
+	}
+	check(1)
+	require.NoFileExists(t, filepath.Join(target.dir, mvccReclamationReceiptFile))
+	_, err := target.RecheckMVCCHistoryReclamation(t.Context(), reclaim, 1)
+	require.NoError(t, err)
+	check(0)
+}

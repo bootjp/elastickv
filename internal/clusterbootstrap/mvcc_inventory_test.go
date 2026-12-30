@@ -55,11 +55,11 @@ func inventoryFixtureWithPrefix(t *testing.T, applied uint64, format string, ret
 	}
 	require.NoError(t, st.Close())
 	require.NoError(t, os.WriteFile(filepath.Join(dbDir, "LOCK"), []byte("retain this lock file"), 0o600))
-	inventoryFixtureWAL(t, dir, body.Bytes(), retained, nil)
+	inventoryFixtureWAL(t, dir, body.Bytes(), retained, nil, false)
 	return dir
 }
 
-func inventoryFixtureWAL(t *testing.T, dir string, data []byte, retained bool, metadata []byte) {
+func inventoryFixtureWAL(t *testing.T, dir string, data []byte, retained bool, metadata []byte, noop bool) {
 	t.Helper()
 	change, err := proto.Marshal(&raftpb.ConfChange{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(7)})
 	require.NoError(t, err)
@@ -69,17 +69,22 @@ func inventoryFixtureWAL(t *testing.T, dir string, data []byte, retained bool, m
 		{Index: proto.Uint64(1), Term: proto.Uint64(3), Type: raftpb.EntryConfChange.Enum(), Data: change},
 		{Index: proto.Uint64(2), Term: proto.Uint64(3), Type: raftpb.EntryNormal.Enum(), Data: []byte(inventorySecret)},
 	}
+	index := uint64(2)
+	if noop {
+		index++
+		entries = append(entries, &raftpb.Entry{Index: proto.Uint64(index), Term: proto.Uint64(3), Type: raftpb.EntryNormal.Enum()})
+	}
 	if !retained {
 		entries = nil
 	}
-	require.NoError(t, w.Save(&raftpb.HardState{Term: proto.Uint64(3), Vote: proto.Uint64(7), Commit: proto.Uint64(2)}, entries))
+	require.NoError(t, w.Save(&raftpb.HardState{Term: proto.Uint64(3), Vote: proto.Uint64(7), Commit: proto.Uint64(index)}, entries))
 	if len(data) > 0 {
 		conf := &raftpb.ConfState{Voters: []uint64{7}}
-		require.NoError(t, w.SaveSnapshot(&walpb.Snapshot{Index: proto.Uint64(2), Term: proto.Uint64(3), ConfState: conf}))
+		require.NoError(t, w.SaveSnapshot(&walpb.Snapshot{Index: proto.Uint64(index), Term: proto.Uint64(3), ConfState: conf}))
 		path := filepath.Join(dir, "snap")
 		require.NoError(t, os.Mkdir(path, 0o700))
 		require.NoError(t, snap.New(zap.NewNop(), path).SaveSnap(&raftpb.Snapshot{
-			Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(2), Term: proto.Uint64(3), ConfState: conf}, Data: data}))
+			Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(index), Term: proto.Uint64(3), ConfState: conf}, Data: data}))
 	}
 	require.NoError(t, w.Close())
 }
@@ -563,7 +568,7 @@ func TestMVCCInventoryLogicalWorkingDirectory(t *testing.T) {
 func TestMVCCInventoryBoundWALAlone(t *testing.T) {
 	dir := inventoryFixture(t, 2, "")
 	require.NoError(t, os.Rename(filepath.Join(dir, "wal"), filepath.Join(filepath.Dir(dir), "previous")))
-	inventoryFixtureWAL(t, dir, nil, true, []byte("EKVWID01"))
+	inventoryFixtureWAL(t, dir, nil, true, []byte("EKVWID01"), false)
 	report := inspectInventoryCopy(t, dir)
 	require.NotNil(t, report.WAL)
 	require.True(t, report.WAL.BoundIdentity)
@@ -616,4 +621,45 @@ func TestMVCCInventoryOuterCutover(t *testing.T) {
 			require.Equal(t, []string{"verify_encryption"}, report.Blockers)
 		}
 	}
+}
+
+func TestMVCCInventoryEmptySnapshotTail(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.NewPebbleStore(filepath.Join(dir, BootstrapOfflineDataPath))
+	require.NoError(t, err)
+	require.NoError(t, testutil.RequireType[interface{ SetDurableAppliedIndex(uint64) error }](t, st).SetDurableAppliedIndex(2))
+	image, err := st.Snapshot()
+	require.NoError(t, err)
+	var body bytes.Buffer
+	_, err = image.WriteTo(&body)
+	require.NoError(t, err)
+	require.NoError(t, image.Close())
+	require.NoError(t, st.Close())
+	inventoryFixtureWAL(t, dir, body.Bytes(), true, nil, true)
+	owner, err := etcd.AcquireOfflineBaselineOwnership(dir)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close()) }()
+	report, err := etcd.InspectOfflineMVCCWAL(t.Context(), dir, owner, func(r io.Reader, minIndex, index uint64) (string, error) {
+		require.Equal(t, uint64(2), minIndex)
+		require.Equal(t, uint64(3), index)
+		return new(MVCCInventory).inspectSnapshot(t.Context(), r, minIndex, index)
+	})
+	require.NoError(t, err)
+	require.Equal(t, "EKVPBBL2", report.SnapshotFormat)
+}
+
+func TestMVCCInventoryStagedProtection(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	require.Empty(t, inspectInventoryCopy(t, dir).Blockers)
+	st, err := store.NewPebbleStore(filepath.Join(dir, BootstrapOfflineDataPath))
+	require.NoError(t, err)
+	control := testutil.RequireType[store.RaftControlMetadataStore](t, st)
+	require.NoError(t, control.ApplyRaftControlMetadata(t.Context(), func(ctx context.Context) error {
+		key := append([]byte("J/activation-prepared/"), bytes.Repeat([]byte{1}, 16)...)
+		return control.StageRaftControlMetadata(ctx, binary.BigEndian.AppendUint64(key, 7), []byte(inventorySecret))
+	}))
+	require.NoError(t, st.Close())
+	report := inspectInventoryCopy(t, dir)
+	require.Contains(t, report.Blockers, "verify_protection")
+	require.Equal(t, uint64(2), report.FSM.AppliedIndex)
 }

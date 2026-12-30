@@ -67,7 +67,7 @@ func InspectOfflineMVCC(ctx context.Context, dir string, db *pebble.DB, commit u
 		return nil, err
 	}
 	out.Replay = inventoryReplayStatus(record)
-	out.EncryptedRowsOrRegistry, err = s.inventoryEncryptionEvidence(ctx)
+	out.EncryptedRowsOrRegistry, err = s.inventoryEncryptionEvidence(ctx, out)
 	if err != nil || out.EncryptedRowsOrRegistry || out.EncryptionCheckpoint {
 		return out, err
 	}
@@ -207,9 +207,12 @@ func (s *pebbleStore) inspectOfflineHistory(ctx context.Context, applied uint64)
 	if err != nil {
 		return nil, err
 	}
+	if err := s.readMVCCReclamationReceipts(); err != nil {
+		return nil, err
+	}
 	h := &OfflineMVCCHistory{Rebased: rebased, Held: held, HasCursor: len(hold.Cursor) > 0}
 	for _, state := range states {
-		if state.ReleaseIndex == 0 {
+		if !s.reclamationOpen(state) {
 			h.PendingReclamations++
 		}
 	}
@@ -332,7 +335,7 @@ func inventoryRowEncryption(key, value []byte) (bool, error) {
 
 // Check every retained version until there is evidence of encryption.
 // A missing sidecar or checkpoint does not establish a cleartext store.
-func (s *pebbleStore) inventoryEncryptionEvidence(ctx context.Context) (found bool, err error) {
+func (s *pebbleStore) inventoryEncryptionEvidence(ctx context.Context, out *OfflineMVCCInventory) (found bool, err error) {
 	it, err := s.db.NewIterWithContext(ctx, nil)
 	if err != nil {
 		return false, errors.WithStack(err)
@@ -346,6 +349,10 @@ func (s *pebbleStore) inventoryEncryptionEvidence(ctx context.Context) (found bo
 		value, err := it.ValueAndErr()
 		if err != nil {
 			return false, errors.WithStack(err)
+		}
+		// Preparation is synced before the directory marker is published.
+		if s.keys.isMeta(it.Key()) && bytes.HasPrefix(s.keys.rawMetadata(it.Key()), []byte(RaftControlMetadataPrefix+"J/activation-prepared/")) {
+			out.ProtectedEvidence = true
 		}
 		if bytes.Equal(it.Key(), checkpoint) {
 			continue
