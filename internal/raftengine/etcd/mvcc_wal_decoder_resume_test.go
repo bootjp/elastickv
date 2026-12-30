@@ -228,7 +228,8 @@ func TestMVCCWALResumeRejectsSealedDamage(t *testing.T) {
 	for _, kind := range []string{"changed", "short", "padding"} {
 		t.Run(kind, func(t *testing.T) {
 			j, s := openRolledJournal(t)
-			b := j.current.Boundary
+			before := j.current
+			b := before.Boundary
 			img := j.committed.decoded.image
 			path, end := img.segmentPaths[1], img.segmentEnds[1]
 			data, err := os.ReadFile(path)
@@ -239,13 +240,20 @@ func TestMVCCWALResumeRejectsSealedDamage(t *testing.T) {
 			case "short":
 				data = data[:end-1]
 			case "padding":
-				data = append(data, 1)
+				// A complete zero length followed by interior corruption.
+				data = append(data[:end], make([]byte, 8)...)
+				data = append(data, 1, 0)
 			}
 			require.NoError(t, os.WriteFile(path, data, 0600))
 			err = s.Save(&raftpb.HardState{Term: proto.Uint64(b.Term + 1), Commit: proto.Uint64(b.Commit)}, nil)
 			require.Error(t, err)
+			if kind == "padding" {
+				_, _, recoveryErr := readMVCCWALRecoveryBoundary(t.Context(), j.dir)
+				require.ErrorContains(t, recoveryErr, "nonzero data after WAL end")
+				require.ErrorContains(t, err, "nonzero data after WAL end")
+			}
 			require.True(t, j.pending)
-			require.Equal(t, b, j.current.Boundary)
+			require.Equal(t, before, j.current)
 		})
 	}
 }
