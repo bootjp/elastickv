@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"runtime"
@@ -99,6 +100,34 @@ func TestV4HistoryFencesDeadlineDuringRetry(t *testing.T) {
 	}
 }
 
+func TestV4HistoryFencesDeadlineAfterMixedRefusals(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// The second refusal leaves less than one retry interval.
+		parent, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		calls := 0
+		engine := &raftenginetest.StubEngine{ProposeFunc: func(context.Context, []byte) (*raftengine.ProposalResult, error) {
+			calls++
+			switch calls {
+			case 1:
+				return nil, raftengine.ErrNotLeader
+			case 2:
+				return &raftengine.ProposalResult{CommitIndex: 1}, nil
+			default:
+				return nil, raftengine.ErrVersionCASUnavailable
+			}
+		}}
+		err := waitV4HistoryFences(parent, newV4HistoryTarget(t, engine))
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, err, raftengine.ErrVersionCASUnavailable)
+		require.NotErrorIs(t, err, raftengine.ErrNotLeader)
+		require.ErrorContains(t, err, "migration version identity")
+		require.Equal(t, 3, calls)
+		require.Equal(t, 50*time.Millisecond, time.Since(start))
+	})
+}
+
 func TestV4HistoryFencesRejectApplyDuringRevocation(t *testing.T) {
 	for stage, name := range []string{"commit timestamp fence", "migration version identity"} {
 		t.Run(name, func(t *testing.T) {
@@ -153,21 +182,28 @@ func newV4HistoryRouteProbe(t *testing.T) *v4HistoryRouteProbe {
 func TestV4HistoryFencesGateRoutePublication(t *testing.T) {
 	fence := kv.EncodeCommitTSFenceActivation()
 	identity := kv.EncodeMigrationVersionIdentityActivation()
+	// Refusals are indexed by the one-based proposal number.
+	election := map[int]error{1: raftengine.ErrNotLeader}
+	cas := map[int]error{2: raftengine.ErrVersionCASUnavailable}
+	both := map[int]error{1: raftengine.ErrNotLeader, 3: raftengine.ErrVersionCASUnavailable}
+	const proposalTime = 2 * time.Second
 	for _, tc := range []struct {
-		name   string
-		reject int
-		retry  int
-		want   [][]byte
+		name     string
+		reject   int
+		refusals map[int]error
+		want     [][]byte
 	}{
-		{"success", 0, 0, [][]byte{fence, identity}},
-		{"commit timestamp fence", 1, 0, [][]byte{fence}},
-		{"migration version identity", 2, 0, [][]byte{fence, identity}},
-		{"leader change", 0, 1, [][]byte{fence, fence, identity}},
-		{"CAS refused", 0, 2, [][]byte{fence, identity, fence, identity}},
-		{"fence rejected after election", 2, 1, [][]byte{fence, fence}},
-		{"identity rejected after election", 3, 1, [][]byte{fence, fence, identity}},
-		{"fence rejected after CAS", 3, 2, [][]byte{fence, identity, fence}},
-		{"identity rejected after CAS", 4, 2, [][]byte{fence, identity, fence, identity}},
+		{"success", 0, nil, [][]byte{fence, identity}},
+		{"commit timestamp fence", 1, nil, [][]byte{fence}},
+		{"migration version identity", 2, nil, [][]byte{fence, identity}},
+		{"leader change", 0, election, [][]byte{fence, fence, identity}},
+		{"CAS refused", 0, cas, [][]byte{fence, identity, fence, identity}},
+		{"election then CAS", 0, both, [][]byte{fence, fence, identity, fence, identity}},
+		{"rejected after both refusals", 5, both, [][]byte{fence, fence, identity, fence, identity}},
+		{"fence rejected after election", 2, election, [][]byte{fence, fence}},
+		{"identity rejected after election", 3, election, [][]byte{fence, fence, identity}},
+		{"fence rejected after CAS", 3, cas, [][]byte{fence, identity, fence}},
+		{"identity rejected after CAS", 4, cas, [][]byte{fence, identity, fence, identity}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -176,7 +212,6 @@ func TestV4HistoryFencesGateRoutePublication(t *testing.T) {
 				// may return the same preclosed channel on their first Done call.
 				var calls []<-chan struct{}
 				var starts []time.Time
-				var refusedAt time.Time
 				deadline := time.Now().Add(15 * time.Second)
 				engine := &raftenginetest.StubEngine{ProposeFunc: func(ctx context.Context, data []byte) (*raftengine.ProposalResult, error) {
 					require.Zero(t, probe.reads)
@@ -188,14 +223,10 @@ func TestV4HistoryFencesGateRoutePublication(t *testing.T) {
 					until, ok := ctx.Deadline()
 					require.True(t, ok)
 					require.Equal(t, deadline, until)
-					time.Sleep(2 * time.Second)
+					time.Sleep(proposalTime)
 					require.NoError(t, ctx.Err())
-					if len(calls) == tc.retry {
-						refusedAt = time.Now()
-						if tc.retry == 1 {
-							return nil, raftengine.ErrNotLeader
-						}
-						return nil, raftengine.ErrVersionCASUnavailable
+					if refusal := tc.refusals[len(calls)]; refusal != nil {
+						return nil, refusal
 					}
 					result := &raftengine.ProposalResult{CommitIndex: uint64(len(calls))}
 					if len(calls) == tc.reject {
@@ -207,13 +238,21 @@ func TestV4HistoryFencesGateRoutePublication(t *testing.T) {
 				rt.Engine, rt.Store = v4HistoryQuorumEngine{engine}, probe
 				err := enableV4HistoryQuorum(t, rt, nil, mvccActivationTrust{})
 				require.Len(t, calls, len(tc.want))
-				if tc.retry != 0 {
-					require.NotEqual(t, calls[0], calls[tc.retry])
-					require.Equal(t, 35*time.Millisecond, starts[tc.retry].Sub(refusedAt))
+				for i := 1; i < len(calls); i++ {
+					// A refusal starts a fresh admission after backoff. Within
+					// an attempt the identity proposal follows immediately.
+					gap := starts[i].Sub(starts[i-1]) - proposalTime
+					if tc.refusals[i] != nil {
+						require.NotEqual(t, calls[i-1], calls[i])
+						require.Equal(t, 35*time.Millisecond, gap)
+					} else {
+						require.Equal(t, calls[i-1], calls[i])
+						require.Zero(t, gap)
+					}
 				}
 				if tc.reject != 0 {
 					stage := "commit timestamp fence"
-					if tc.reject-tc.retry == 2 {
+					if bytes.Equal(tc.want[tc.reject-1], identity) {
 						stage = "migration version identity"
 					}
 					require.ErrorContains(t, err, stage+": rejected on apply")
@@ -224,7 +263,6 @@ func TestV4HistoryFencesGateRoutePublication(t *testing.T) {
 				}
 				require.NoError(t, err)
 				require.Equal(t, 1, probe.reads)
-				require.Equal(t, calls[tc.retry], calls[tc.retry+1])
 			})
 		})
 	}
