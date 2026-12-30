@@ -58,6 +58,8 @@ func TestInventorySuccessOutput(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(raftbootstrap.MarkerLegacyFenced), 0o600))
 	st, err := store.NewPebbleStore(filepath.Join(dir, clusterbootstrap.BootstrapOfflineDataPath))
 	require.NoError(t, err)
+	const privateKey, privateValue = "inventory-private-key", "inventory-private-value"
+	require.NoError(t, st.PutAt(t.Context(), []byte(privateKey), []byte(privateValue), 1, 0))
 	require.NoError(t, testutil.RequireType[interface{ SetDurableAppliedIndex(uint64) error }](t, st).SetDurableAppliedIndex(2))
 	require.NoError(t, st.Close())
 
@@ -80,7 +82,10 @@ func TestInventorySuccessOutput(t *testing.T) {
 
 	var out bytes.Buffer
 	require.Equal(t, 0, run(t.Context(), []string{"--raft-data-dir", dir}, &out))
-	require.JSONEq(t, out.String(), string(runInventoryProcess(t, 0, "--raft-data-dir", dir)))
+	process := runInventoryProcess(t, 0, "--raft-data-dir", dir)
+	require.JSONEq(t, out.String(), string(process))
+	require.NotContains(t, string(process), privateKey)
+	require.NotContains(t, string(process), privateValue)
 	other := filepath.Join(t.TempDir(), "other-group")
 	extra := runInventoryProcess(t, 2, "--raft-data-dir", dir, other)
 	require.Contains(t, string(extra), "Usage:")

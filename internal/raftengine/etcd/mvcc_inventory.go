@@ -125,13 +125,39 @@ func validateInventoryPeerCache(dir string, image *baselineWALImage, snapshot *r
 	if err != nil || !exists {
 		return err
 	}
-	if cache.Index < snapshot.GetMetadata().GetIndex() {
-		peers, err := readWALSnapshotPeers(inventorySnapshotMarker(image, snapshot), snapshot)
-		if err != nil || len(peers) != 0 {
-			return err
+	cut := snapshot.GetMetadata().GetIndex()
+	if cut == 0 || cache.Index > cut {
+		return nil
+	}
+	peers, err := readWALSnapshotPeers(inventorySnapshotMarker(image, snapshot), snapshot)
+	if err != nil {
+		return err
+	}
+	if len(peers) > 0 {
+		if cache.Index < cut {
+			return nil
+		}
+		if !matchingInventoryPeerIdentities(cache.Peers, peers) {
+			return errors.Wrap(errClusterMismatch, "peer cache identities disagree with the selected WAL snapshot")
 		}
 	}
 	return validateOpenPeers(*snapshot, cache.Peers, cache, true)
+}
+
+// A configured local address can override persisted endpoint information.
+// The logical peer ID, numeric ID, and suffrage must still agree.
+func matchingInventoryPeerIdentities(cache, peers []Peer) bool {
+	byNode := makeSnapshotPeerMap(peers)
+	if len(cache) != len(byNode) {
+		return false
+	}
+	for _, peer := range cache {
+		want, exists := byNode[peer.NodeID]
+		if !exists || peer.ID != want.ID || peer.Suffrage != want.Suffrage {
+			return false
+		}
+	}
+	return true
 }
 
 func inspectInventoryGeneration(ctx context.Context, dir string, image *baselineWALImage, classify func(io.Reader, uint64, bool) (string, error)) (*OfflineMVCCWAL, error) {

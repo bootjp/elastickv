@@ -202,11 +202,14 @@ func (r *MVCCInventory) snapshotActivationMismatch() bool {
 	if r.snapshotEvidence == nil || r.FSM.EncryptedRowsOrRegistry || r.FSM.EncryptionCheckpoint {
 		return false
 	}
-	live := r.FSM.Activation
-	if r.snapshotEvidence.Activation == nil {
+	live, snapshot := r.FSM.Activation, r.snapshotEvidence.Activation
+	if snapshot == nil {
 		return live != nil && live.Index <= r.WAL.SnapshotIndex
 	}
-	return live == nil || *r.snapshotEvidence.Activation != *live
+	if live == nil {
+		return snapshot.Index <= r.FSM.AppliedIndex
+	}
+	return *snapshot != *live
 }
 
 func (r *MVCCInventory) inspectInventoryFiles(dir string) bool {

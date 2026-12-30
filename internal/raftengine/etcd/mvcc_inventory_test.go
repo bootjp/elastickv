@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/server/v3/etcdserver/api/snap"
+	"go.etcd.io/etcd/server/v3/storage/wal"
 	"go.etcd.io/raft/v3/raftpb"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -172,8 +174,9 @@ func TestMVCCInventoryReferencedSnapshot(t *testing.T) {
 	data := bytes.Repeat([]byte("snapshot row"), 4096)
 	crc, err := writeFSMSnapshotFile(&recoveryProofSnapshot{data: data}, dir, 3)
 	require.NoError(t, err)
+	metadata := &raftpb.SnapshotMetadata{Index: proto.Uint64(3), Term: proto.Uint64(4), ConfState: &raftpb.ConfState{Voters: []uint64{7}}}
 	require.NoError(t, snap.New(zap.NewNop(), filepath.Join(o.DataDir, snapDirName)).SaveSnap(&raftpb.Snapshot{
-		Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(3), Term: proto.Uint64(4), ConfState: &raftpb.ConfState{Voters: []uint64{7}}},
+		Metadata: metadata,
 		Data:     encodeSnapshotToken(3, crc),
 	}))
 	b, _, err := readMVCCWALRecoveryBoundary(t.Context(), o.DataDir)
@@ -194,6 +197,17 @@ func TestMVCCInventoryReferencedSnapshot(t *testing.T) {
 	require.Equal(t, "snapshot", obs.SnapshotFormat)
 	require.False(t, classifiedExternal)
 	require.Equal(t, hex.EncodeToString(b.BaseDigest[:]), obs.BaseDigest)
+	walImage, err := readInventoryWAL(t.Context(), filepath.Join(o.DataDir, walDirName))
+	require.NoError(t, err)
+	rawMetadata, err := proto.MarshalOptions{Deterministic: true}.Marshal(metadata)
+	require.NoError(t, err)
+	expected := []byte("elastickv/mvcc/wal-base/v1\x00")
+	for _, field := range [][]byte{walImage.metadata, rawMetadata} {
+		expected = append(binary.BigEndian.AppendUint64(expected, uint64(len(field))), field...)
+	}
+	expected = append(expected, data...)
+	wantBase := sha256.Sum256(expected)
+	require.Equal(t, hex.EncodeToString(wantBase[:]), obs.BaseDigest)
 	require.Equal(t, hex.EncodeToString(b.Committed[:]), obs.CommittedDigest)
 	require.Equal(t, hex.EncodeToString(b.Physical[:]), obs.PhysicalDigest)
 	// Keep the token and footer intact, damage a byte outside the prefix.
@@ -291,6 +305,43 @@ func TestMVCCInventoryValidatesMatchingPeerCache(t *testing.T) {
 	require.NoError(t, savePersistedPeers(opts.DataDir, original.SnapshotIndex, []Peer{voter}))
 	report, err := InspectOfflineMVCCWAL(t.Context(), opts.DataDir, opts.Ownership, classify)
 	require.ErrorIs(t, err, errClusterMismatch)
+	require.Nil(t, report)
+}
+
+func TestMVCCInventoryComparesWALSnapshotPeerIdentities(t *testing.T) {
+	opts, _ := offlineBaselineFixture(t, true)
+	require.NoError(t, opts.Ownership.Close())
+	dir := opts.DataDir
+	logger := zap.NewNop()
+	walDir := filepath.Join(dir, walDirName)
+	snapshot, err := loadPersistedSnapshot(logger, walDir, snap.New(logger, filepath.Join(dir, snapDirName)))
+	require.NoError(t, err)
+	marker := raftSnapshotMarker(&snapshot)
+	w, err := wal.Open(logger, walDir, marker)
+	require.NoError(t, err)
+	_, _, _, err = w.ReadAll()
+	require.NoError(t, err)
+	voter := Peer{NodeID: 7, ID: "n7", Address: "127.0.0.1:7007", Suffrage: SuffrageVoter}
+	require.NoError(t, addWALSnapshotPeers(marker, &snapshot, []Peer{voter}))
+	require.NoError(t, w.SaveSnapshot(marker))
+	require.NoError(t, w.Close())
+
+	owner, err := AcquireOfflineMVCCInventoryOwnership(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, owner.Close()) })
+	classify := func(io.Reader, uint64, bool) (string, error) { return "fixture", nil }
+	cut := snapshot.GetMetadata().GetIndex()
+	voter.Address = "127.0.0.1:17007"
+	require.NoError(t, savePersistedPeers(dir, cut, []Peer{voter}))
+	matching, err := InspectOfflineMVCCWAL(t.Context(), dir, owner, classify)
+	require.NoError(t, err)
+	require.Equal(t, []string{"7"}, matching.Voters)
+
+	voter.ID = "different logical peer"
+	require.NoError(t, savePersistedPeers(dir, cut, []Peer{voter}))
+	report, err := InspectOfflineMVCCWAL(t.Context(), dir, owner, classify)
+	require.ErrorIs(t, err, errClusterMismatch)
+	require.NotContains(t, err.Error(), voter.ID)
 	require.Nil(t, report)
 }
 

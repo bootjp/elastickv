@@ -1110,7 +1110,7 @@ func TestMVCCInventoryActivationConsistencyAtSnapshotCut(t *testing.T) {
 	activation := store.OfflineMVCCActivation{Group: 1, Index: 2, Term: 3, EntryDigest: "first"}
 	report := MVCCInventory{
 		WAL:              &etcd.OfflineMVCCWAL{SnapshotIndex: 2},
-		FSM:              &store.OfflineMVCCInventory{Activation: &activation},
+		FSM:              &store.OfflineMVCCInventory{AppliedIndex: 2, Activation: &activation},
 		snapshotEvidence: &store.OfflineMVCCSnapshotEvidence{},
 	}
 	require.True(t, report.snapshotActivationMismatch(), "the snapshot omitted an already applied activation")
@@ -1124,6 +1124,10 @@ func TestMVCCInventoryActivationConsistencyAtSnapshotCut(t *testing.T) {
 	report.snapshotEvidence = &store.OfflineMVCCSnapshotEvidence{Activation: &changed}
 	require.True(t, report.snapshotActivationMismatch(), "the entry digest must also match")
 	report.FSM.Activation = nil
+	require.True(t, report.snapshotActivationMismatch(), "the local FSM passed the activation index")
+	report.FSM.AppliedIndex = 1
+	require.False(t, report.snapshotActivationMismatch(), "the selected snapshot activation is newer than the local FSM")
+	report.FSM.AppliedIndex = 2
 	report.FSM.EncryptedRowsOrRegistry = true
 	require.False(t, report.snapshotActivationMismatch(), "encrypted activation evidence is unknown")
 	report.FSM.EncryptedRowsOrRegistry = false
