@@ -231,7 +231,7 @@ func AttestBootstrapArtifact(ctx context.Context, request BootstrapBaselineCLIRe
 			ack = nil
 		}
 	}()
-	options, err := bootstrapOfflineOptionsWithContext(ctx, request, expected, manifest, ownership)
+	options, err := BootstrapOfflineOptions(ctx, request, expected, manifest, ownership)
 	if err != nil {
 		return nil, err
 	}

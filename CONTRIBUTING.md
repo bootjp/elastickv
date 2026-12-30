@@ -110,7 +110,76 @@ read-only proxy. No tokens belong in the committed `.npmrc` or Docker layers.
 
 ## Commits
 
-Short imperative summary with an optional scope prefix matching the touched area (`store:`, `adapter:`, `kv:`, `docs:`, …).
+Write a short imperative subject that explains the problem the change solves.
+An optional scope such as `store:`, `adapter:`, `kv:` or `docs:` helps readers
+find related commits. For example, the subject
+`store: prevent expired keys from reappearing after restart` tells a future
+maintainer which behavior to protect.
+
+We recommend [Commit With Why](https://github.com/bootjp/commit-with-why).
+Read the [DCO requirements](#developer-certificate-of-origin) before signing
+off. Stage only the intended changes. The examples use Codex. For Claude
+Code, replace `--provider=codex` with `--provider=claude`.
+
+The provider can suggest a reason and quote a staged document. Even a
+dry run can send the staged diff and the full text of matching documents.
+The tool matches files by path, including `docs/architecture_overview.md`
+outside `docs/design/`. Git can summarize a rename while the tool sends
+the old and new contents in full. From the repository root, inspect the
+diff using the tool's options before approving transmission.
+
+```sh
+git --no-optional-locks --no-pager --no-replace-objects \
+  -c core.fsmonitor=false -c core.quotePath=true diff --cached \
+  --no-ext-diff --no-textconv --no-color --no-renames --submodule=short \
+  --ignore-submodules=dirty --ita-invisible-in-index --no-relative \
+  --unified=2 --no-indent-heuristic --
+```
+
+Read the full text of each matching document in the index. Use the
+[staged document check](https://github.com/bootjp/commit-with-why/blob/d8d088a141302afaad1612809ed0105603d50639/skills/commit-with-why/SKILL.md#inspect-the-provider-input)
+or your Git client's staged file view. The Bash example reads
+NUL-delimited paths from Git and passes each as a quoted argument.
+Never paste a filename from the diff into a shell command.
+
+The tool reads the index before asking to send. If HEAD or the index
+changes, decline and exit. Check the new diff and staged documents,
+then restart the command.
+
+Preview the subject and sign-off first.
+
+```sh
+git commit-with-why --provider=codex --signoff --dry-run
+```
+
+Check the quote against the staged document. If the design was committed
+earlier, use it to supply the reason when prompted. Each run can produce
+a different suggestion. Use a worktree with the intended changes already
+staged. Keep the branch and index stable until the command finishes.
+Check the final subject and sign-off again before confirming.
+
+```sh
+before=$(git rev-parse --verify HEAD) &&
+staged=$(git write-tree) &&
+git commit-with-why --provider=codex --signoff &&
+after=$(git rev-parse --verify HEAD) &&
+test "$before" != "$after" &&
+test "$staged" = "$(git rev-parse --verify "${after}^{tree}")" &&
+git show --format=full --name-status "$after"
+```
+
+Canceling can return success without creating a commit. The check above
+shows the commit only if HEAD changed and the committed tree matches
+the original index. Verify the paths, subject and author-matching sign-off.
+If the sequence stops, inspect `git status`, `git log -1` and any hook
+output before retrying. A hook may have changed the contents before Git
+created the commit.
+
+To enable sign-off by default for this repository, run
+`git config --local commit-with-why.signoff true`. If
+`git commit-with-why -h` does not list `-signoff`,
+[build from a revision that supports it](https://github.com/bootjp/commit-with-why/blob/d8d088a141302afaad1612809ed0105603d50639/README.md#build-from-source)
+or use the native Git fallback below with the same verification sequence.
 
 ### Developer Certificate of Origin
 
@@ -120,10 +189,14 @@ repository owner and maintainers. The [Probot DCO App](https://probot.github.io/
 checks pull requests; its standard behavior excludes bot and merge commits.
 Existing commits already on the target branch are outside the check.
 
-Read the DCO before signing off. Configure your own Git identity, then use:
+Read the DCO before signing off and configure your own Git identity.
+For native Git, keep the [same commit checks](#commits). Replace only
+`git commit-with-why --provider=codex --signoff` in the sequence above
+with the command below. Keep the trailing `&&` and adapt the subject to
+your change.
 
 ```bash
-git commit --signoff -m "store: handle expired values"
+git commit --signoff -m "store: prevent expired keys from reappearing after restart"
 ```
 
 Git adds a trailer using your committer identity:

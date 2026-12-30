@@ -136,10 +136,38 @@ func enablementMigrateAndCertify(t *testing.T, dir string, cfg *clusterbootstrap
 	require.NoError(t, err)
 	require.Equal(t, bound, again)
 	require.Equal(t, backup, offlineDataFiles(t, bound.BackupDir))
-	ownership, err := etcd.AcquireOfflineBaselineOwnership(dir)
+	encoded := attestMigratedMember(t, request, manifest, cfg)
+	payload, err := clusterbootstrap.AssembleBootstrapActivation(manifest, manifest.BaselineContext, [][]byte{encoded})
+	require.NoError(t, err)
+	return payload
+}
+
+func attestMigratedMember(
+	t *testing.T, request clusterbootstrap.BootstrapBaselineCLIRequest,
+	manifest raftbootstrap.BaselineManifest, cfg *clusterbootstrap.BootstrapPeerConfig,
+) []byte {
+	t.Helper()
+	// The operator acquires its own offline lock. Finish our independent
+	// inspection and release ownership before asking it to sign.
+	request.Command = clusterbootstrap.BootstrapArtifactAttest
+	want := readDurableProofDigest(t, request, manifest)
+	encoded, err := clusterbootstrap.AttestBootstrapArtifact(t.Context(), request, manifest.BaselineContext, manifest, cfg)
+	require.NoError(t, err)
+	ack, err := clusterbootstrap.ParseBootstrapPreparedAck(encoded, manifest)
+	require.NoError(t, err)
+	require.Equal(t, request.MemberID, ack.MemberID)
+	require.Equal(t, want, ack.PreparedStateDigest, "attestation must sign the verified durable proof")
+	return encoded
+}
+
+func readDurableProofDigest(
+	t *testing.T, request clusterbootstrap.BootstrapBaselineCLIRequest, manifest raftbootstrap.BaselineManifest,
+) raftbootstrap.Digest {
+	t.Helper()
+	ownership, err := etcd.AcquireOfflineBaselineOwnership(request.RaftDataDir)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, ownership.Close()) }()
-	options, err := clusterbootstrap.BootstrapOfflineOptions(request, manifest.BaselineContext, manifest, ownership)
+	options, err := clusterbootstrap.BootstrapOfflineOptions(t.Context(), request, manifest.BaselineContext, manifest, ownership)
 	require.NoError(t, err)
 	evidence, err := etcd.VerifyOfflineBaselinePrepared(t.Context(), options, manifest)
 	require.NoError(t, err, "ready ACK must follow final native/marker/store verification")
@@ -147,18 +175,12 @@ func enablementMigrateAndCertify(t *testing.T, dir string, cfg *clusterbootstrap
 	require.NoError(t, err)
 	require.Equal(t, digest, evidence.Identity.PreparationDigest, "exact WAL-v2 identity binds local preparation")
 	require.NotZero(t, evidence.DurableProofDigest)
-	inspection, err := raftbootstrap.NewStore(dir).Inspect(raftbootstrap.Evidence{Identity: &manifest.Identity})
+	inspection, err := raftbootstrap.NewStore(request.RaftDataDir).Inspect(raftbootstrap.Evidence{Identity: &manifest.Identity})
 	require.NoError(t, err)
 	require.Equal(t, raftbootstrap.MarkerRequired, inspection.Marker)
 	require.NotNil(t, inspection.Intent)
 	require.Equal(t, raftbootstrap.Floor{}, inspection.Intent.Floor)
-	ack, err := clusterbootstrap.SignBootstrapPreparedAck(cfg, manifest, cfg.Local.Member, evidence.DurableProofDigest)
-	require.NoError(t, err)
-	encoded, err := clusterbootstrap.MarshalBootstrapPreparedAck(ack, manifest)
-	require.NoError(t, err)
-	payload, err := clusterbootstrap.AssembleBootstrapActivation(manifest, manifest.BaselineContext, [][]byte{encoded})
-	require.NoError(t, err)
-	return payload
+	return evidence.DurableProofDigest
 }
 
 type enablementProtectedNode struct {

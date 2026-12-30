@@ -33,7 +33,7 @@ func (t MigrationV4Transfer) OpenGeneration(header, expected [sha256.Size]byte) 
 // loadGeneration checks the current seal and progress even when the
 // caller has already verified the chain and its materialized rows.
 func (t MigrationV4Transfer) loadGeneration(header, expected [sha256.Size]byte) (*MigrationGeneration, *v4.Seal, error) {
-	if v4IndexedScope(t.ctx, t.st) == nil {
+	if !v4IndexedScope(t.ctx, t.st).active() {
 		return nil, nil, ErrRaftControlScopeRequired
 	}
 	if t.job.headerDigest != header {
@@ -62,6 +62,9 @@ func (t MigrationV4Transfer) loadGeneration(header, expected [sha256.Size]byte) 
 
 // Missing generation metadata is not a negative user-key lookup.
 func generationReadError(err error) error {
+	if errors.Is(err, ErrReadBudgetExceeded) {
+		return ErrReadBudgetExceeded
+	}
 	if errors.Is(err, ErrKeyNotFound) {
 		return errV4Stream
 	}
@@ -70,7 +73,7 @@ func generationReadError(err error) error {
 
 func (g *MigrationGeneration) events(slot uint64) ([]*v4.Event, error) {
 	t := g.transfer
-	if v4IndexedScope(t.ctx, t.st) == nil {
+	if !v4IndexedScope(t.ctx, t.st).active() {
 		return nil, ErrRaftControlScopeRequired
 	}
 	seq, err := t.job.directoryPage(t.ctx, t.st, slot)
@@ -92,7 +95,7 @@ func (g *MigrationGeneration) events(slot uint64) ([]*v4.Event, error) {
 // falling back to another generation. Keep Delete distinct for OCC.
 func (g *MigrationGeneration) EventAt(key []byte, ts uint64) (*v4.Event, error) {
 	t := g.transfer
-	if v4IndexedScope(t.ctx, t.st) == nil {
+	if !v4IndexedScope(t.ctx, t.st).active() {
 		return nil, ErrRaftControlScopeRequired
 	}
 	if ts < t.job.floor {

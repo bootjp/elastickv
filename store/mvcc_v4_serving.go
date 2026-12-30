@@ -56,7 +56,7 @@ func (b GenerationBinding) open(ctx context.Context, st RaftControlMetadataStore
 
 func (b GenerationBinding) verifyReader(ctx context.Context, st RaftControlMetadataStore, r GenerationReader, owner MigrationOwnershipState, seal *v4.Seal) (GenerationReader, error) {
 	g := r.generation
-	sc, _ := v4IndexedScope(ctx, st).(*raftEntryScope)
+	sc := v4IndexedScope(ctx, st).pebble
 	key := generationVerificationKey{header: b.HeaderDigest, seal: b.SealDigest,
 		ownerIndex: owner.AppliedIndex, catalogVersion: owner.CatalogVersion, pages: g.pages}
 	if sc != nil && !sc.generationChanged && sc.store.generationVerification.contains(sc, key) {
@@ -100,8 +100,8 @@ type generationConflictReaders struct {
 // BindGenerationConflicts resolves every reader before the store enters its
 // locked mutation path. Untouched keys retain their ordinary MVCC reader.
 func BindGenerationConflicts(ctx context.Context, st RaftControlMetadataStore, bindings []GenerationConflictBinding) (context.Context, error) {
-	sc, ok := v4IndexedScope(ctx, st).(*raftEntryScope)
-	if !ok || sc.generationSnapshot != nil {
+	sc := v4IndexedScope(ctx, st).pebble
+	if sc == nil || sc.generationSnapshot != nil {
 		return nil, ErrRaftControlScopeRequired
 	}
 	set := generationConflictReaders{scope: sc, keys: make(map[string]GenerationReader, len(bindings))}

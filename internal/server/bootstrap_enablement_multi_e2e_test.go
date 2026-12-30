@@ -457,21 +457,7 @@ func multiEnablementPrepareAck(t *testing.T, identity *multiEnablementIdentity, 
 	require.NoError(t, err)
 	require.Equal(t, "bound", bound.Phase)
 	require.Equal(t, original, offlineDataFiles(t, bound.BackupDir))
-	ownership, err := etcd.AcquireOfflineBaselineOwnership(identity.dir)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, ownership.Close()) }()
-	options, err := clusterbootstrap.BootstrapOfflineOptions(request, manifest.BaselineContext, manifest, ownership)
-	require.NoError(t, err)
-	evidence, err := etcd.VerifyOfflineBaselinePrepared(t.Context(), options, manifest)
-	require.NoError(t, err)
-	digest, err := raftbootstrap.BaselineManifestDigest(manifest)
-	require.NoError(t, err)
-	require.Equal(t, digest, evidence.Identity.PreparationDigest)
-	ack, err := clusterbootstrap.SignBootstrapPreparedAck(identity.config, manifest, identity.config.Local.Member, evidence.DurableProofDigest)
-	require.NoError(t, err)
-	encoded, err := clusterbootstrap.MarshalBootstrapPreparedAck(ack, manifest)
-	require.NoError(t, err)
-	return encoded
+	return attestMigratedMember(t, request, manifest, identity.config)
 }
 
 func multiEnablementNoPolicy(t *testing.T, identity *multiEnablementIdentity, group raftbootstrap.Identity) {

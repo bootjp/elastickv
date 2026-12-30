@@ -117,26 +117,22 @@ func TestMigrationRetirementSurvivesSnapshotRestoreAndReopen(t *testing.T) {
 
 func TestMigrationRetirementNativeSnapshots(t *testing.T) {
 	t.Parallel()
-	for _, sst := range []bool{false} {
-		t.Run(map[bool]string{false: "native", true: "sst"}[sst], func(t *testing.T) {
-			source, err := NewPebbleStore(t.TempDir())
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, source.Close()) })
-			require.NoError(t, source.PutAt(t.Context(), []byte("customer"), []byte("active"), 100, 0))
-			cleaner, ok := source.(MigrationCleaner)
-			require.True(t, ok)
-			require.NoError(t, cleaner.ClearMigrationState(t.Context(), 7, 10))
-			snapshot, err := source.Snapshot()
-			require.NoError(t, err)
-			raw := snapshotBytes(t, snapshot)
-			require.NoError(t, snapshot.Close())
-			target, err := NewPebbleStore(t.TempDir())
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, target.Close()) })
-			require.NoError(t, target.Restore(bytes.NewReader(raw)))
-			assertLateMigrationRejected(t, target)
-		})
-	}
+	source, err := NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, source.Close()) })
+	require.NoError(t, source.PutAt(t.Context(), []byte("customer"), []byte("active"), 100, 0))
+	cleaner, ok := source.(MigrationCleaner)
+	require.True(t, ok)
+	require.NoError(t, cleaner.ClearMigrationState(t.Context(), 7, 10))
+	snapshot, err := source.Snapshot()
+	require.NoError(t, err)
+	raw := snapshotBytes(t, snapshot)
+	require.NoError(t, snapshot.Close())
+	target, err := NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, target.Close()) })
+	require.NoError(t, target.Restore(bytes.NewReader(raw)))
+	assertLateMigrationRejected(t, target)
 }
 
 func TestMigrationRetirementCleanupBatchFailureIsAtomic(t *testing.T) {

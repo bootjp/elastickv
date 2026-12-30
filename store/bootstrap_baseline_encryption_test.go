@@ -51,6 +51,20 @@ func encryptedBaselineProof(t *testing.T, s *pebbleStore, d *OfflineBaselineDeco
 	return p
 }
 
+func TestEncryptedBaselineRejectsTruncatedWriterRegistryRow(t *testing.T) {
+	t.Parallel()
+	s, decoder := encryptedBaselineStore(t, 1, 3)
+	// A nonlocal registry key is classified after removing its storage tag.
+	row := encryption.EncodeRegistryValue(encryption.RegistryValue{
+		FullNodeID: 2, FirstSeenLocalEpoch: 1, LastSeenLocalEpoch: 1,
+	})
+	baselineProbeRaw(t, s, encryption.RegistryKey(7, 2), row[:len(row)-1])
+	snapshot := s.db.NewSnapshot()
+	t.Cleanup(func() { require.NoError(t, snapshot.Close()) })
+	_, err := ProbeBootstrapBaselineSnapshotWithDecoder(t.Context(), snapshot, decoder)
+	require.ErrorIs(t, err, encryption.ErrRegistryValueMalformed)
+}
+
 func TestEncryptedBaselineLogicalEqualityIncludesAllReplicatedRows(t *testing.T) {
 	t.Parallel()
 	a, da := encryptedBaselineStore(t, 1, 3)
@@ -135,12 +149,11 @@ func TestEncryptedBaselineAuthenticatesRedisIndexCandidates(t *testing.T) {
 func TestEncryptedBaselineSnapshotStreamAndExactTransform(t *testing.T) {
 	t.Parallel()
 	s, d := encryptedBaselineStore(t, 1, 3)
-	snapshot := s.db.NewSnapshot()
-	defer snapshot.Close()
-	watermark, err := readPebbleSnapshotLastCommitTS(snapshot)
+	streamSnapshot, err := s.Snapshot()
 	require.NoError(t, err)
+	defer func() { require.NoError(t, streamSnapshot.Close()) }()
 	var stream bytes.Buffer
-	_, err = pebbleMemComparableKeys.newSnapshot(snapshot, watermark).WriteTo(&stream)
+	_, err = streamSnapshot.WriteTo(&stream)
 	require.NoError(t, err)
 	proof, err := ProbeBootstrapBaselineStreamWithDecoder(t.Context(), bytes.NewReader(stream.Bytes()), d)
 	require.NoError(t, err)
@@ -151,6 +164,9 @@ func TestEncryptedBaselineSnapshotStreamAndExactTransform(t *testing.T) {
 	}
 	// Copy physical rows, then add exactly the trusted physical plain J value.
 	target := newBaselineProbeStore(t)
+	native, ok := streamSnapshot.(*pebbleSnapshot)
+	require.True(t, ok)
+	snapshot := native.snapshot
 	it, err := snapshot.NewIter(nil)
 	require.NoError(t, err)
 	for it.First(); it.Valid(); it.Next() {

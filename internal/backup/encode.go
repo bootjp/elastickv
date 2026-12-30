@@ -24,18 +24,18 @@ import (
 //
 //   - commit-timestamp resolution (MANIFEST.last_commit_ts plus the
 //     fail-closed `--last-commit-ts` override),
-//   - MVCC re-encoding (the inverse of snapshot_reader.go's
-//     decodeSnapshotEntry: invTS key suffix + value header),
+//   - v2 user keys with a tagged, escaped segment and inverted timestamp,
+//   - MVCC value headers,
 //   - duplicate-key rejection and per-entry size caps,
 //   - the sorted EKVPBBL2 writer (matching store/snapshot_pebble.go
-//     WriteTo — magic + lastCommitTS + sorted KV stream, no checksum
-//     footer),
+//     WriteTo — magic, lastCommitTS, sorted KV stream, zero-length
+//     terminator and checksum footer),
 //   - a round-trip self-test harness that decodes the just-written
 //     bytes back through ReadSnapshot so a caller never emits an
 //     unloadable `.fsm`.
 //
 // The MVCC constants (snapshotTSSize, snapshotValueHeaderSize,
-// Max*EncodedKeySize, PebbleSnapshotMagic, the flag masks) are the
+// Max*EncodedKeySize, PebbleSnapshotV2Magic, the flag masks) are the
 // same ones snapshot_reader.go defines for the decode direction; encode
 // reuses them so the two directions cannot drift.
 
@@ -70,19 +70,6 @@ var ErrEncodeValueTooLarge = errors.New("backup: encoded value length exceeds li
 // per-adapter feed loops in later milestones cannot silently double-
 // emit (claude review on PR #825).
 var ErrSnapshotBuilderReused = errors.New("backup: snapshotBuilder.WriteTo called more than once")
-
-// encodeMVCCKey is the inverse of the key half of
-// snapshot_reader.go::decodeSnapshotEntry: it appends the 8-byte
-// big-endian inverted-timestamp suffix the live store's
-// fillEncodedKey writes. invTS = ^commitTS so that, under Pebble's
-// ascending byte order, newer (higher-ts) versions of a user key sort
-// before older ones — the MVCC ordering the live store relies on.
-func encodeMVCCKey(userKey []byte, commitTS uint64) []byte {
-	out := make([]byte, len(userKey)+snapshotTSSize)
-	copy(out, userKey)
-	binary.BigEndian.PutUint64(out[len(userKey):], ^commitTS)
-	return out
-}
 
 // encodeMVCCValue is the inverse of the value half of
 // decodeSnapshotEntry: it prepends the 9-byte value header
@@ -147,7 +134,7 @@ func (b *snapshotBuilder) Add(userKey, userValue []byte, expireAt uint64) error 
 		return errors.WithStack(ErrSnapshotBuilderReused)
 	}
 	// Size-check from the user-buffer lengths before allocating the
-	// framed buffers — encKey = userKey + snapshotTSSize, encVal =
+	// framed buffers — logical key = userKey + snapshotTSSize, encVal =
 	// snapshotValueHeaderSize + userValue — so an oversize record
 	// fails closed without a wasted allocation (claude review nit).
 	if uint64(len(userKey))+snapshotTSSize > maxEncodedLogicalKeySize {

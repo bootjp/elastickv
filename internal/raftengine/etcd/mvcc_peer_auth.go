@@ -266,7 +266,7 @@ func (e *Engine) loadMVCCParticipationView(ctx context.Context, configuration ui
 		return nil, errors.WithStack(err)
 	}
 	predecessor := configuration
-	if reader, ok := candidate.(raftengine.AppliedConfigurationAware); ok && reader.AppliedConfigurationIndex() != 0 {
+	if reader, ok := appliedConfigurationObserver(candidate); ok && reader.AppliedConfigurationIndex() != 0 {
 		predecessor = reader.AppliedConfigurationIndex()
 	}
 	view := &mvccPeerParticipationView{configuration: configuration, conf: conf, predecessor: predecessor,

@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/bootjp/elastickv/keyviz"
@@ -195,22 +194,9 @@ type SQSServer struct {
 	// throttle config so unconfigured queues pay one nil-check per
 	// request and nothing else (see sqs_throttle.go).
 	throttle *bucketStore
-	// receiveFanoutCounters maps queueName → *atomic.Uint32 so each
-	// partitioned queue gets its own round-robin starting partition.
-	// Codex P1 round 4 flagged that a server-wide counter aliases
-	// across queues: when other queues' receives interleave with a
-	// stride that shares a factor with PartitionCount, the queue's
-	// observed counter subsequence cycles through only a subset of
-	// partitions, which can starve the rest under MaxNumberOfMessages
-	// pressure on the early-scanned ones. Per-queue isolation makes
-	// each queue's rotation depend solely on its own receive cadence.
-	//
-	// sync.Map is the right shape: lookups are read-mostly (the same
-	// queue keeps getting the same counter), and the keyset grows
-	// only with the number of distinct queues this server has handled
-	// receives for in-process — bounded by the operator-controlled
-	// CreateQueue rate.
-	receiveFanoutCounters sync.Map
+	// Interleaved receives on other queues must not change the starting
+	// partition. A shared counter can starve partitions under a fixed stride.
+	receiveFanoutCounters fanoutCounters
 	// partitionResolver, when non-nil, is the per-cluster resolver
 	// that maps (queue, partition) keys to operator-chosen Raft
 	// groups (built from --sqsFifoPartitionMap, see main.go). The
@@ -235,11 +221,8 @@ type SQSServer struct {
 	// Increment call sites use a nil-receiver-safe call so the
 	// metrics path costs nothing when unwired.
 	partitionObserver SQSPartitionObserver
-	// throttleObserver records configured per-queue throttle
-	// outcomes: rejected-request counters and remaining-token gauges.
-	// nil on non-monitored fixtures; observeThrottleDecision is
-	// nil-safe so the request path pays one branch when unwired.
-	throttleObserver SQSThrottleObserver
+	// throttleObservers captures the configured metrics and optional callbacks.
+	throttleObservers sqsThrottleObservers
 	// workers tracks the goroutines Run starts (retention reaper,
 	// throttle bucket sweep) so Stop can join them before returning.
 	workers sqsWorkers
@@ -278,6 +261,13 @@ type SQSThrottleObserver interface {
 	ObserveThrottleDecision(queue string, action string, tokensRemaining float64, throttled bool)
 	ForgetThrottleAction(queue string, action string)
 	SyncThrottleActions(queue string, enabledActions []string)
+}
+
+type sqsThrottleObservers struct {
+	base      SQSThrottleObserver
+	rejection sqsThrottleRejectionObserver
+	reset     sqsThrottleGaugeResetObserver
+	cutoff    sqsThrottleGaugeCutoffObserver
 }
 
 type sqsThrottleRejectionObserver interface {
@@ -360,7 +350,11 @@ func WithSQSPartitionObserver(o SQSPartitionObserver) SQSServerOption {
 // elastickv_sqs_throttle_tokens_remaining observer on the SQS
 // server. Pass nil (the default) on non-monitored fixtures.
 func WithSQSThrottleObserver(o SQSThrottleObserver) SQSServerOption {
-	return func(s *SQSServer) { s.throttleObserver = o }
+	observers := sqsThrottleObservers{base: o}
+	observers.rejection, _ = o.(sqsThrottleRejectionObserver)
+	observers.reset, _ = o.(sqsThrottleGaugeResetObserver)
+	observers.cutoff, _ = o.(sqsThrottleGaugeCutoffObserver)
+	return func(s *SQSServer) { s.throttleObservers = observers }
 }
 
 // observePartitionMessage is a nil-receiver-safe wrapper around
@@ -375,7 +369,7 @@ func (s *SQSServer) observePartitionMessage(queue string, partition uint32, acti
 }
 
 func (s *SQSServer) observeThrottleDecision(queue string, outcome chargeOutcome, observeTokens bool) {
-	if s == nil || s.throttleObserver == nil {
+	if s == nil || s.throttleObservers.base == nil {
 		return
 	}
 	if !outcome.bucketPresent && outcome.allowed {
@@ -383,14 +377,12 @@ func (s *SQSServer) observeThrottleDecision(queue string, outcome chargeOutcome,
 	}
 	action := sqsThrottleMetricAction(outcome.action)
 	if !observeTokens {
-		if !outcome.allowed {
-			if observer, ok := s.throttleObserver.(sqsThrottleRejectionObserver); ok {
-				observer.ObserveThrottleRejection(queue, action)
-			}
+		if !outcome.allowed && s.throttleObservers.rejection != nil {
+			s.throttleObservers.rejection.ObserveThrottleRejection(queue, action)
 		}
 		return
 	}
-	s.throttleObserver.ObserveThrottleDecision(
+	s.throttleObservers.base.ObserveThrottleDecision(
 		queue,
 		action,
 		outcome.tokensAfter,
@@ -399,32 +391,32 @@ func (s *SQSServer) observeThrottleDecision(queue string, outcome chargeOutcome,
 }
 
 func (s *SQSServer) observeThrottleConfig(queue string, throttle *sqsQueueThrottle) {
-	if s == nil || s.throttleObserver == nil {
+	if s == nil || s.throttleObservers.base == nil {
 		return
 	}
-	s.throttleObserver.SyncThrottleActions(queue, enabledThrottleMetricActions(throttle))
+	s.throttleObservers.base.SyncThrottleActions(queue, enabledThrottleMetricActions(throttle))
 }
 
 func (s *SQSServer) observeThrottleConfigChange(queue string, throttle *sqsQueueThrottle, resetActions []string, resetCutoff uint64) {
-	if s == nil || s.throttleObserver == nil {
+	if s == nil || s.throttleObservers.base == nil {
 		return
 	}
-	s.throttleObserver.SyncThrottleActions(queue, enabledThrottleMetricActions(throttle))
+	s.throttleObservers.base.SyncThrottleActions(queue, enabledThrottleMetricActions(throttle))
 	for _, action := range resetActions {
-		if observer, ok := s.throttleObserver.(sqsThrottleGaugeResetObserver); ok {
+		if observer := s.throttleObservers.reset; observer != nil {
 			observer.ForgetThrottleActionBefore(queue, action, resetCutoff)
 			continue
 		}
-		s.throttleObserver.ForgetThrottleAction(queue, action)
+		s.throttleObservers.base.ForgetThrottleAction(queue, action)
 	}
 }
 
 func (s *SQSServer) observeThrottleDelete(queue string, resetCutoff uint64) {
-	if s == nil || s.throttleObserver == nil {
+	if s == nil || s.throttleObservers.base == nil {
 		return
 	}
-	observer, ok := s.throttleObserver.(sqsThrottleGaugeResetObserver)
-	if !ok {
+	observer := s.throttleObservers.reset
+	if observer == nil {
 		s.observeThrottleConfig(queue, nil)
 		return
 	}
@@ -434,14 +426,10 @@ func (s *SQSServer) observeThrottleDelete(queue string, resetCutoff uint64) {
 }
 
 func (s *SQSServer) throttleGaugeSnapshotCutoff() uint64 {
-	if s == nil || s.throttleObserver == nil {
+	if s == nil || s.throttleObservers.cutoff == nil {
 		return 0
 	}
-	observer, ok := s.throttleObserver.(sqsThrottleGaugeCutoffObserver)
-	if !ok {
-		return 0
-	}
-	return observer.ThrottleGaugeSnapshotCutoff()
+	return s.throttleObservers.cutoff.ThrottleGaugeSnapshotCutoff()
 }
 
 func (s *SQSServer) beginThrottleReset(queue string) uint64 {

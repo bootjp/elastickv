@@ -91,7 +91,7 @@ func targetStagedReadinessWriteError(err error) any {
 }
 
 func (f *kvFSM) preserveMigrationTrackerMinimum(ctx context.Context, state store.TargetStagedReadinessState) (store.TargetStagedReadinessState, error) {
-	reader, ok := f.store.(store.MigrationTargetReadinessReader)
+	reader, ok := f.migrationReadinessReader()
 	if !ok {
 		return state, nil
 	}
@@ -162,8 +162,14 @@ func (f *kvFSM) recordMigrationWrite(ctx context.Context, muts []*pb.Mutation, c
 	return nil
 }
 
-func (f *kvFSM) migrationReadinessStore() (store.MigrationTargetReadinessReader, store.MigrationTargetReadinessWriter, bool) {
+// Callers decide whether the current store must support readiness reads.
+func (f *kvFSM) migrationReadinessReader() (store.MigrationTargetReadinessReader, bool) {
 	reader, ok := f.store.(store.MigrationTargetReadinessReader)
+	return reader, ok
+}
+
+func (f *kvFSM) migrationReadinessStore() (store.MigrationTargetReadinessReader, store.MigrationTargetReadinessWriter, bool) {
+	reader, ok := f.migrationReadinessReader()
 	if !ok {
 		return nil, nil, false
 	}

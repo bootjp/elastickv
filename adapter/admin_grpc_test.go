@@ -1137,3 +1137,52 @@ func TestCollectLiveMembersHonoursCtxCancel(t *testing.T) {
 		t.Fatalf("expected empty results on early cancel, got addrByID=%v order=%v", r.addrByID, r.order)
 	}
 }
+
+func TestLeaderVersionCacheConcurrentReservation(t *testing.T) {
+	s := &AdminServer{leaderVersionCacheTTL: time.Second}
+	now := time.Unix(123, 0)
+	const workers = 32
+	start := make(chan struct{})
+	winners := make(chan versionCacheEntry, workers)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			<-start
+			if _, reservation, ok := s.reserveLeaderVersionProbe("peer", now); ok {
+				winners <- reservation
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(winners)
+	require.Len(t, winners, 1)
+	first := <-winners
+	s.versionCache.complete("peer", first, versionCacheEntry{fetchedAt: now})
+	deadline := now.Add(time.Second)
+	version, found := s.cachedLeaderVersion("peer", deadline)
+	require.True(t, found)
+	require.Empty(t, version)
+	_, _, reserved := s.reserveLeaderVersionProbe("peer", deadline)
+	require.False(t, reserved)
+	_, found = s.cachedLeaderVersion("peer", deadline.Add(time.Nanosecond))
+	require.False(t, found)
+}
+
+func TestLeaderVersionCacheRejectsReplacedReservation(t *testing.T) {
+	s := &AdminServer{leaderVersionCacheTTL: time.Second}
+	now := time.Unix(123, 0)
+	_, first, ok := s.reserveLeaderVersionProbe("peer", now)
+	require.True(t, ok)
+	_, ok = s.cachedLeaderVersion("peer", now.Add(2*time.Second))
+	require.False(t, ok)
+	// Even a repeated timestamp must not allow a late completion to win.
+	_, second, ok := s.reserveLeaderVersionProbe("peer", now)
+	require.True(t, ok)
+	require.NotEqual(t, first.probeID, second.probeID)
+	s.versionCache.complete("peer", first, versionCacheEntry{version: "stale", fetchedAt: now})
+	s.versionCache.complete("peer", second, versionCacheEntry{version: "current", fetchedAt: now})
+	version, ok := s.cachedLeaderVersion("peer", now)
+	require.True(t, ok)
+	require.Equal(t, "current", version)
+}

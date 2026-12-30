@@ -136,7 +136,7 @@ func inspectWALGeneration(ctx context.Context, image *baselineWALImage, snapshot
 	if err := validateInventoryMarker(image, snapshot); err != nil {
 		return nil, err
 	}
-	hash, _, err := boundaryFromWALImage(ctx, image, meta.GetIndex(), meta.GetTerm(), base, mvccWALCommittedHash{})
+	hash, _, err := boundaryFromWALImage(ctx, image, meta.GetIndex(), meta.GetTerm(), base, mvccWALCommittedHash{}, nil)
 	if err != nil {
 		return nil, err
 	}

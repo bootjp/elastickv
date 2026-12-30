@@ -213,14 +213,22 @@ func checkMVCCLateVoterAddressUpdate(t *testing.T, async bool, boundary, crashDi
 
 func checkLateAddressQuorum(t *testing.T, leader, follower *Engine) {
 	t.Helper()
+	checkAddressRouteQuorum(t, t.Context(), leader, follower, "quorum after delayed update")
+}
+
+func checkAddressRouteQuorum(t *testing.T, ctx context.Context, leader, follower *Engine, value string) {
+	t.Helper()
+	require.NotEqual(t, leader.nodeID, follower.nodeID, "verify application on a distinct follower")
 	data, err := proto.Marshal(&pb.RaftCommand{Requests: []*pb.Request{{Ts: 3,
-		Mutations: []*pb.Mutation{{Op: pb.Op_PUT, Key: []byte("key"), Value: []byte("quorum after delayed update")}},
+		Mutations: []*pb.Mutation{{Op: pb.Op_PUT, Key: []byte("key"), Value: []byte(value)}},
 	}}})
 	require.NoError(t, err)
-	proposalCtx, cancelProposal := context.WithTimeout(t.Context(), 3*time.Second)
+	proposalCtx, cancelProposal := context.WithTimeout(ctx, 3*time.Second)
 	defer cancelProposal()
-	result, err := leader.Propose(proposalCtx, data)
+	result, err := proposeAfterStorageAdmission(proposalCtx, leader, data)
 	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Positive(t, result.CommitIndex)
 	require.Eventually(t, func() bool { return follower.AppliedIndex() >= result.CommitIndex }, 5*time.Second, 10*time.Millisecond)
 }
 

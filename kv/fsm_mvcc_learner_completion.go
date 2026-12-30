@@ -77,7 +77,7 @@ func (f *kvFSM) PreflightMVCCLearnerCompletion(ctx context.Context, proof raften
 	if err := f.VerifyMVCCLearnerCompletion(ctx, proof); err != nil {
 		return err
 	}
-	metadata, ok := f.store.(store.RaftControlMetadataStore)
+	metadata, ok := f.raftControlMetadata()
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}
@@ -122,12 +122,11 @@ func (f *kvFSM) applyMVCCLearnerCompletion(ctx context.Context, raw []byte) any 
 	if err := f.VerifyMVCCLearnerCompletion(ctx, proof); err != nil {
 		return err
 	}
-	metadata, ok := f.store.(store.RaftControlMetadataStore)
-	applier, indexed := f.store.(store.RaftEntryApplier)
-	if !ok || !indexed {
+	metadata, ok := f.learnerApplyStore()
+	if !ok {
 		return haltErr(errors.WithStack(store.ErrNotSupported))
 	}
-	if err := applier.ApplyRaftEntry(ctx, f.pendingApplyIdx, func(ctx context.Context) error {
+	if err := metadata.ApplyRaftEntry(ctx, f.pendingApplyIdx, func(ctx context.Context) error {
 		return f.stageMVCCLearnerCompletion(ctx, metadata, proof)
 	}); err != nil {
 		if errors.Is(err, ErrMVCCLearnerCompletion) {

@@ -19,7 +19,7 @@ func inspectBootstrapNativeInput(ctx context.Context, request BootstrapBaselineC
 		return errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, ownership.Close()) }()
-	options, err := bootstrapOfflineOptionsWithContext(ctx, request, expected, manifest, ownership)
+	options, err := BootstrapOfflineOptions(ctx, request, expected, manifest, ownership)
 	if err != nil {
 		return err
 	}
@@ -37,11 +37,9 @@ func inspectBootstrapNativeInput(ctx context.Context, request BootstrapBaselineC
 	return errors.WithStack(raftbootstrap.VerifyBaselineProbe(raftbootstrap.BaselineProbe{BaselineContext: expected, Evidence: evidence}, expected))
 }
 
-func BootstrapOfflineOptions(request BootstrapBaselineCLIRequest, expected raftbootstrap.BaselineContext, manifest raftbootstrap.BaselineManifest, ownership io.Closer) (etcd.OfflineBaselineOptions, error) {
-	return bootstrapOfflineOptionsWithContext(context.Background(), request, expected, manifest, ownership)
-}
-
-func bootstrapOfflineOptionsWithContext(ctx context.Context, request BootstrapBaselineCLIRequest, expected raftbootstrap.BaselineContext, manifest raftbootstrap.BaselineManifest, ownership io.Closer) (etcd.OfflineBaselineOptions, error) {
+// BootstrapOfflineOptions builds the verifier and migration callbacks for an
+// offline member. The caller retains ownership of the data directory.
+func BootstrapOfflineOptions(ctx context.Context, request BootstrapBaselineCLIRequest, expected raftbootstrap.BaselineContext, manifest raftbootstrap.BaselineManifest, ownership io.Closer) (etcd.OfflineBaselineOptions, error) {
 	prepared, err := BootstrapLocalPreparation(request.MemberID, manifest)
 	if err != nil {
 		return etcd.OfflineBaselineOptions{}, err
@@ -99,7 +97,7 @@ func ExecuteBootstrapMigration(ctx context.Context, request BootstrapBaselineCLI
 		return result, errors.WithStack(err)
 	}
 	defer func() { err = errors.Join(err, ownership.Close()) }()
-	options, err := bootstrapOfflineOptionsWithContext(ctx, request, expected, manifest, ownership)
+	options, err := BootstrapOfflineOptions(ctx, request, expected, manifest, ownership)
 	if err != nil {
 		return result, err
 	}

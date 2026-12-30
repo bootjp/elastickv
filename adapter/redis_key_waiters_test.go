@@ -105,32 +105,32 @@ func TestKeyWaiterRegistry_SignalFullPreservesQueuedFullWake(t *testing.T) {
 	}
 }
 
-func TestKeyWaiterRegistry_ReleaseStopsFurtherSignals(t *testing.T) {
+func TestKeyWaiterRegistry_RepeatedReleasePreservesOtherWaiters(t *testing.T) {
 	t.Parallel()
 	reg := newKeyWaiterRegistry()
-	w, release := reg.Register([][]byte{[]byte("k")})
+	shared, private := []byte("shared"), []byte("private")
+	w, release := reg.Register([][]byte{shared, private})
+	peer, releasePeer := reg.Register([][]byte{shared})
 	release()
+	release()
+
+	reg.Signal(private)
+	if len(peer.C) != 0 {
+		t.Fatal("private key woke the shared-key waiter")
+	}
+	reg.Signal(shared)
+	testutil.Recv(t, peer.C, time.Second, "releasing a waiter removed its peer")
 	select {
 	case <-w.C:
+		t.Fatal("released waiter received a signal")
 	default:
 	}
-	reg.Signal([]byte("k"))
-	testutil.NoRecv(t, w.C, 20*time.Millisecond, "waiter received signal after release")
-}
 
-func TestKeyWaiterRegistry_ReleaseIsIdempotent(t *testing.T) {
-	t.Parallel()
-	reg := newKeyWaiterRegistry()
-	_, release := reg.Register([][]byte{[]byte("k")})
-	release()
-	release()
-	reg.Signal([]byte("k"))
-}
-
-func TestKeyWaiterRegistry_SignalWithNoWaiterIsNoOp(t *testing.T) {
-	t.Parallel()
-	reg := newKeyWaiterRegistry()
-	reg.Signal([]byte("nobody-here"))
+	releasePeer()
+	reg.Signal(shared)
+	if got := len(reg.waiters); got != 0 {
+		t.Fatalf("registry retained %d keys without waiters", got)
+	}
 }
 
 func TestKeyWaiterRegistry_NilRegistryIsNoOp(t *testing.T) {
@@ -191,7 +191,7 @@ func TestKeyWaiterRegistry_ConcurrentRegisterSignal(t *testing.T) {
 	reg := newKeyWaiterRegistry()
 	const goroutines = 64
 	const iterations = 100
-	var wokeOrTimedOut atomic.Int64
+	var wakes atomic.Int64
 
 	var start, done sync.WaitGroup
 	start.Add(1)
@@ -203,18 +203,22 @@ func TestKeyWaiterRegistry_ConcurrentRegisterSignal(t *testing.T) {
 			for j := 0; j < iterations; j++ {
 				w, release := reg.Register([][]byte{[]byte("hot")})
 				reg.Signal([]byte("hot"))
+				// Signal queues the wake before returning. No other goroutine
+				// receives from this waiter's channel.
 				select {
-				case <-w.C:
-				case <-time.After(50 * time.Millisecond):
+				case _, ok := <-w.C:
+					if ok {
+						wakes.Add(1)
+					}
+				default:
 				}
 				release()
-				wokeOrTimedOut.Add(1)
 			}
 		}()
 	}
 	start.Done()
 	done.Wait()
-	if got := wokeOrTimedOut.Load(); got != int64(goroutines*iterations) {
-		t.Fatalf("expected %d completions, got %d", goroutines*iterations, got)
+	if got := wakes.Load(); got != int64(goroutines*iterations) {
+		t.Fatalf("expected %d waiters to receive a signal, got %d", goroutines*iterations, got)
 	}
 }

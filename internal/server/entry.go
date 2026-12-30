@@ -17,8 +17,23 @@ func SetBuildVersion(v string) { adminBuildVersion = v }
 func MemoryPressureExit() bool { return memoryPressureExit.Load() }
 
 // RecordExplicitFlags notes which flags the operator set explicitly on fs
-// after it is parsed; key visualizer defaults depend on it.
-func (f *Flags) RecordExplicitFlags(fs *flag.FlagSet) { f.keyViz.RecordExplicit(fs) }
+// after it is parsed. Storage-only mode suppresses only implicit addresses.
+func (f *Flags) RecordExplicitFlags(fs *flag.FlagSet) {
+	f.keyViz.RecordExplicit(fs)
+	if !f.listeners.storageOnly {
+		return
+	}
+	var redis, dynamo string
+	fs.Visit(func(opt *flag.Flag) {
+		switch opt.Name {
+		case redisAddressFlag:
+			redis = f.listeners.redisAddress
+		case dynamoAddressFlag:
+			dynamo = f.listeners.dynamoAddress
+		}
+	})
+	f.listeners.redisAddress, f.listeners.dynamoAddress = redis, dynamo
+}
 
 // DispatchBootstrapOperator runs an `elastickv bootstrap ...` operator
 // command when args name one. handled is false for a normal server start.

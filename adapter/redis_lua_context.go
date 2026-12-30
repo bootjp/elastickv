@@ -191,11 +191,6 @@ const (
 	luaSparseListPopScanLimit = store.MaxDeltaScanLimit
 )
 
-type luaPhysicalLimitedScanStore interface {
-	ScanAtPhysicalLimit(ctx context.Context, start []byte, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*store.KVPair, bool, error)
-	ReverseScanAtPhysicalLimit(ctx context.Context, start []byte, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*store.KVPair, bool, error)
-}
-
 var errLuaStreamDeltaNeedsFullRewrite = errors.New("lua stream delta requires full rewrite")
 
 type luaExactScanFallbackDecider interface {
@@ -203,6 +198,7 @@ type luaExactScanFallbackDecider interface {
 }
 
 type luaRoutePinnedScanStore interface {
+	store.MVCCStore
 	ScanAtWithReadFence(ctx context.Context, start []byte, end []byte, limit int, ts uint64, reverse bool, groupID uint64, readRouteVersion uint64, routeStart []byte, routeEnd []byte) ([]*store.KVPair, error)
 }
 
@@ -2735,20 +2731,22 @@ func luaListBoundaryItemFromKVs(key []byte, meta store.ListMeta, kvs []*store.KV
 }
 
 func (c *luaScriptContext) scanAtPhysicalLimit(startKey, endKey []byte, scanLimit int) ([]*store.KVPair, bool, error) {
-	if scanner, ok := c.server.store.(luaPhysicalLimitedScanStore); ok {
-		kvs, limitReached, err := requestScanPhysicalAt(c.ctx, scanner, startKey, endKey, scanLimit, scanLimit, c.startTS, false)
+	st := c.server.store
+	if _, ok := store.AsPhysicalLimitScanner(st); ok {
+		kvs, limitReached, err := requestScanPhysicalAt(c.ctx, st, startKey, endKey, scanLimit, scanLimit, c.startTS, false)
 		return kvs, limitReached, errors.WithStack(err)
 	}
-	kvs, err := requestScanAt(c.ctx, c.server.store, startKey, endKey, scanLimit, c.startTS)
+	kvs, err := requestScanAt(c.ctx, st, startKey, endKey, scanLimit, c.startTS)
 	return kvs, false, errors.WithStack(err)
 }
 
 func (c *luaScriptContext) reverseScanAtPhysicalLimit(startKey, endKey []byte, scanLimit int) ([]*store.KVPair, bool, error) {
-	if scanner, ok := c.server.store.(luaPhysicalLimitedScanStore); ok {
-		kvs, limitReached, err := requestScanPhysicalAt(c.ctx, scanner, startKey, endKey, scanLimit, scanLimit, c.startTS, true)
+	st := c.server.store
+	if _, ok := store.AsPhysicalLimitScanner(st); ok {
+		kvs, limitReached, err := requestScanPhysicalAt(c.ctx, st, startKey, endKey, scanLimit, scanLimit, c.startTS, true)
 		return kvs, limitReached, errors.WithStack(err)
 	}
-	kvs, err := requestReverseScanAt(c.ctx, c.server.store, startKey, endKey, scanLimit, c.startTS)
+	kvs, err := requestReverseScanAt(c.ctx, st, startKey, endKey, scanLimit, c.startTS)
 	return kvs, false, errors.WithStack(err)
 }
 

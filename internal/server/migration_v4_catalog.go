@@ -14,6 +14,23 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
+func v4CatalogMetadata(st store.MVCCStore) (store.RaftControlMetadataStore, bool) {
+	meta, ok := st.(store.RaftControlMetadataStore)
+	return meta, ok
+}
+
+// A terminal proposal must read the term and propose on the same engine.
+type v4CatalogTerminalEngine interface {
+	raftengine.Engine
+	raftengine.TermFencedProposer
+}
+
+func v4CatalogTerminalOwner(runtime *clusterbootstrap.GroupRuntime) (v4CatalogTerminalEngine, store.RaftControlMetadataStore, bool) {
+	engine, ok := runtime.SnapshotEngine().(v4CatalogTerminalEngine)
+	meta, hasMeta := v4CatalogMetadata(runtime.Store)
+	return engine, meta, ok && hasMeta && runtime.BootstrapDomain != nil
+}
+
 // proposeV4CatalogReservation runs on the protected catalog owner. The
 // caller retains the intent until this operation is resolved from the catalog.
 func proposeV4CatalogReservation(ctx context.Context, runtime *clusterbootstrap.GroupRuntime, proposer raftengine.TermFencedProposer,
@@ -23,7 +40,7 @@ func proposeV4CatalogReservation(ctx context.Context, runtime *clusterbootstrap.
 	if engine == nil || runtime.BootstrapDomain == nil || !validV4ReservationProposal(intent, operation, job) {
 		return cut, errors.WithStack(distribution.ErrMigrationDecision)
 	}
-	st, ok := runtime.Store.(store.RaftControlMetadataStore)
+	st, ok := v4CatalogMetadata(runtime.Store)
 	if !ok {
 		return cut, errors.WithStack(store.ErrNotSupported)
 	}
@@ -157,10 +174,8 @@ func proposeV4CatalogCommit(ctx context.Context, runtime *clusterbootstrap.Group
 	operation raftbootstrap.OperationID,
 ) (distribution.MigrationDecision, error) {
 	var decision distribution.MigrationDecision
-	engine := runtime.SnapshotEngine()
-	proposer, ok := engine.(raftengine.TermFencedProposer)
-	meta, hasMeta := runtime.Store.(store.RaftControlMetadataStore)
-	if !ok || !hasMeta || runtime.BootstrapDomain == nil || intent.Commit == nil || operation == (raftbootstrap.OperationID{}) {
+	engine, meta, ok := v4CatalogTerminalOwner(runtime)
+	if !ok || intent.Commit == nil || operation == (raftbootstrap.OperationID{}) {
 		return decision, errors.WithStack(distribution.ErrMigrationDecision)
 	}
 	owned, op, err := runtime.BootstrapDomain.Admission.Begin(ctx, raftadmission.Catalog)
@@ -168,7 +183,7 @@ func proposeV4CatalogCommit(ctx context.Context, runtime *clusterbootstrap.Group
 		return decision, errors.WithStack(err)
 	}
 	defer op.CancelAndJoin()
-	if err := applyV4CatalogTerminal(owned, engine, proposer, meta, intent, operation); err != nil {
+	if err := applyV4CatalogTerminal(owned, engine, meta, intent, operation); err != nil {
 		return decision, err
 	}
 	decision, err = readV4CatalogCommit(owned, runtime.Store, intent.Commit.Source.Cut.JobID)
@@ -187,10 +202,8 @@ func proposeV4CatalogAbort(ctx context.Context, runtime *clusterbootstrap.GroupR
 	operation raftbootstrap.OperationID,
 ) (distribution.MigrationAbort, error) {
 	var empty distribution.MigrationAbort
-	engine := runtime.SnapshotEngine()
-	proposer, ok := engine.(raftengine.TermFencedProposer)
-	meta, hasMeta := runtime.Store.(store.RaftControlMetadataStore)
-	if !ok || !hasMeta || runtime.BootstrapDomain == nil || intent.AbortJobID == 0 || operation == (raftbootstrap.OperationID{}) {
+	engine, meta, ok := v4CatalogTerminalOwner(runtime)
+	if !ok || intent.AbortJobID == 0 || operation == (raftbootstrap.OperationID{}) {
 		return empty, errors.WithStack(distribution.ErrMigrationDecision)
 	}
 	owned, op, err := runtime.BootstrapDomain.Admission.Begin(ctx, raftadmission.Catalog)
@@ -198,7 +211,7 @@ func proposeV4CatalogAbort(ctx context.Context, runtime *clusterbootstrap.GroupR
 		return empty, errors.WithStack(err)
 	}
 	defer op.CancelAndJoin()
-	if err := applyV4CatalogTerminal(owned, engine, proposer, meta, intent, operation); err != nil {
+	if err := applyV4CatalogTerminal(owned, engine, meta, intent, operation); err != nil {
 		return empty, err
 	}
 	decision, err := readV4CatalogAbort(owned, runtime.Store, intent.AbortJobID)
@@ -229,7 +242,7 @@ func readV4CatalogCommit(ctx context.Context, st store.MVCCStore, job uint64) (d
 	return *committed, nil
 }
 
-func applyV4CatalogTerminal(ctx context.Context, engine raftengine.Engine, proposer raftengine.TermFencedProposer,
+func applyV4CatalogTerminal(ctx context.Context, engine v4CatalogTerminalEngine,
 	meta store.RaftControlMetadataStore, intent kv.MigrationV4CatalogCommand, operation raftbootstrap.OperationID,
 ) error {
 	term, err := v4CatalogReadTerm(ctx, engine)
@@ -253,5 +266,5 @@ func applyV4CatalogTerminal(ctx context.Context, engine raftengine.Engine, propo
 		return errors.WithStack(err)
 	}
 	cmd := raftbootstrap.GuardedCommand{Kind: raftbootstrap.ControlGuardedCatalog, Witness: witness, OperationID: operation, Inner: inner}
-	return applyV4CatalogIntent(ctx, proposer, term, cmd)
+	return applyV4CatalogIntent(ctx, engine, term, cmd)
 }

@@ -60,6 +60,7 @@ type pipelineTask struct {
 	receipts         []normalApplyReceipt // written by apply actor, read after completion
 	startup          bool
 	startupMigration bool
+	diskOwner        *engineStoragePipeline
 	diskSequence     uint64
 	diskFence        uint64
 	configDisk       *pipelineConfigurationRequest
@@ -76,10 +77,11 @@ type pipelineTask struct {
 // atomic-Ready debt contract, nor a bound on durable MemoryStorage or FSM memory.
 // Only the owner accesses the ledger, deferred queues and lifecycle counters.
 type engineStoragePipeline struct {
-	persist etcdstorage.Storage
-	disk    *storageWorker
-	apply   *storageWorker
-	ledger  *asyncUnstableLedger
+	observeApply func(float64)
+	persist      etcdstorage.Storage
+	disk         *storageWorker
+	apply        *storageWorker
+	ledger       *asyncUnstableLedger
 	// The owner advances this after publishing a native configuration image.
 	// Queued apply inputs compare it without reading RawNode from the actor.
 	configurationEpoch atomic.Uint64
@@ -105,6 +107,8 @@ type engineStoragePipeline struct {
 	diskDeferred, applyDeferred       []*pipelineTask
 	diskOutstanding, applyOutstanding int
 	diskIssued, diskRetired           uint64
+	diskReceived                      uint64 // includes failed work drained during shutdown
+	readPreferred                     bool
 	configurationDiskFence            uint64
 	shutdownCommit                    uint64
 	applyCursor                       uint64 // durable FSM frontier, apply actor only
@@ -297,6 +301,10 @@ func (e *Engine) reservePipelineIngress(message raftpb.Message, budget *storageW
 func (p *engineStoragePipeline) firstFailure(err error) error {
 	p.failureMu.Lock()
 	defer p.failureMu.Unlock()
+	return p.firstFailureLocked(err)
+}
+
+func (p *engineStoragePipeline) firstFailureLocked(err error) error {
 	if p.failure == nil && err != nil {
 		p.failure = err
 	}
@@ -480,10 +488,16 @@ func (e *Engine) handlePipelineReadStates(states []etcdraft.ReadState) {
 			if owned := e.storagePipeline.readOwnership[id]; owned != nil {
 				owned.ready, owned.pendingCommit = true, false
 			}
-			if req, found := e.pendingRead(id); found {
+			// Do not reinsert a request removed by concurrent cancellation.
+			e.pending.Lock()
+			if req, found := e.pendingReads[id]; found {
+				if req.target == 0 {
+					e.observeReadIndex(&req)
+				}
 				req.target, req.waitApplied = state.Index, true
-				e.storePendingRead(req)
+				e.pendingReads[id] = req
 			}
+			e.pending.Unlock()
 		}
 	}
 }
@@ -557,8 +571,7 @@ func (p *engineStoragePipeline) queuePipelineAppendWork(task *pipelineTask, work
 	}
 	work.token, work.retainedBytes = task, size
 	task.work = work
-	p.diskIssued++
-	task.diskSequence = p.diskIssued
+	p.issueDiskTask(task)
 	// A follower can inherit a membership change and win leadership before
 	// its disk actor publishes the append. Fence that interval as well.
 	for _, entry := range task.message.GetEntries() {
@@ -581,7 +594,7 @@ func (e *Engine) queuePipelineApply(message *raftpb.Message) error {
 	}
 	detachPipelineMessage(message)
 	task := &pipelineTask{permit: permit, message: message, inputs: make([]normalApplyInput, len(message.Entries)), diskFence: p.diskIssued}
-	task.configEnv = pipelineConfigurationEnvironment{fsm: e.fsm, dataDir: e.dataDir, fsmSnapDir: e.fsmSnapDir, maxWALFiles: e.maxWALFiles}
+	task.configEnv = pipelineConfigurationEnvironment{fsm: e.fsm, groupID: e.groupID, dataDir: e.dataDir, fsmSnapDir: e.fsmSnapDir, maxWALFiles: e.maxWALFiles}
 	for i, entry := range message.Entries {
 		task.inputs[i] = e.prepareNormalApply(*entry, false)
 	}
@@ -636,7 +649,12 @@ func (p *engineStoragePipeline) applyPipelineNormalEntry(task *pipelineTask, inp
 	if err := p.refreshPipelineNormalConfiguration(task, input, refreshed); err != nil {
 		return err
 	}
-	receipt := executeNormalApply(*input)
+	var receipt normalApplyReceipt
+	if p.observeApply == nil {
+		receipt = executeNormalApply(*input)
+	} else {
+		receipt = executeObservedNormalApply(input, p.observeApply)
+	}
 	if receipt.err != nil {
 		return receipt.err
 	}
@@ -645,6 +663,12 @@ func (p *engineStoragePipeline) applyPipelineNormalEntry(task *pipelineTask, inp
 		p.applyCursor = input.index
 	}
 	return nil
+}
+
+func executeObservedNormalApply(input *normalApplyInput, observe func(float64)) normalApplyReceipt {
+	started := time.Now()
+	defer func() { observe(time.Since(started).Seconds()) }()
+	return executeNormalApply(*input)
 }
 
 type pipelineNormalConfiguration struct {
@@ -707,14 +731,28 @@ func (task *pipelineTask) retire() {
 func (e *Engine) completePipelineDisk(completion storageWorkCompletion) error {
 	p := e.storagePipeline
 	task, ok := completion.token.(*pipelineTask)
+	if !ok || task == nil || task.diskOwner != p || task.diskSequence == 0 || task.diskSequence != p.diskReceived+1 || task.diskSequence > p.diskIssued {
+		// Rejected receipts may alias another owner or a snapshot-held task.
+		// Leave both permits and the task to their legitimate owner.
+		return p.firstFailure(errors.Wrap(errInvalidStorageWork, "unexpected WAL verification completion"))
+	}
+	// Drain every genuine completion, even after the verified fence freezes.
+	p.diskReceived = task.diskSequence
+	completion.err = p.retireDiskFence(task.diskSequence, completion.err)
+	return e.finishPipelineDisk(completion)
+}
+
+// Snapshot-held receipts have already passed first-delivery checks.
+func (e *Engine) finishPipelineDisk(completion storageWorkCompletion) error {
+	task, ok := completion.token.(*pipelineTask)
 	if !ok || task == nil {
 		return errors.WithStack(errInvalidStorageWork)
 	}
+	p := e.storagePipeline
 	if task.normalization != nil {
 		defer completion.Release()
 		defer task.retire()
 		p.diskOutstanding--
-		p.diskRetired = maxUint64(p.diskRetired, task.diskSequence)
 		return e.completePipelineNormalization(task.normalization, completion.err)
 	}
 	if task.snapshotPlan != nil {
@@ -723,13 +761,11 @@ func (e *Engine) completePipelineDisk(completion storageWorkCompletion) error {
 	}
 	if p.receiving != nil && task.configDisk == nil && completion.err == nil {
 		p.heldSnapshotDisk = append(p.heldSnapshotDisk, completion)
-		p.diskRetired = maxUint64(p.diskRetired, task.diskSequence)
 		return nil
 	}
 	defer completion.Release()
 	defer task.retire()
 	p.diskOutstanding--
-	p.diskRetired = maxUint64(p.diskRetired, task.diskSequence)
 	return e.publishPipelineAppend(task, completion.err)
 }
 
@@ -1028,7 +1064,9 @@ func (e *Engine) runStoragePipeline() {
 		p.updateAdmission()
 		if !p.quiescing {
 			e.refreshStatus()
-			e.resolveReadyReads()
+			if p.firstFailure(nil) == nil {
+				e.resolveReadyReads()
+			}
 			e.handlePipelineAdmin()
 		}
 		if err := e.selectPipelineEvent(ticker.C, &completions); err != nil {
@@ -1196,6 +1234,13 @@ func (e *Engine) pipelineInputs(tick <-chan time.Time) pipelineInputStreams {
 
 func (e *Engine) selectPipelineEvent(tick <-chan time.Time, completions *pipelineCompletionStreams) error {
 	inputs := e.pipelineInputs(tick)
+	if e.preferVerificationRead(inputs.read) {
+		return nil
+	}
+	return e.waitPipelineEvent(inputs, completions)
+}
+
+func (e *Engine) waitPipelineEvent(inputs pipelineInputStreams, completions *pipelineCompletionStreams) error {
 	select {
 	case <-inputs.close:
 		e.beginPipelineShutdown(nil)

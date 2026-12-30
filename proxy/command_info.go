@@ -9,6 +9,18 @@ const (
 	keyAndFlagsPairWidth        = 2
 )
 
+// beginCommandArray writes the array header or the complete scalar fallback.
+// Callers that need to validate the whole array must do so before emitting it.
+func beginCommandArray(w respWriter, value any) ([]any, bool) {
+	values, ok := value.([]any)
+	if !ok {
+		writeRedisValue(w, value)
+		return nil, false
+	}
+	w.WriteArray(len(values))
+	return values, true
+}
+
 // COMMAND INFO uses RESP2 simple strings for command flags, ACL categories,
 // tips and key-spec flags. go-redis decodes both string types as Go strings,
 // so the parsed proxy restores these fields from the documented reply shape.
@@ -17,63 +29,36 @@ func writeCommandInfoResponse(w respWriter, resp any, err error) {
 		writeResponse(w, nil, err)
 		return
 	}
-	entries, ok := resp.([]any)
+	writeCommandEntries(w, resp, writeCommandInfoEntry)
+}
+
+func writeCommandEntries(w respWriter, value any, writeEntry func(respWriter, any)) {
+	entries, ok := beginCommandArray(w, value)
 	if !ok {
-		writeRedisValue(w, resp)
 		return
 	}
-	w.WriteArray(len(entries))
 	for _, entry := range entries {
-		writeCommandInfoEntry(w, entry)
+		writeEntry(w, entry)
 	}
 }
 
 func writeCommandInfoEntry(w respWriter, value any) {
-	entry, ok := value.([]any)
+	entry, ok := beginCommandArray(w, value)
 	if !ok {
-		writeRedisValue(w, value)
 		return
 	}
-	w.WriteArray(len(entry))
 	for i, field := range entry {
 		switch i {
 		case commandInfoFlagsIndex, commandInfoCategoriesIndex, commandInfoTipsIndex:
 			writeStatusStringArray(w, field)
 		case commandInfoKeySpecsIndex:
-			writeCommandKeySpecs(w, field)
+			// Each key specification uses the same nested flag pairs as COMMAND DOCS.
+			writeCommandEntries(w, field, writeCommandDocsValue)
 		case commandInfoSubcommandsIndex:
-			writeCommandInfoResponse(w, field, nil)
+			writeCommandEntries(w, field, writeCommandInfoEntry)
 		default:
 			writeRedisValue(w, field)
 		}
-	}
-}
-
-func writeCommandKeySpecs(w respWriter, value any) {
-	values, ok := value.([]any)
-	if !ok {
-		writeRedisValue(w, value)
-		return
-	}
-	w.WriteArray(len(values))
-	for _, item := range values {
-		writeCommandKeySpecValue(w, item)
-	}
-}
-
-func writeCommandKeySpecValue(w respWriter, value any) {
-	values, ok := value.([]any)
-	if !ok {
-		writeRedisValue(w, value)
-		return
-	}
-	w.WriteArray(len(values))
-	for i := 0; i < len(values); i++ {
-		if i%2 == 0 && i+1 < len(values) && writeCommandDocsFlagPair(w, values[i], values[i+1]) {
-			i++
-			continue
-		}
-		writeCommandKeySpecValue(w, values[i])
 	}
 }
 
@@ -82,41 +67,25 @@ func writeCommandGetKeysAndFlagsResponse(w respWriter, resp any, err error) {
 		writeResponse(w, nil, err)
 		return
 	}
-	entries, ok := resp.([]any)
-	if !ok {
-		writeRedisValue(w, resp)
+	writeCommandEntries(w, resp, writeKeyAndFlags)
+}
+
+func writeKeyAndFlags(w respWriter, entry any) {
+	pair, ok := entry.([]any)
+	if !ok || len(pair) != keyAndFlagsPairWidth {
+		writeRedisValue(w, entry)
 		return
 	}
-	w.WriteArray(len(entries))
-	for _, entry := range entries {
-		pair, ok := entry.([]any)
-		if !ok || len(pair) != keyAndFlagsPairWidth {
-			writeRedisValue(w, entry)
-			continue
-		}
-		w.WriteArray(keyAndFlagsPairWidth)
-		writeRedisValue(w, pair[0])
-		writeStatusStringArray(w, pair[1])
-	}
+	w.WriteArray(keyAndFlagsPairWidth)
+	writeRedisValue(w, pair[0])
+	writeStatusStringArray(w, pair[1])
 }
 
 func writeStatusStringArray(w respWriter, value any) {
-	values, ok := value.([]any)
+	items, ok := commandStatusStrings(value)
 	if !ok {
 		writeRedisValue(w, value)
 		return
 	}
-	strings := make([]string, len(values))
-	for i, item := range values {
-		itemString, ok := item.(string)
-		if !ok {
-			writeRedisValue(w, value)
-			return
-		}
-		strings[i] = itemString
-	}
-	w.WriteArray(len(values))
-	for _, item := range strings {
-		w.WriteString(item)
-	}
+	writeCommandStatuses(w, items)
 }

@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"testing"
 
-	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -16,22 +15,7 @@ func TestOwnershipPartitionSnapshotFormatsAndReopen(t *testing.T) {
 	t.Parallel()
 	for _, format := range []string{"mvcc", "native", "encrypted-native"} {
 		t.Run(format, func(t *testing.T) {
-			var source MVCCStore
-			var options []PebbleStoreOption
-			switch format {
-			case "mvcc":
-				source = NewMVCCStore()
-			case "native", "sst":
-				var err error
-				source, err = NewPebbleStore(t.TempDir())
-				require.NoError(t, err)
-				t.Cleanup(func() { require.NoError(t, source.Close()) })
-			default:
-				fixture := newEncryptedStoreFixture(t, 7)
-				source = fixture.mvcc
-
-				options = []PebbleStoreOption{WithEncryption(fixture.cipher, encryption.NewDeterministicNonceFactory(0xABCD, 2), func() (uint32, bool) { return fixture.keyID, true })}
-			}
+			source, options := snapshotSourceForFormat(t, format)
 			_, tx := partitionFixture(t, source)
 			require.NoError(t, partitionStore(t, source).ApplyMigrationOwnershipPartition(t.Context(), tx, 10))
 			require.NoError(t, source.PutAt(t.Context(), []byte("user"), []byte("payload"), 20, 0))

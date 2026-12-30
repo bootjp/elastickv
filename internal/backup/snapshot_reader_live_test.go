@@ -99,16 +99,7 @@ func TestReadSnapshotPreservesLegacyVersionAtFormerMarkerKey(t *testing.T) {
 }
 
 func TestReadSnapshotSkipsValidatedRebaseMarker(t *testing.T) {
-	for _, sst := range []bool{false} {
-		t.Run(map[bool]string{false: "native", true: "sst"}[sst], func(t *testing.T) {
-			assertReadSnapshotSkipsValidatedRebaseMarker(t, sst)
-		})
-	}
-}
-
-func assertReadSnapshotSkipsValidatedRebaseMarker(t *testing.T, sst bool) {
-	t.Helper()
-	payload := rebasedSnapshotForReader(t, sst)
+	payload := rebasedSnapshotForReader(t)
 	var got []SnapshotEntry
 	_, _, err := ReadSnapshotFile(bytes.NewReader(payload), func(_ SnapshotHeader, entry SnapshotEntry) error {
 		entry.UserKey = bytes.Clone(entry.UserKey)
@@ -124,7 +115,7 @@ func assertReadSnapshotSkipsValidatedRebaseMarker(t *testing.T, sst bool) {
 	}
 }
 
-func rebasedSnapshotForReader(t *testing.T, sst bool) []byte {
+func rebasedSnapshotForReader(t *testing.T) []byte {
 	t.Helper()
 	source := liveStoreSnapshot(t, "key", "value", 5, 3)
 	destination, err := store.NewPebbleStore(t.TempDir())
@@ -148,9 +139,7 @@ func rebasedSnapshotForReader(t *testing.T, sst bool) []byte {
 	if _, err := snapshot.WriteTo(&payload); err != nil {
 		t.Fatal(err)
 	}
-	if sst && !bytes.HasPrefix(payload.Bytes(), []byte("EKVSSTI1")) {
-		t.Fatalf("SST fixture fell back to native snapshot")
-	}
+	requirePebbleV2Snapshot(t, payload.Bytes())
 	return bytes.Clone(payload.Bytes())
 }
 
@@ -254,41 +243,37 @@ func TestIsPebbleOperationalKey_MatchesStore(t *testing.T) {
 
 func TestReadSnapshotRefusesToDropProtectedControlMetadata(t *testing.T) {
 	t.Parallel()
-	for _, sst := range []bool{false} {
-		t.Run(map[bool]string{false: "native", true: "sst"}[sst], func(t *testing.T) {
-			st, err := store.NewPebbleStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = st.Close() })
-			api, ok := st.(store.RaftControlMetadataStore)
-			if !ok {
-				t.Fatal("store lacks control metadata API")
-			}
-			applier, ok := st.(store.RaftEntryApplier)
-			if !ok {
-				t.Fatal("store lacks indexed entry API")
-			}
-			err = applier.ApplyRaftEntry(t.Context(), 7, func(ctx context.Context) error {
-				return api.StageRaftControlMetadata(ctx, []byte("P"), []byte("protected-policy"))
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			snapshot, err := st.Snapshot()
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer snapshot.Close()
-			var payload bytes.Buffer
-			if _, err := snapshot.WriteTo(&payload); err != nil {
-				t.Fatal(err)
-			}
-			_, _, err = ReadSnapshotFile(&payload, func(SnapshotHeader, SnapshotEntry) error { return nil })
-			if !errors.Is(err, ErrSnapshotProtectedControlMetadata) {
-				t.Fatalf("logical decoder silently discarded control rows: %v", err)
-			}
-		})
+	st, err := store.NewPebbleStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	api, ok := st.(store.RaftControlMetadataStore)
+	if !ok {
+		t.Fatal("store lacks control metadata API")
+	}
+	applier, ok := st.(store.RaftEntryApplier)
+	if !ok {
+		t.Fatal("store lacks indexed entry API")
+	}
+	err = applier.ApplyRaftEntry(t.Context(), 7, func(ctx context.Context) error {
+		return api.StageRaftControlMetadata(ctx, []byte("P"), []byte("protected-policy"))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := st.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+	var payload bytes.Buffer
+	if _, err := snapshot.WriteTo(&payload); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = ReadSnapshotFile(&payload, func(SnapshotHeader, SnapshotEntry) error { return nil })
+	if !errors.Is(err, ErrSnapshotProtectedControlMetadata) {
+		t.Fatalf("logical decoder silently discarded control rows: %v", err)
 	}
 }
 

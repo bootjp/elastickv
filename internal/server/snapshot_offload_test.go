@@ -7,6 +7,8 @@ import (
 
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	"github.com/bootjp/elastickv/internal/noderuntime"
+	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/raftengine/raftenginetest"
 	"github.com/bootjp/elastickv/internal/snapshotoffload"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
@@ -53,6 +55,18 @@ func TestSnapshotOffloadLeadershipFailsClosedOnAClosedEngine(t *testing.T) {
 	err := snapshotOffloadVerifyLeader(rt)(context.Background())
 	require.Error(t, err)
 	require.True(t, errors.Is(err, snapshotoffload.ErrInvalidOptions))
+}
+
+func TestSnapshotOffloadVerificationUsesCurrentEngine(t *testing.T) {
+	t.Parallel()
+	rt := &clusterbootstrap.GroupRuntime{GroupRuntime: &noderuntime.GroupRuntime{}}
+	verify := snapshotOffloadVerifyLeader(rt)
+	rt.Engine = &raftenginetest.StubEngine{StaticLeaderView: raftenginetest.StaticLeaderView{StateValue: raftengine.StateLeader}}
+	require.NoError(t, verify(t.Context()))
+	rt.Engine = &raftenginetest.StubEngine{StaticLeaderView: raftenginetest.StaticLeaderView{StateValue: raftengine.StateLeader, VerifyErr: raftengine.ErrNotLeader}}
+	require.ErrorIs(t, verify(t.Context()), raftengine.ErrNotLeader)
+	rt.Engine = nil
+	require.ErrorIs(t, verify(t.Context()), snapshotoffload.ErrInvalidOptions)
 }
 
 // TestRunbookRestorePathsMatchGroupDataDir keeps the operations

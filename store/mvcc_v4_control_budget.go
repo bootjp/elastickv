@@ -57,10 +57,6 @@ const v4ControlBudgetBytes = 2 * v4SequenceBytes
 const v4CertifiedBudget = uint64(1) << 63
 
 // A measured ledger cannot account for unrelated writes between pages.
-func v4AdmissionBudget(ctx context.Context, st RaftControlMetadataStore, allowMissing bool) (v4ControlBudget, error) {
-	return v4AdmissionBudgetWithCredit(ctx, st, allowMissing, 0)
-}
-
 func v4AdmissionBudgetWithCredit(ctx context.Context, st RaftControlMetadataStore, allowMissing bool, measuredCredit int64) (v4ControlBudget, error) {
 	budget, isolated, err := readV4IsolatedBudget(ctx, st)
 	if err != nil || isolated {

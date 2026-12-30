@@ -44,11 +44,10 @@ func partitionConfiguration(value []byte, err error) (uint64, error) {
 }
 
 func (s *mvccStore) partitionConfigurationLocked() (uint64, error) {
-	v, ok := s.entryTreeGet(MigrationConfigurationIndexKey())
+	versions, ok := s.entryTreeGet(MigrationConfigurationIndexKey())
 	if !ok {
 		return 0, nil
 	}
-	versions, _ := v.([]VersionedValue)
 	value, ok := visibleValue(versions, ^uint64(0))
 	if !ok {
 		return 0, nil

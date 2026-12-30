@@ -145,7 +145,7 @@ func (e *Engine) PendingMVCCLearnerInstall(ctx context.Context) (raftengine.Lear
 }
 
 func (e *Engine) durableLearnerInstall() raftengine.LearnerSnapshotCompletion {
-	native, ok := e.persist.(*nativeRaftStorage)
+	native, ok := nativeStorageFor(e.persist)
 	if !ok || native.mvccJournal == nil {
 		return raftengine.LearnerSnapshotCompletion{}
 	}

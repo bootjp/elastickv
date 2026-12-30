@@ -50,8 +50,8 @@ func (r GenerationReader) scope(ts uint64) (*raftEntryScope, error) {
 	if err := t.ctx.Err(); err != nil {
 		return nil, errors.WithStack(err)
 	}
-	sc, ok := v4IndexedScope(t.ctx, t.st).(*raftEntryScope)
-	if !ok {
+	sc := v4IndexedScope(t.ctx, t.st).pebble
+	if sc == nil {
 		return nil, ErrRaftControlScopeRequired
 	}
 	if ts < t.job.floor || readTSCompacted(ts, sc.store.effectiveMinRetainedTS()) {
@@ -98,7 +98,7 @@ func (r GenerationReader) readBaseHead(sc *raftEntryScope, key []byte, ts uint64
 	record, err := g.baseHead(sc, key, ts)
 	if r.checkRow {
 		err = g.checkBaseHead(key, ts, record, err, expected)
-		if err != nil && !errors.IsAny(err, ErrKeyNotFound, errProjectedGenerationAbsence) {
+		if err != nil && !errors.IsAny(err, ErrKeyNotFound, errProjectedGenerationAbsence, ErrReadBudgetExceeded) {
 			sc.store.generationVerification.invalidate()
 		}
 	}
@@ -159,11 +159,7 @@ func (g *MigrationGeneration) baseHead(sc *raftEntryScope, key []byte, ts uint64
 		return VersionedValue{}, errV4Stream
 	}
 	stamp := ^binary.BigEndian.Uint64(it.Key()[len(prefix):])
-	value, err := it.ValueAndErr()
-	if err != nil {
-		return VersionedValue{}, errors.WithStack(err)
-	}
-	plain, err := sc.store.decodeRaftControlValue(it.Key(), value)
+	plain, err := sc.store.controlValueAt(it, ReadBudgetFromContext(g.transfer.ctx))
 	if err != nil {
 		return VersionedValue{}, err
 	}
@@ -222,6 +218,10 @@ func (r GenerationReader) liveHeadAbove(sc *raftEntryScope, key []byte, ts, floo
 }
 
 func (r GenerationReader) decodeLive(s *pebbleStore, it *pebble.Iterator, stamp uint64, key []byte) (VersionedValue, error) {
+	budget := ReadBudgetFromContext(r.generation.transfer.ctx)
+	if err := budget.reserveStoredValue(it); err != nil {
+		return VersionedValue{}, err
+	}
 	raw, err := it.ValueAndErr()
 	if err != nil {
 		return VersionedValue{}, errors.WithStack(err)
@@ -238,7 +238,7 @@ func (r GenerationReader) decodeLive(s *pebbleStore, it *pebble.Iterator, stamp 
 	if sv.Tombstone {
 		return record, nil
 	}
-	payload, err := finishAuthenticatedValue(plain, flag)
+	payload, err := finishValueWithinBudget(plain, flag, budget)
 	if err != nil {
 		return VersionedValue{}, err
 	}
@@ -422,14 +422,14 @@ func (r GenerationReader) baseRows(sc *raftEntryScope, scan pebbleScanOptions) (
 	var candidate generationScanCandidate
 	first, events, err := g.firstScanPage(scan)
 	if err != nil {
-		sc.store.generationVerification.invalidate()
+		sc.store.generationVerification.invalidateOnReadError(err)
 		return nil, err
 	}
 	for n := first; n < g.pages; n++ {
 		if events == nil {
 			events, err = g.scanEvents(n, scan.reverse)
 			if err != nil {
-				sc.store.generationVerification.invalidate()
+				sc.store.generationVerification.invalidateOnReadError(err)
 				return nil, err
 			}
 		}

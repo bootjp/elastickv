@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"math"
 	"os"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -92,67 +94,151 @@ func TestPebbleStore_LastCommitTSPersistedAcrossRestart(t *testing.T) {
 	require.Equal(t, uint64(42), reopened.LastCommitTS())
 }
 
+func TestPebbleStore_LastCommitTSAheadOfPoints(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := openSSTSnapshotTestStore(t, t.TempDir())
+	// A one-tick increase carries into the upper word. Comparing only
+	// the low word would replace the newer marker with the older point.
+	const marker = uint64(0x018d_1235_0000_0000)
+	const point = marker - 1
+	require.NoError(t, st.PutAt(ctx, []byte("k"), []byte("value"), point, 0))
+	// An empty prefix deletion advances the marker without adding a version.
+	require.NoError(t, st.DeletePrefixAt(ctx, []byte("absent/"), nil, marker))
+	maxPoint, err := st.findMaxDataCommitTS()
+	require.NoError(t, err)
+	require.Equal(t, point, maxPoint)
+	key := st.keys.meta(metaLastCommitTSBytes)
+	requireStoredLastCommitTS(t, st.db, key, marker)
+	require.NoError(t, st.Close())
+
+	reopened := openSSTSnapshotTestStore(t, st.dir)
+	require.Equal(t, marker, reopened.LastCommitTS())
+	requireStoredLastCommitTS(t, reopened.db, key, marker)
+}
+
+func requireStoredLastCommitTS(t *testing.T, db *pebble.DB, key []byte, want uint64) {
+	t.Helper()
+	value, closer, err := db.Get(key)
+	require.NoError(t, err)
+	got := bytes.Clone(value)
+	require.NoError(t, closer.Close())
+	require.Equal(t, binary.LittleEndian.AppendUint64(nil, want), got)
+}
+
+func TestPebbleStore_LastCommitTSRepairSurvivesCrash(t *testing.T) {
+	t.Parallel()
+	// The recovery write must be durable regardless of the Raft apply mode.
+	t.Run("sync", func(t *testing.T) { checkRepairAfterCrash(t, pebble.Sync) })
+	t.Run("nosync", func(t *testing.T) { checkRepairAfterCrash(t, pebble.NoSync) })
+}
+
+func checkRepairAfterCrash(t *testing.T, raftOpts *pebble.WriteOptions) {
+	t.Helper()
+	fs := vfs.NewCrashableMem()
+	db, err := pebble.Open("db", &pebble.Options{FS: fs})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	s := &pebbleStore{db: db, keys: pebbleMemComparableKeys, fsmApplyWriteOpts: raftOpts}
+	key := s.keys.meta(metaLastCommitTSBytes)
+	// A repaired HLC must retain both the high physical bits and the logical counter.
+	const want, stale = uint64(1_700_000_000_000<<16 | 0x1235), uint64(5)
+	value := encodeValue([]byte("v"), false, 0, 0)
+	require.NoError(t, db.Set(s.keys.point([]byte("k"), want), value, pebble.Sync))
+	require.NoError(t, writePebbleUint64(db, key, stale, pebble.Sync))
+	requireStoredLastCommitTS(t, db, key, stale)
+
+	got, err := s.findMaxCommitTS()
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+
+	// Drop unsynced writes before Close can flush them. Reopen Pebble
+	// directly so another repair cannot hide a stale persisted marker.
+	crashed := fs.CrashClone(vfs.CrashCloneCfg{})
+	recovered, err := pebble.Open("db", &pebble.Options{FS: crashed, ReadOnly: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, recovered.Close()) })
+	requireStoredLastCommitTS(t, recovered, key, want)
+}
+
+// Corrupt the tagged v2 marker the open path actually reads. Check its stored
+// value before and after recovery so an in-memory repair alone cannot pass.
+func reopenWithStaleLastCommitTS(t *testing.T, s *pebbleStore) *pebbleStore {
+	t.Helper()
+	const stale = uint64(5)
+	want := s.LastCommitTS()
+	require.Greater(t, want, stale)
+	key := s.keys.meta(metaLastCommitTSBytes)
+	requireStoredLastCommitTS(t, s.db, key, want)
+	require.NoError(t, writePebbleUint64(s.db, key, stale, pebble.Sync))
+	requireStoredLastCommitTS(t, s.db, key, stale)
+	require.NoError(t, s.Close())
+
+	reopened := openSSTSnapshotTestStore(t, s.dir)
+	requireStoredLastCommitTS(t, reopened.db, key, want)
+	require.Equal(t, want, reopened.LastCommitTS())
+	return reopened
+}
+
+func reopenWithStaleLastCommitTSAndRegistry(t *testing.T, s *pebbleStore) *pebbleStore {
+	t.Helper()
+	reg, err := WriterRegistryFor(s)
+	require.NoError(t, err)
+	row := encryption.RegistryValue{
+		FullNodeID:          0x1234_5678_9abc_def0,
+		FirstSeenLocalEpoch: 1,
+		LastSeenLocalEpoch:  2,
+	}
+	key := encryption.RegistryKey(0xfeedbeef, encryption.NodeID16(row.FullNodeID))
+	value := encryption.EncodeRegistryValue(row)
+	require.NoError(t, reg.SetRegistryRow(key, value))
+
+	reopened := reopenWithStaleLastCommitTS(t, s)
+	reg, err = WriterRegistryFor(reopened)
+	require.NoError(t, err)
+	got, present, err := reg.GetRegistryRow(key)
+	require.NoError(t, err)
+	require.True(t, present)
+	require.Equal(t, value, got)
+	return reopened
+}
+
 func TestPebbleStore_RebuildsStaleLastCommitTSOnOpen(t *testing.T) {
 	t.Parallel()
-	dir, err := os.MkdirTemp("", "pebble-last-ts-rebuild-test")
-	require.NoError(t, err)
-	defer os.RemoveAll(dir)
+	ctx := t.Context()
+	ps := openSSTSnapshotTestStore(t, t.TempDir())
+	// The maximum is neither endpoint of the ordered key range.
+	require.NoError(t, ps.PutAt(ctx, []byte("a"), []byte("v6"), 6, 0))
+	require.NoError(t, ps.PutAt(ctx, []byte("z"), []byte("v7"), 7, 0))
+	require.NoError(t, ps.PutAt(ctx, []byte("k"), []byte("v8"), 8, 0))
+	// The newest point has a lower low word than the stale marker (5).
+	const latest = uint64(0x0191_4607_0000_0001)
+	require.NoError(t, ps.PutAt(ctx, []byte("k"), []byte("latest"), latest, 0))
+	require.Equal(t, latest, ps.LastCommitTS())
+	reopened := reopenWithStaleLastCommitTS(t, ps)
 
-	ctx := context.Background()
-	s, err := NewPebbleStore(dir)
+	// Check an adjacent logical tick and a start before the low word wrapped.
+	mutations := []*KVPairMutation{{Op: OpTypePut, Key: []byte("k"), Value: []byte("new")}}
+	for _, start := range []uint64{latest - 1, latest - 2} {
+		err := reopened.ApplyMutations(ctx, mutations, nil, start, latest+1)
+		require.ErrorIs(t, err, ErrWriteConflict, "start=%#x", start)
+		require.Equal(t, latest, reopened.LastCommitTS())
+		val, err := reopened.GetAt(ctx, []byte("k"), latest+1)
+		require.NoError(t, err)
+		require.Equal(t, []byte("latest"), val)
+	}
+	require.NoError(t, reopened.ApplyMutations(ctx, mutations, nil, latest, latest+1))
+	val, err := reopened.GetAt(ctx, []byte("k"), latest+1)
 	require.NoError(t, err)
-	ps, ok := s.(*pebbleStore)
-	require.True(t, ok)
-	require.NoError(t, ps.PutAt(ctx, []byte("k"), []byte("v50"), 50, 0))
-	require.Equal(t, uint64(50), ps.LastCommitTS())
-	require.NoError(t, writePebbleUint64(ps.db, metaLastCommitTSBytes, 5, pebble.Sync))
-	require.NoError(t, ps.Close())
-
-	reopened, err := NewPebbleStore(dir)
-	require.NoError(t, err)
-	defer reopened.Close()
-	require.Equal(t, uint64(50), reopened.LastCommitTS())
-
-	err = reopened.ApplyMutations(ctx, []*KVPairMutation{
-		{Op: OpTypePut, Key: []byte("k"), Value: []byte("new")},
-	}, nil, 10, 60)
-	require.ErrorIs(t, err, ErrWriteConflict)
-
-	val, err := reopened.GetAt(ctx, []byte("k"), 55)
-	require.NoError(t, err)
-	require.Equal(t, []byte("v50"), val)
+	require.Equal(t, []byte("new"), val)
 }
 
 func TestPebbleStore_RebuildLastCommitTSIgnoresWriterRegistryRows(t *testing.T) {
 	t.Parallel()
-	dir, err := os.MkdirTemp("", "pebble-last-ts-registry-test")
-	require.NoError(t, err)
-	defer os.RemoveAll(dir)
-
-	ctx := context.Background()
-	s, err := NewPebbleStore(dir)
-	require.NoError(t, err)
-	ps, ok := s.(*pebbleStore)
-	require.True(t, ok)
+	ctx := t.Context()
+	ps := openSSTSnapshotTestStore(t, t.TempDir())
 	require.NoError(t, ps.PutAt(ctx, []byte("k"), []byte("v50"), 50, 0))
-
-	reg, err := WriterRegistryFor(ps)
-	require.NoError(t, err)
-	registryKey := encryption.RegistryKey(0xfeedbeef, 0xcafe)
-	_, decodedRegistryTS := decodeKeyView(registryKey)
-	require.Greater(t, decodedRegistryTS, uint64(50))
-	require.NoError(t, reg.SetRegistryRow(registryKey, encryption.EncodeRegistryValue(encryption.RegistryValue{
-		FullNodeID:          0x1234_5678_9abc_def0,
-		FirstSeenLocalEpoch: 1,
-		LastSeenLocalEpoch:  2,
-	})))
-
-	require.NoError(t, writePebbleUint64(ps.db, metaLastCommitTSBytes, 5, pebble.Sync))
-	require.NoError(t, ps.Close())
-
-	reopened, err := NewPebbleStore(dir)
-	require.NoError(t, err)
-	defer reopened.Close()
+	reopened := reopenWithStaleLastCommitTSAndRegistry(t, ps)
 	require.Equal(t, uint64(50), reopened.LastCommitTS())
 
 	kvs, err := reopened.ScanAt(ctx, nil, nil, 10, reopened.LastCommitTS())
@@ -164,54 +250,38 @@ func TestPebbleStore_RebuildLastCommitTSIgnoresWriterRegistryRows(t *testing.T) 
 
 func TestPebbleStore_UserKeyWithWriterRegistryPrefixRemainsMVCCData(t *testing.T) {
 	t.Parallel()
-	dir, err := os.MkdirTemp("", "pebble-registry-prefix-user-key-test")
-	require.NoError(t, err)
-	defer os.RemoveAll(dir)
+	for _, tc := range []struct {
+		name string
+		key  []byte
+	}{
+		{"prefix", append(bytes.Clone(encryption.WriterRegistryPrefix), "tenant-visible-key"...)},
+		// The logical key equals the registry row. Only the physical tag separates them.
+		{"registry key", encryption.RegistryKey(0xfeedbeef, 0xdef0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			userKey := tc.key
+			ctx := t.Context()
+			ps := openSSTSnapshotTestStore(t, t.TempDir())
+			require.NoError(t, ps.PutAt(ctx, userKey, []byte("visible"), 100, 0))
+			reopened := reopenWithStaleLastCommitTSAndRegistry(t, ps)
+			require.Equal(t, uint64(100), reopened.LastCommitTS())
+			got, err := reopened.GetAt(ctx, userKey, reopened.LastCommitTS())
+			require.NoError(t, err)
+			require.Equal(t, []byte("visible"), got)
 
-	ctx := context.Background()
-	s, err := NewPebbleStore(dir)
-	require.NoError(t, err)
-	ps, ok := s.(*pebbleStore)
-	require.True(t, ok)
+			kvs, err := reopened.ScanAt(ctx, nil, nil, 10, reopened.LastCommitTS())
+			require.NoError(t, err)
+			require.Len(t, kvs, 1)
+			require.Equal(t, userKey, kvs[0].Key)
+			require.Equal(t, []byte("visible"), kvs[0].Value)
 
-	userKey := append([]byte(nil), encryption.WriterRegistryPrefix...)
-	userKey = append(userKey, []byte("tenant-visible-key")...)
-	require.NoError(t, ps.PutAt(ctx, userKey, []byte("visible"), 100, 0))
-
-	reg, err := WriterRegistryFor(ps)
-	require.NoError(t, err)
-	registryKey := encryption.RegistryKey(0xfeedbeef, 0xcafe)
-	_, decodedRegistryTS := decodeKeyView(registryKey)
-	require.Greater(t, decodedRegistryTS, uint64(100))
-	require.NoError(t, reg.SetRegistryRow(registryKey, encryption.EncodeRegistryValue(encryption.RegistryValue{
-		FullNodeID:          0x1234_5678_9abc_def0,
-		FirstSeenLocalEpoch: 1,
-		LastSeenLocalEpoch:  2,
-	})))
-
-	require.NoError(t, writePebbleUint64(ps.db, metaLastCommitTSBytes, 5, pebble.Sync))
-	require.NoError(t, ps.Close())
-
-	reopenedStore, err := NewPebbleStore(dir)
-	require.NoError(t, err)
-	reopened, ok := reopenedStore.(*pebbleStore)
-	require.True(t, ok)
-	defer reopened.Close()
-
-	require.Equal(t, uint64(100), reopened.LastCommitTS())
-	got, err := reopened.GetAt(ctx, userKey, reopened.LastCommitTS())
-	require.NoError(t, err)
-	require.Equal(t, []byte("visible"), got)
-
-	kvs, err := reopened.ScanAt(ctx, nil, nil, 10, reopened.LastCommitTS())
-	require.NoError(t, err)
-	require.Len(t, kvs, 1)
-	require.Equal(t, userKey, kvs[0].Key)
-
-	reverse, err := reopened.ReverseScanAt(ctx, nil, nil, 10, reopened.LastCommitTS())
-	require.NoError(t, err)
-	require.Len(t, reverse, 1)
-	require.Equal(t, userKey, reverse[0].Key)
+			reverse, err := reopened.ReverseScanAt(ctx, nil, nil, 10, reopened.LastCommitTS())
+			require.NoError(t, err)
+			require.Len(t, reverse, 1)
+			require.Equal(t, userKey, reverse[0].Key)
+			require.Equal(t, []byte("visible"), reverse[0].Value)
+		})
+	}
 }
 
 func TestPebbleStore_GetAtBatch(t *testing.T) {

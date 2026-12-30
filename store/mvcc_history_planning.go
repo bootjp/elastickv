@@ -146,7 +146,7 @@ func (s *pebbleStore) walkHistoryKey(ctx context.Context, it *pebble.Iterator, k
 			break
 		}
 		bounds.scanned += versionExportSize(key, len(it.Value()))
-		row, err := s.decodeExportedPebbleVersion(it, key, ts, 0)
+		row, err := s.decodeExportedPebbleVersion(it, key, ts, 0, nil)
 		if err != nil {
 			return false, err
 		}
