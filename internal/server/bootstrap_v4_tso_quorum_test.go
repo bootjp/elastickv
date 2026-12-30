@@ -18,6 +18,7 @@ import (
 	"github.com/bootjp/elastickv/internal/noderuntime"
 	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/internal/raftadmission"
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/raftengine/raftenginetest"
 	"github.com/bootjp/elastickv/internal/testutil"
@@ -99,16 +100,21 @@ func newV4DedicatedTSOPeers(base, modeFile string, identities []*multiEnablement
 	return peers
 }
 
+func v4TSOGenerationReader(t *testing.T, domain *clusterbootstrap.BootstrapDomain) func() uint64 {
+	t.Helper()
+	owner := domain.Owners[noderuntime.DedicatedTSORaftGroupID]
+	require.NotNil(t, owner)
+	return func() uint64 {
+		group, _ := owner.GroupProjection(noderuntime.DedicatedTSORaftGroupID)
+		return group.Generation
+	}
+}
+
 func startV4DedicatedTSOPeer(t *testing.T, p *multiEnablementProcess, tso *v4DedicatedTSOPeer, local *kv.ShardGroup, shards map[uint64]*kv.ShardGroup) {
 	t.Helper()
 	runtime := tso.runtime
 	tso.shards = shards
-	owner := runtime.BootstrapDomain.Owners[noderuntime.DedicatedTSORaftGroupID]
-	require.NotNil(t, owner)
-	tso.sessionGeneration = func() uint64 {
-		group, _ := owner.GroupProjection(noderuntime.DedicatedTSORaftGroupID)
-		return group.Generation
-	}
+	tso.sessionGeneration = v4TSOGenerationReader(t, runtime.BootstrapDomain)
 	gate := &clusterbootstrap.StartupPublicKVGate{Domain: p.domain, BlockRuntime: func() bool { return !runtime.PublicReady() }}
 	gate.MarkReady()
 	auth := nodeauth.AdminGRPCInterceptors{Unary: []grpc.UnaryServerInterceptor{gate.UnaryInterceptor},
@@ -989,6 +995,38 @@ func checkV4LostProposal(t *testing.T, refusal error) {
 	}
 }
 
+// Exercise the same group-zero projection as the split. Only the RPC result
+// and timing of the local generation change are controlled by the test.
+func v4ReservationDomain(t *testing.T) (*clusterbootstrap.BootstrapDomain, func(uint64)) {
+	t.Helper()
+	const id = noderuntime.DedicatedTSORaftGroupID
+	node := peersession.Node{Cluster: raftbootstrap.UUID{1}, Member: 1, Address: "peer.test:9001", Key: raftbootstrap.Digest{1}}
+	versions := raftbootstrap.Versions{Entry: 1, Snapshot: 1, Session: 1}
+	owner, err := peersession.NewOwner(peersession.Config{
+		Local: node, Versions: versions,
+		Provisioned: []peersession.Provision{{Node: node, Groups: []uint64{id}}},
+	})
+	require.NoError(t, err)
+	t.Cleanup(owner.Close)
+	group := peersession.Group{
+		ID: id, Generation: 1, Minimum: versions, State: peersession.Intact, Stage: peersession.ControlReady,
+		Configuration: raftbootstrap.Configuration{
+			Index: 1, State: raftbootstrap.ConfState{Voters: []uint64{node.Member}},
+			Members: []raftbootstrap.Member{{ID: node.Member, Address: node.Address, PublicKeyDigest: node.Key}},
+		},
+	}
+	require.NoError(t, owner.UpdateGroup(group))
+	domain := &clusterbootstrap.BootstrapDomain{Owners: map[uint64]*peersession.Owner{id: owner}}
+	return domain, func(next uint64) {
+		if next == 0 {
+			owner.Close()
+		} else if next != group.Generation {
+			group.Generation = next
+			require.NoError(t, owner.UpdateGroup(group))
+		}
+	}
+}
+
 func TestV4ReservationSessionChange(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -1011,7 +1049,7 @@ func TestV4ReservationSessionChange(t *testing.T) {
 			for _, phaseD := range []bool{false, true} {
 				synctest.Test(t, func(t *testing.T) {
 					state := newV4ReservationState(t, phaseD)
-					generation := uint64(1)
+					domain, publish := v4ReservationDomain(t)
 					start := time.Now()
 					calls := 0
 					parent, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -1024,14 +1062,16 @@ func TestV4ReservationSessionChange(t *testing.T) {
 						require.True(t, ok)
 						require.Equal(t, deadline, until)
 						if calls <= len(tc.next) {
-							generation = tc.next[calls-1]
+							publish(tc.next[calls-1])
 							return true, errors.WithStack(tc.refusal)
 						}
 						applyV4ReservationEnd(t, state, 10)
 						return true, nil
 					})
-					caller.sessionGeneration = func() uint64 { return generation }
+					caller.sessionGeneration = v4TSOGenerationReader(t, domain)
+					require.Equal(t, uint64(1), caller.sessionGeneration())
 					_, err := requestV4DedicatedTimestamp(parent, caller, leader, phaseD)
+					require.Equal(t, tc.next[len(tc.next)-1], caller.sessionGeneration())
 					if tc.retry {
 						require.NoError(t, err)
 						require.Equal(t, len(tc.next)+1, calls)
@@ -1328,6 +1368,34 @@ func newV4ReservationPeers(t *testing.T, phaseD bool, state *kv.TSOStateMachine,
 	return caller, leader
 }
 
+// Begin before cutover, before Phase D or after activation. All three
+// timing probes use a single timestamp at 10 with a previous floor of 9.
+func newV4TimingState(t *testing.T, phaseD, active bool) *kv.TSOStateMachine {
+	t.Helper()
+	if active {
+		state := newV4ReservationState(t, true)
+		applyV4ReservationEnd(t, state, 9)
+		return state
+	}
+	state := kv.NewTSOStateMachine(kv.NewHLC())
+	applyV4ReservationEnd(t, state, 8)
+	if phaseD {
+		require.Nil(t, state.Apply([]byte("\x07TSOC\x01")))
+	}
+	return state
+}
+
+func issueV4TimedReservation(t *testing.T, state *kv.TSOStateMachine, phaseD bool) {
+	t.Helper()
+	if !phaseD {
+		require.Nil(t, state.Apply([]byte("\x07TSOC\x01")))
+	} else if !state.PhaseDActive() {
+		require.Nil(t, state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOP\x01"), 9)))
+		require.Nil(t, state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOD\x01"), 9)))
+	}
+	applyV4ReservationEnd(t, state, 10)
+}
+
 func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
 	inspection := func(stage string) error {
 		inner := status.FromContextError(context.DeadlineExceeded).Err()
@@ -1335,22 +1403,22 @@ func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
 		return status.Convert(errors.Wrap(errors.Wrap(group, stage), "reserve dedicated TSO window")).Err()
 	}
 	for _, tc := range []struct {
-		name       string
-		phaseD     bool
-		parent     time.Duration
-		budget     time.Duration
-		transient  error
-		inspection time.Duration
-		refusals   int
-		successAt  time.Duration
+		name           string
+		phaseD, active bool
+		parent         time.Duration
+		budget         time.Duration
+		transient      error
+		inspection     time.Duration
+		refusals       int
+		successAt      time.Duration
 	}{
-		{"cutover", false, time.Minute, 15 * time.Second, raftadmission.ErrClosed, time.Second, 2, 4 * time.Second},
-		{"peer session canceled", false, time.Minute, 15 * time.Second, status.Error(codes.Canceled, "leadership changed"), time.Second, 2, 4 * time.Second},
-		{"local session canceled", true, time.Minute, 46300 * time.Millisecond, context.Canceled, time.Second, 2, 4 * time.Second},
-		{"phase D", true, time.Minute, 46300 * time.Millisecond, inspection("check phase-D protocol"), 5 * time.Second, 2, 16 * time.Second},
-		{"phase D retry after 15 seconds", true, time.Minute, 46300 * time.Millisecond, inspection("check active phase-D protocol"), 5 * time.Second, 3, 16 * time.Second},
-		{"earlier parent", true, 3 * time.Second, 3 * time.Second, raftadmission.ErrStale, 500 * time.Millisecond, 2, 2 * time.Second},
-		{"earlier cutover parent", false, 3 * time.Second, 3 * time.Second, raftadmission.ErrClosed, 500 * time.Millisecond, 2, 2 * time.Second},
+		{"cutover", false, false, time.Minute, 15 * time.Second, raftadmission.ErrClosed, time.Second, 2, 4 * time.Second},
+		{"peer session canceled", false, false, time.Minute, 15 * time.Second, status.Error(codes.Canceled, "leadership changed"), time.Second, 2, 4 * time.Second},
+		{"local session canceled", true, true, time.Minute, 46300 * time.Millisecond, context.Canceled, time.Second, 2, 4 * time.Second},
+		{"phase D", true, false, time.Minute, 46300 * time.Millisecond, inspection("check phase-D protocol"), 5 * time.Second, 2, 16 * time.Second},
+		{"phase D retry after 15 seconds", true, true, time.Minute, 46300 * time.Millisecond, inspection("check active phase-D protocol"), 5 * time.Second, 3, 16 * time.Second},
+		{"earlier parent", true, true, 3 * time.Second, 3 * time.Second, raftadmission.ErrStale, 500 * time.Millisecond, 2, 2 * time.Second},
+		{"earlier cutover parent", false, false, 3 * time.Second, 3 * time.Second, raftadmission.ErrClosed, 500 * time.Millisecond, 2, 2 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1359,9 +1427,11 @@ func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
 				start := time.Now()
 				want := start.Add(tc.budget)
 				var attempts []context.Context
-				state := newV4ReservationState(t, tc.phaseD)
-				caller, leader := newV4ReservationPeers(t, tc.phaseD, state, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
+				state := newV4TimingState(t, tc.phaseD, tc.active)
+				caller, leader := newV4ReservationPeers(t, tc.phaseD, state, func(ctx context.Context, r *pb.GetTimestampResponse) (bool, error) {
 					require.NoError(t, ctx.Err())
+					require.Equal(t, tc.phaseD, state.CutoverActive())
+					require.Equal(t, tc.active, state.PhaseDActive())
 					end, ok := ctx.Deadline()
 					require.True(t, ok)
 					require.Equal(t, min(15*time.Second, time.Until(want)), time.Until(end))
@@ -1376,9 +1446,13 @@ func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
 						return true, errors.WithStack(tc.transient)
 					}
 					time.Sleep(time.Until(start.Add(tc.successAt)))
-					applyV4ReservationEnd(t, state, 10)
+					issueV4TimedReservation(t, state, tc.phaseD)
+					r.PreviousAllocationFloor = 9
 					return true, nil
 				})
+				if !tc.phaseD {
+					leader.cutoverFloor = 9
+				}
 				floor := reserveV4DedicatedTimestamp(t, parent, caller, leader, tc.phaseD)
 				require.Equal(t, tc.successAt, time.Since(start))
 				require.Len(t, attempts, tc.refusals+1)
@@ -2756,27 +2830,31 @@ func TestV4ReservationClampsFinalAttempt(t *testing.T) {
 		{"cut short by parent", 30 * time.Second, 30 * time.Second, []time.Duration{15 * time.Second, 14900 * time.Millisecond}},
 		{"full phase D window", time.Minute, 46300 * time.Millisecond, []time.Duration{15 * time.Second, 15 * time.Second, 15 * time.Second, time.Second}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				parent, cancel := context.WithTimeout(t.Context(), tc.parent)
-				defer cancel()
-				start := time.Now()
-				var calls int
-				floor, err := runV4ReservationProbe(t, parent, true, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
-					require.Less(t, calls, len(tc.remaining))
-					deadline, ok := ctx.Deadline()
-					require.True(t, ok)
-					require.Equal(t, tc.remaining[calls], time.Until(deadline))
-					calls++
-					<-ctx.Done()
-					return true, ctx.Err()
+		for _, active := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/active=%t", tc.name, active), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					parent, cancel := context.WithTimeout(t.Context(), tc.parent)
+					defer cancel()
+					start := time.Now()
+					var calls int
+					state := newV4TimingState(t, true, active)
+					floor, err := runV4ReservationWithState(t, parent, true, state, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
+						require.Equal(t, active, state.PhaseDActive())
+						require.Less(t, calls, len(tc.remaining))
+						deadline, ok := ctx.Deadline()
+						require.True(t, ok)
+						require.Equal(t, tc.remaining[calls], time.Until(deadline))
+						calls++
+						<-ctx.Done()
+						return true, ctx.Err()
+					})
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.Zero(t, floor)
+					require.Equal(t, tc.total, time.Since(start))
+					require.Equal(t, len(tc.remaining), calls)
 				})
-				require.ErrorIs(t, err, context.DeadlineExceeded)
-				require.Zero(t, floor)
-				require.Equal(t, tc.total, time.Since(start))
-				require.Equal(t, len(tc.remaining), calls)
 			})
-		})
+		}
 	}
 }
 
@@ -2789,37 +2867,40 @@ func TestV4DedicatedReservationBudget(t *testing.T) {
 		{"stall then slow success", 1},
 		{"two stalls then slow success", 2},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				state := newV4ReservationState(t, true)
-				var budgets []time.Duration
-				caller, owner := newV4ReservationPeers(t, true, state, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
-					deadline, ok := ctx.Deadline()
-					require.True(t, ok)
-					budgets = append(budgets, time.Until(deadline))
-					if len(budgets) <= tc.stalls {
-						<-ctx.Done()
-						return true, ctx.Err()
+		for _, active := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/active=%t", tc.name, active), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					state := newV4TimingState(t, true, active)
+					var budgets []time.Duration
+					caller, owner := newV4ReservationPeers(t, true, state, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
+						deadline, ok := ctx.Deadline()
+						require.True(t, ok)
+						require.Equal(t, active, state.PhaseDActive())
+						budgets = append(budgets, time.Until(deadline))
+						if len(budgets) <= tc.stalls {
+							<-ctx.Done()
+							return true, ctx.Err()
+						}
+						// Exercise the tail of the final budget, including backoff.
+						delay := 11 * time.Second
+						if tc.stalls == 2 {
+							delay = enablementE2EWait - 500*time.Millisecond
+						}
+						time.Sleep(delay)
+						require.NoError(t, ctx.Err())
+						issueV4TimedReservation(t, state, true)
+						return true, nil
+					})
+					start := time.Now()
+					require.Equal(t, uint64(9), reserveV4DedicatedTimestamp(t, t.Context(), caller, owner, true))
+					require.Len(t, budgets, tc.stalls+1)
+					for _, budget := range budgets {
+						require.Equal(t, 15*time.Second, budget)
 					}
-					// Exercise the tail of the final budget, including backoff.
-					delay := 11 * time.Second
-					if tc.stalls == 2 {
-						delay = enablementE2EWait - 500*time.Millisecond
-					}
-					time.Sleep(delay)
-					require.NoError(t, ctx.Err())
-					applyV4ReservationEnd(t, state, 10)
-					return true, nil
+					require.Less(t, time.Since(start), time.Duration(tc.stalls+1)*enablementE2EWait)
 				})
-				start := time.Now()
-				require.Equal(t, uint64(9), reserveV4DedicatedTimestamp(t, t.Context(), caller, owner, true))
-				require.Len(t, budgets, tc.stalls+1)
-				for _, budget := range budgets {
-					require.Equal(t, 15*time.Second, budget)
-				}
-				require.Less(t, time.Since(start), time.Duration(tc.stalls+1)*enablementE2EWait)
 			})
-		})
+		}
 	}
 }
 
