@@ -49,7 +49,7 @@ func InspectStoppedMVCC(ctx context.Context, root string) MVCCInventory {
 	report := MVCCInventory{Version: 1, Scope: "stopped_local_copy", Blockers: []string{},
 		ExternalChecks: []string{"fleet_and_stopped_replicas", "release_interval", "retained_artifacts", "external_exports", "protection_and_nonce_ledger", "restore_drill"}}
 	dir, err := filepath.Abs(root)
-	if root == "" || err != nil || filepath.Dir(dir) == dir {
+	if root == "" || err != nil || filepath.Dir(dir) == dir || !validInventoryTraversal(root) {
 		report.block("invalid_directory")
 		return report
 	}
@@ -71,6 +71,19 @@ func InspectStoppedMVCC(ctx context.Context, root string) MVCCInventory {
 		report.block("release_failed")
 	}
 	return report
+}
+
+// filepath.Abs removes "component/.." even if component is missing or a
+// symlink. Check each directory it would discard before using the result.
+func validInventoryTraversal(root string) bool {
+	start := 0
+	for part := range strings.SplitSeq(root, string(filepath.Separator)) {
+		if part == ".." && start > 0 && bootstrapOfflineCheckDirectory(root[:start]) != nil {
+			return false
+		}
+		start += len(part) + 1
+	}
+	return true
 }
 
 func (r *MVCCInventory) block(reason string) {
@@ -236,7 +249,8 @@ func pendingGroupPath(name string) string {
 		return "replay_stage"
 	case strings.HasPrefix(name, "fsm.db-") && name != "fsm.db-startup-replay.json":
 		return "fsm_stage"
-	case name == "mvcc-wal.prepare" || strings.HasPrefix(name, ".mvcc-"):
+	case name == "mvcc-wal.prepare", strings.HasPrefix(name, ".mvcc-"),
+		strings.HasPrefix(name, "mvcc-wal.prepare.tmp-"), strings.HasPrefix(name, "mvcc-wal.commit.tmp-"):
 		return "wal_or_snapshot"
 	default:
 		return ""

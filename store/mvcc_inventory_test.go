@@ -40,6 +40,41 @@ func TestMVCCInventoryFSM(t *testing.T) {
 	require.Equal(t, plain.FormatDigest, info.FormatDigest)
 }
 
+func TestMVCCInventoryHistoryCursor(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	for _, key := range []string{"private-key-a", "private-key-b"} {
+		require.NoError(t, st.PutAt(ctx, []byte(key), []byte("older"), 1, 0))
+		require.NoError(t, st.PutAt(ctx, []byte(key), []byte("anchor"), 2, 0))
+	}
+	hold := prepareTestHistoryHold(t, st)
+	hold.Floor = 2
+	_, err := st.ApplyMVCCHistoryHold(ctx, 13, hold, MVCCHistoryConfirm)
+	require.NoError(t, err)
+	opts := CleanupVersionsOptions{JobID: hold.Source.JobID, MaxVersions: 1, MaxBytes: 1024,
+		AcceptVersion: func(_, _ []byte) bool { return true }}
+	plan, err := st.PlanMVCCCleanup(ctx, opts, hold, nil)
+	require.NoError(t, err)
+	require.False(t, plan.Done)
+	require.NotEmpty(t, plan.Next)
+	opts.AppliedIndex = 14
+	_, err = st.ApplyMVCCCleanupPlan(ctx, opts, plan)
+	require.NoError(t, err)
+
+	info, err := InspectOfflineMVCC(ctx, st.dir, st.db, 14)
+	require.NoError(t, err)
+	require.NotNil(t, info.History)
+	require.True(t, info.History.Held)
+	require.True(t, info.History.HasCursor)
+	body, err := json.Marshal(info)
+	require.NoError(t, err)
+	cursor, err := json.Marshal(plan.Next)
+	require.NoError(t, err)
+	require.NotContains(t, string(body), string(cursor))
+	require.NotContains(t, string(body), "private-key")
+}
+
 func TestMVCCInventoryInvalidEvidence(t *testing.T) {
 	t.Parallel()
 	for _, name := range []string{"short", "overlong", "zero", "conflicting activation", "checkpoint"} {

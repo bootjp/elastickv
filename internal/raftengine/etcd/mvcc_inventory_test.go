@@ -200,3 +200,77 @@ func TestMVCCInventorySnapshotSelectionOrder(t *testing.T) {
 		})
 	}
 }
+
+func TestMVCCInventoryUnknownTransition(t *testing.T) {
+	image := newBaselineWALImage()
+	image.hardState.Commit = proto.Uint64(1)
+	data, err := proto.Marshal(&raftpb.ConfChangeV2{
+		Transition: raftpb.ConfChangeTransition(99).Enum(),
+		Context:    []byte("private membership context"),
+	})
+	require.NoError(t, err)
+	image.entries[1] = &raftpb.Entry{Index: proto.Uint64(1), Term: proto.Uint64(1), Type: raftpb.EntryConfChangeV2.Enum(), Data: data}
+	_, _, err = inventoryConfiguration(image, &raftpb.Snapshot{})
+	require.ErrorContains(t, err, "unknown configuration transition")
+	require.NotContains(t, err.Error(), "private membership context")
+}
+
+func TestMVCCInventorySnapshotWithCommittedChange(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		retained, conflict bool
+	}{
+		{"consistent", true, false},
+		{"contradictory", true, true},
+		{"compacted", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, _ := offlineBaselineFixture(t, tc.retained)
+			image, err := readActiveMVCCWAL(filepath.Join(o.DataDir, walDirName), "")
+			require.NoError(t, err)
+			snapshot, err := selectBaselineSnapshot(o.DataDir, image)
+			require.NoError(t, err)
+			if tc.conflict {
+				snapshot.Metadata.ConfState.Voters = []uint64{9}
+				image.snapshots[len(image.snapshots)-1].ConfState.Voters = []uint64{9}
+			}
+			data, err := proto.Marshal(&raftpb.ConfChange{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(8)})
+			require.NoError(t, err)
+			image.entries[4] = &raftpb.Entry{Index: proto.Uint64(4), Term: proto.Uint64(4), Type: raftpb.EntryConfChange.Enum(), Data: data}
+			image.hardState.Commit = proto.Uint64(4)
+			report, err := inspectWALGeneration(t.Context(), image, snapshot, [32]byte{})
+			if tc.conflict {
+				require.Error(t, err)
+				require.Nil(t, report)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []string{"7", "8"}, report.Voters)
+			require.Equal(t, uint64(4), report.ConfigurationIndex)
+		})
+	}
+}
+
+func TestMVCCInventoryRetainedTerms(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		first, second uint64
+	}{
+		{"regression within prefix", 4, 3},
+		{"ahead of snapshot", 3, 5},
+		{"ahead of HardState", 3, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, _ := offlineBaselineFixture(t, true)
+			image, err := readActiveMVCCWAL(filepath.Join(o.DataDir, walDirName), "")
+			require.NoError(t, err)
+			snapshot, err := selectBaselineSnapshot(o.DataDir, image)
+			require.NoError(t, err)
+			image.entries[1].Term = proto.Uint64(tc.first)
+			image.entries[2].Term = proto.Uint64(tc.second)
+			report, err := inspectWALGeneration(t.Context(), image, snapshot, [32]byte{})
+			require.Error(t, err)
+			require.Nil(t, report)
+		})
+	}
+}

@@ -165,6 +165,8 @@ func TestMVCCInventoryRejectsIncompleteEvidence(t *testing.T) {
 		{"fsm.db-learner-initial-abc", "pending_publication"},
 		{".mvcc-received-wal", "pending_publication"},
 		{"mvcc-wal.prepare", "pending_publication"},
+		{"mvcc-wal.prepare.tmp-123", "pending_publication"},
+		{"mvcc-wal.commit.tmp-456", "pending_publication"},
 		{"mvcc-wal.commit", "verify_external_receipt"},
 		{"encryption/keys.json.tmp", "pending_publication"},
 		{"encryption/keys.json", "verify_encryption"},
@@ -205,6 +207,26 @@ func TestMVCCInventoryRequiresMatchingComparer(t *testing.T) {
 	const declaration = "ELASTICKV-MVCC-FORMAT"
 	require.NoError(t, os.Rename(filepath.Join(dir, "v2", declaration), filepath.Join(path, declaration)))
 	require.Contains(t, inspectInventoryCopy(t, dir).Blockers, "fsm_unverified")
+}
+
+func TestMVCCInventoryParentTraversal(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	parent := filepath.Dir(dir)
+	child := filepath.Join(parent, "child")
+	require.NoError(t, os.Mkdir(child, 0o700))
+	link := filepath.Join(parent, "link")
+	target := filepath.Join(t.TempDir(), "target")
+	require.NoError(t, os.MkdirAll(filepath.Join(target, "sub"), 0o700))
+	require.NoError(t, os.Symlink(target, link))
+	// Preserve the component before ".." in the actual CLI argument.
+	suffix := "/../" + filepath.Base(dir)
+	for _, prefix := range []string{filepath.Join(parent, "missing"), link, link + "/.", link + "/sub/.."} {
+		report := InspectStoppedMVCC(t.Context(), prefix+suffix)
+		require.Contains(t, report.Blockers, "invalid_directory")
+		require.Nil(t, report.WAL)
+		require.Nil(t, report.FSM)
+	}
+	require.Empty(t, InspectStoppedMVCC(t.Context(), child+suffix).Blockers)
 }
 
 func TestMVCCInventoryRejectsUnsafeCopies(t *testing.T) {

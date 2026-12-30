@@ -51,31 +51,66 @@ func TestInventorySuccessOutput(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(raftbootstrap.MarkerLegacyFenced), 0o600))
 	st, err := store.NewPebbleStore(filepath.Join(dir, clusterbootstrap.BootstrapOfflineDataPath))
 	require.NoError(t, err)
-	require.NoError(t, testutil.RequireType[interface{ SetDurableAppliedIndex(uint64) error }](t, st).SetDurableAppliedIndex(1))
+	require.NoError(t, testutil.RequireType[interface{ SetDurableAppliedIndex(uint64) error }](t, st).SetDurableAppliedIndex(2))
 	require.NoError(t, st.Close())
-	change, err := proto.Marshal(&raftpb.ConfChange{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(7)})
-	require.NoError(t, err)
+
+	// The last learner is in the WAL but outside the committed configuration.
+	const term = 1<<53 + 1
+	var entries []*raftpb.Entry
+	for i, id := range []uint64{7, 8, 9} {
+		kind := raftpb.ConfChangeAddLearnerNode
+		if i == 0 {
+			kind = raftpb.ConfChangeAddNode
+		}
+		change, err := proto.Marshal(&raftpb.ConfChange{Type: kind.Enum(), NodeId: proto.Uint64(id)})
+		require.NoError(t, err)
+		entries = append(entries, &raftpb.Entry{Index: proto.Uint64(uint64(i + 1)), Term: proto.Uint64(term), Type: raftpb.EntryConfChange.Enum(), Data: change})
+	}
 	w, err := wal.Create(zap.NewNop(), filepath.Join(dir, "wal"), nil)
 	require.NoError(t, err)
-	require.NoError(t, w.Save(&raftpb.HardState{Term: proto.Uint64(1), Vote: proto.Uint64(7), Commit: proto.Uint64(1)}, []*raftpb.Entry{
-		{Index: proto.Uint64(1), Term: proto.Uint64(1), Type: raftpb.EntryConfChange.Enum(), Data: change},
-	}))
+	require.NoError(t, w.Save(&raftpb.HardState{Term: proto.Uint64(term), Vote: proto.Uint64(7), Commit: proto.Uint64(2)}, entries))
 	require.NoError(t, w.Close())
 
 	var out bytes.Buffer
 	require.Equal(t, 0, run(t.Context(), []string{"--raft-data-dir", dir}, &out))
-	var report clusterbootstrap.MVCCInventory
+	// Decode the wire contract independently of the producer's JSON tags.
+	var report struct {
+		Version        int      `json:"version"`
+		Scope          string   `json:"scope"`
+		Blockers       []string `json:"blockers"`
+		ExternalChecks []string `json:"external_checks"`
+		Files          struct {
+			Declared bool `json:"format_marker"`
+		} `json:"files"`
+		WAL struct {
+			Term               string   `json:"term"`
+			Commit             string   `json:"commit"`
+			LastIndex          string   `json:"last_index"`
+			SnapshotIndex      string   `json:"snapshot_index"`
+			SnapshotTerm       string   `json:"snapshot_term"`
+			ConfigurationIndex string   `json:"configuration_index"`
+			Voters             []string `json:"voters"`
+			Learners           []string `json:"learners"`
+		} `json:"raft"`
+		FSM struct {
+			AppliedIndex string    `json:"applied_index"`
+			History      *struct{} `json:"history"`
+		} `json:"fsm"`
+	}
 	require.NoError(t, json.Unmarshal(out.Bytes(), &report))
 	require.Equal(t, 1, report.Version)
 	require.Equal(t, "stopped_local_copy", report.Scope)
 	require.Empty(t, report.Blockers)
 	require.NotEmpty(t, report.ExternalChecks)
-	require.NotNil(t, report.Files)
 	require.True(t, report.Files.Declared)
-	require.NotNil(t, report.WAL)
-	require.Equal(t, uint64(1), report.WAL.Commit)
+	require.Equal(t, "9007199254740993", report.WAL.Term)
+	require.Equal(t, "2", report.WAL.Commit)
+	require.Equal(t, "3", report.WAL.LastIndex)
+	require.Equal(t, "0", report.WAL.SnapshotIndex)
+	require.Equal(t, "0", report.WAL.SnapshotTerm)
+	require.Equal(t, "2", report.WAL.ConfigurationIndex)
+	require.Equal(t, []string{"8"}, report.WAL.Learners)
 	require.Equal(t, []string{"7"}, report.WAL.Voters)
-	require.NotNil(t, report.FSM)
 	require.Equal(t, report.WAL.Commit, report.FSM.AppliedIndex)
 	require.NotNil(t, report.FSM.History)
 }

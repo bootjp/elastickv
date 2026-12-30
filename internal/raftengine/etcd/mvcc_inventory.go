@@ -202,6 +202,9 @@ func validateInventoryMarker(image *baselineWALImage, snapshot *raftpb.Snapshot)
 	if term == 0 || term > image.hardState.GetTerm() {
 		return errors.New("snapshot term outside hard state")
 	}
+	if err := validateInventoryPrefixTerms(image, index, term); err != nil {
+		return err
+	}
 	if entry := image.entries[index]; entry != nil && entry.GetTerm() != term {
 		return errors.New("snapshot term differs from retained entry")
 	}
@@ -213,6 +216,23 @@ func validateInventoryMarker(image *baselineWALImage, snapshot *raftpb.Snapshot)
 		}
 	}
 	return errors.New("snapshot marker missing")
+}
+
+func validateInventoryPrefixTerms(image *baselineWALImage, index, term uint64) error {
+	// The recovery boundary validates only the suffix. Check the surviving
+	// prefix in log order, after WAL overwrites have been resolved.
+	var previous uint64
+	for _, i := range image.entryIndexes {
+		if i > index {
+			break
+		}
+		current := image.entries[i].GetTerm()
+		if current == 0 || current < previous || current > term {
+			return errors.New("invalid retained WAL prefix term")
+		}
+		previous = current
+	}
+	return nil
 }
 
 func validateInventorySnapshotEvidence(marker *walpb.Snapshot, snapshot *raftpb.Snapshot) error {
@@ -232,25 +252,61 @@ func validateInventorySnapshotEvidence(marker *walpb.Snapshot, snapshot *raftpb.
 	return err
 }
 
+// EnterJoint panics on unknown transitions and formats the entire change.
+// Check the decoded enum before replaying either side of the snapshot.
+func validateInventoryTransitions(image *baselineWALImage) error {
+	for i, entry := range image.entries {
+		if i > image.hardState.GetCommit() || entry.GetType() != raftpb.EntryConfChangeV2 {
+			continue
+		}
+		change, err := baselineConfChange(entry)
+		if err != nil {
+			return err
+		}
+		switch change.GetTransition() {
+		case raftpb.ConfChangeTransitionAuto, raftpb.ConfChangeTransitionJointImplicit, raftpb.ConfChangeTransitionJointExplicit:
+		default:
+			return errors.New("unknown configuration transition")
+		}
+	}
+	return nil
+}
+
 // If the prefix was compacted and no committed change follows the
 // snapshot, its ConfState is still observable. Do not claim its index.
 // The stricter bootstrap check continues to require an independent epoch.
 func inventoryConfiguration(image *baselineWALImage, snapshot *raftpb.Snapshot) (*raftpb.ConfState, uint64, error) {
+	if err := validateInventoryTransitions(image); err != nil {
+		return nil, 0, err
+	}
 	meta := snapshot.GetMetadata()
-	if meta.GetIndex() == 0 || image.entries[1] != nil || image.genesis != nil || baselineTailChangesConfiguration(image, meta.GetIndex()) {
+	retained := image.entries[1] != nil || image.genesis != nil
+	tailChange := baselineTailChangesConfiguration(image, meta.GetIndex())
+	// Bootstrap can derive the epoch from the tail alone. Inventory must
+	// also check the snapshot against any complete retained history.
+	if meta.GetIndex() != 0 && retained && tailChange {
+		if _, err := baselineFullPrefixConfiguration(image, snapshot); err != nil {
+			return nil, 0, err
+		}
+	}
+	if meta.GetIndex() == 0 || retained || tailChange {
 		return baselineReplayedConfiguration(image, snapshot, BaselineStoreProof{})
 	}
-	state := meta.GetConfState()
+	state, err := inventorySnapshotMembership(image, meta.GetConfState())
+	return state, 0, err
+}
+
+func inventorySnapshotMembership(image *baselineWALImage, state *raftpb.ConfState) (*raftpb.ConfState, error) {
 	if state == nil {
-		return nil, 0, errors.New("missing snapshot membership")
+		return nil, errors.New("missing snapshot membership")
 	}
 	p := tracker.MakeProgressTracker(baselineTrackerInflight, 0)
 	config, progress, err := confchange.Restore(confchange.Changer{Tracker: p, LastIndex: image.lastIndex()}, state)
 	if err != nil {
-		return nil, 0, errors.WithStack(err)
+		return nil, errors.WithStack(err)
 	}
 	p.Config, p.Progress = config, progress
-	return p.ConfState(), 0, nil
+	return p.ConfState(), nil
 }
 
 func inventoryIDs(ids []uint64) []string {
