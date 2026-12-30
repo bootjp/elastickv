@@ -196,6 +196,23 @@ func checkDynamoReceiptRoute(t *testing.T, st store.MVCCStore, conf raftengine.N
 	}
 }
 
+func TestDynamoReceiptUncertifiedFollowerUsesLegacyWithoutReadFence(t *testing.T) {
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	engine := &receiptRouteEngine{role: raftengine.StateFollower}
+	group := &ShardGroup{Store: st, Engine: engine, leaderRead: func(context.Context) (leaseReadResult, error) {
+		t.Fatal("the legacy path must not wait for a second read fence")
+		return leaseReadResult{}, nil
+	}}
+	routes := distribution.NewEngine()
+	applyComposed1Snapshot(t, routes, 1, []distribution.RouteDescriptor{{RouteID: 3, GroupID: 7}})
+	shards := NewShardStore(routes, map[uint64]*ShardGroup{7: group})
+	key := []byte(DynamoItemPrefix + "t|1|a")
+	forward, err := shards.CanForwardDynamoTableReceipt(t.Context(), key)
+	require.NoError(t, err)
+	require.False(t, forward)
+}
+
 func TestDynamoReceiptFollowerSnapshotCut(t *testing.T) {
 	ctx := t.Context()
 	n := raftengine.NativeConfiguration{Index: 5, Voters: []uint64{7, 8, 9}}

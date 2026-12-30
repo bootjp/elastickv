@@ -278,9 +278,9 @@ func TestItemWriteDedup_SecondaryMismatchIsNotReceipt(t *testing.T) {
 	st := store.NewMVCCStore()
 	_, server := newDedupItemWriteServer(st, nil, true)
 	primary, secondary := []byte("item"), []byte("index")
-	require.NoError(t, st.PutAt(ctx, primary, []byte("ours"), 100, 0))
+	require.NoError(t, st.PutAt(ctx, primary, []byte("later"), 110, 0))
 	require.NoError(t, st.PutAt(ctx, secondary, []byte("other"), 100, 0))
-	req := &kv.OperationGroup[kv.OP]{TxnAttemptID: []byte("abcdefgh12345678"), StartTS: 12, Elems: []*kv.Elem[kv.OP]{
+	req := &kv.OperationGroup[kv.OP]{TxnAttemptID: []byte("abcdefgh12345678"), StartTS: 12, PrimaryKey: primary, Elems: []*kv.Elem[kv.OP]{
 		{Op: kv.Put, Key: primary, Value: []byte("ours")},
 		{Op: kv.Put, Key: secondary, Value: []byte("ours")},
 	}}

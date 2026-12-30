@@ -198,3 +198,21 @@ func TestDynamoReceiptGroupSelection(t *testing.T) {
 	_, err := dynamoReceiptOptionForGroup("0", "7", 7)
 	require.Error(t, err)
 }
+
+func TestDynamoReceiptStartupHonorsGroupSelection(t *testing.T) {
+	t.Setenv(dynamoReceiptEnv, "1")
+	t.Setenv(dynamoReceiptGroupsEnv, "7")
+	builder := shardGroupBuilder{}
+	for _, group := range []uint64{7, 8} {
+		dir := t.TempDir()
+		owner, err := etcdraftengine.AcquireRaftDirectoryOwnership(dir)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, owner.Close()) })
+		st, err := builder.openDataGroupFSMStore(dir, group, dataGroupMVCCStartup{owner: owner})
+		require.NoError(t, err)
+		require.NoError(t, st.Close())
+		required, err := raftbootstrap.DynamoReceiptFence(dir)
+		require.NoError(t, err)
+		require.Equal(t, group == 7, required, "group %d", group)
+	}
+}

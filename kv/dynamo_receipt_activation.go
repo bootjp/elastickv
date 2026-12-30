@@ -234,6 +234,12 @@ func (s *ShardStore) CanForwardDynamoTableReceipt(ctx context.Context, primary [
 	if g.Engine.State() != raftengine.StateFollower {
 		return false, nil
 	}
+	// A follower with no local marker can use the existing legacy path.
+	// A positive recovery decision still needs the owner fence.
+	present, err := g.hasDynamoTableReceiptMarker(ctx)
+	if err != nil || !present {
+		return false, err
+	}
 	if !s.fenceItemReceiptFormat(ctx, g, version) {
 		return false, ErrTxnAttemptInactive
 	}
