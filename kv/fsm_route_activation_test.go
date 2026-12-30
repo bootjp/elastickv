@@ -110,6 +110,7 @@ func TestRouteScopedApprovalBoundToDrainPublication(t *testing.T) {
 	require.Error(t, applier.ApplyRaftEntry(t.Context(), 17, publish))
 	checkRouteActivationReplay(t, f, st, conf, frame)
 	old := seedScopedOwnershipReturn(t, st)
+	checkDynamoReceiptRoute(t, st, conf)
 	require.NoError(t, st.Close())
 	st, err = store.NewPebbleStore(dir)
 	require.NoError(t, err)

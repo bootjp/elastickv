@@ -35,6 +35,10 @@ prefix starts with reserved opcode 0x06 which old FSMs halt on.
   Reject duplicate writes, malformed data, other phases, nested or
   unframed V5 (including batches), and unrecognized versions. No
   conversion to V4, legacy, generation frames or 2PC after selection.
+  Before selecting a format for a new item plan, keep promoted routes
+  with an active route policy on their generation-scoped OCC path.
+  The generation frame cannot carry V5 metadata. An ordinary route in
+  the same certified group remains eligible for V5.
   Admit only on a certified configuration. Apply requires the prior
   durable group activation, never current membership or an environment
   variable. The frame and metadata select the receipt rule even when a

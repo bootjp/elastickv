@@ -141,7 +141,9 @@ func (s *ShardStore) DynamoItemReceiptsActive(ctx context.Context, primary []byt
 	if !stable || !bytes.Equal(marker, dynamoActivationMarker(route.GroupID, n)) {
 		return false, ErrDynamoReceiptInactive
 	}
-	return true, nil
+	// A promoted route uses the generation-scoped OCC frame, which cannot
+	// carry a V5 item receipt. Only choose here, before an attempt is pinned.
+	return !g.generationRoute(ctx, route), nil
 }
 
 func (g *ShardGroup) activateDynamoReceipts(ctx context.Context, probe DynamoReceiptProbe) error {

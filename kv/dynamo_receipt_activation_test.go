@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
 
@@ -129,4 +131,47 @@ func checkDynamoLearnerFences(t *testing.T, ctx context.Context, g *ShardGroup, 
 	require.NoError(t, err)
 	require.True(t, active)
 	require.ErrorIs(t, requireDynamoActivation(ctx, g.Store, g.attemptGroupID(), &old), ErrDynamoReceiptInactive)
+}
+
+type receiptRouteEngine struct {
+	raftengine.Engine
+	conf raftengine.NativeConfiguration
+}
+
+func (*receiptRouteEngine) RequiresDynamoItemReceipts() bool { return true }
+func (*receiptRouteEngine) AttemptGroupID() uint64           { return 7 }
+func (e *receiptRouteEngine) NativeConfigurationSnapshot() (raftengine.NativeConfiguration, uint64, bool) {
+	return e.conf, 1, true
+}
+
+type receiptRouteStore struct {
+	store.MVCCStore
+	store.RaftControlMetadataStore
+	marker []byte
+}
+
+func (s *receiptRouteStore) GetAt(ctx context.Context, key []byte, ts uint64) ([]byte, error) {
+	if bytes.Equal(key, dynamoReceiptControlKey) {
+		return s.marker, nil
+	}
+	return s.MVCCStore.GetAt(ctx, key, ts)
+}
+
+func checkDynamoReceiptRoute(t *testing.T, st store.MVCCStore, conf raftengine.NativeConfiguration) {
+	t.Helper()
+	meta, ok := st.(store.RaftControlMetadataStore)
+	require.True(t, ok)
+	_, _, err := store.ReadRoutePolicy(t.Context(), meta)
+	require.NoError(t, err)
+	wrapped := &receiptRouteStore{MVCCStore: st, RaftControlMetadataStore: meta, marker: dynamoActivationMarker(7, conf)}
+	g := &ShardGroup{Engine: &receiptRouteEngine{conf: conf}, Store: wrapped}
+	key := []byte(DynamoItemPrefix + "t|1|a")
+	for _, floor := range []uint64{0, 15} {
+		routes := distribution.NewEngine()
+		applyComposed1Snapshot(t, routes, 1, []distribution.RouteDescriptor{{RouteID: 3, GroupID: 7, MinWriteTSExclusive: floor}})
+		shards := NewShardStore(routes, map[uint64]*ShardGroup{7: g})
+		active, err := shards.DynamoItemReceiptsActive(t.Context(), key)
+		require.NoError(t, err)
+		require.Equal(t, floor == 0, active, "write floor %d", floor)
+	}
 }
