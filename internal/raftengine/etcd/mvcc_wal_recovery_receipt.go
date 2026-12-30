@@ -321,7 +321,7 @@ func (readback *mvccWALSaveReadback) finish(image *baselineWALImage) func(*os.Fi
 		if empty || end < readback.before.LastRecordEnd {
 			return errors.New("previous authenticated WAL boundary is missing")
 		}
-		if err := baselineZeroTail(file, end); err != nil {
+		if err := baselineZeroTail(context.Background(), file, end); err != nil {
 			return err
 		}
 		if err := verifyAndHashMVCCWALSegment(image.segmentWitness, file, end, readback.before); err != nil {
@@ -419,11 +419,15 @@ func hashWALSharedPrefix(previous, next hash.Hash, file *os.File, end int64) err
 }
 
 func hashSynchronizedWALSegment(h hash.Hash, f *os.File, end int64) error {
+	return hashSynchronizedWALSegmentContext(context.Background(), h, f, end)
+}
+
+func hashSynchronizedWALSegmentContext(ctx context.Context, h hash.Hash, f *os.File, end int64) error {
 	if end <= 0 {
 		return errors.New("invalid WAL record boundary")
 	}
 	writeWALSegmentHeader(h, f, end)
-	return hashWALSegmentBytes(h, f, 0, end)
+	return copyWALSegmentBytes(h, migrationContextReader{ctx: ctx, r: io.NewSectionReader(f, 0, end)}, end)
 }
 
 func writeWALSegmentHeader(h hash.Hash, f *os.File, end int64) {
@@ -432,11 +436,15 @@ func writeWALSegmentHeader(h hash.Hash, f *os.File, end int64) {
 }
 
 func hashWALSegmentBytes(w io.Writer, f *os.File, start, end int64) error {
-	n, err := io.Copy(w, io.NewSectionReader(f, start, end-start))
+	return copyWALSegmentBytes(w, io.NewSectionReader(f, start, end-start), end-start)
+}
+
+func copyWALSegmentBytes(w io.Writer, r io.Reader, length int64) error {
+	n, err := io.Copy(w, r)
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	if n != end-start {
+	if n != length {
 		return errors.WithStack(io.ErrUnexpectedEOF)
 	}
 	return nil
@@ -458,7 +466,13 @@ func retainedMVCCWALEntries(image *baselineWALImage, base uint64) ([]*raftpb.Ent
 	return entries, validateWALReplayBoundary(base, image.hardState.GetCommit(), entries)
 }
 
-func digestMVCCWALBase(ctx context.Context, dir string, walMetadata []byte, snapshot *raftpb.Snapshot) (digest [32]byte, err error) {
+func digestMVCCWALBase(ctx context.Context, dir string, walMetadata []byte, snapshot *raftpb.Snapshot) ([32]byte, error) {
+	return digestMVCCWALBaseWithProbe(ctx, dir, walMetadata, snapshot, nil)
+}
+
+// A read-only probe may inspect a prefix or consume the whole stream. In
+// either case the generation digest covers every byte, including the tail.
+func digestMVCCWALBaseWithProbe(ctx context.Context, dir string, walMetadata []byte, snapshot *raftpb.Snapshot, probe func(io.Reader) error) (digest [32]byte, err error) {
 	h := sha256.New()
 	_, _ = h.Write([]byte("elastickv/mvcc/wal-base/v1\x00"))
 	hashMVCCWALField(h, walMetadata)
@@ -467,12 +481,18 @@ func digestMVCCWALBase(ctx context.Context, dir string, walMetadata []byte, snap
 		return digest, errors.WithStack(err)
 	}
 	hashMVCCWALField(h, metadata)
-	payload, err := openBaselineSnapshotPayload(dir, snapshot)
+	payload, err := openBaselineSnapshotPayloadContext(ctx, dir, snapshot)
 	if err != nil {
 		return digest, err
 	}
 	defer func() { err = errors.Join(err, payload.Close()) }()
-	if _, err := io.Copy(h, migrationContextReader{ctx, payload}); err != nil {
+	reader := migrationContextReader{ctx, payload}
+	if probe != nil {
+		if err := probe(io.TeeReader(reader, h)); err != nil {
+			return digest, err
+		}
+	}
+	if _, err := io.Copy(h, reader); err != nil {
 		return digest, errors.WithStack(err)
 	}
 	return [32]byte(h.Sum(nil)), nil

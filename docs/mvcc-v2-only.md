@@ -24,6 +24,56 @@ accounted for. No release tag or production rollout is implied.
    history holds. Retain the original backup until the drill passes.
    A running node alone provides no evidence about offline replicas.
 
+### Inspect one offline group
+
+On Linux or macOS, run the inventory as a separate process on a trusted,
+isolated **stopped copy**. Point `GROUP` at the directory containing
+`raft-engine`, `wal` and `fsm.db`. Put the executable and report outside
+the copy. Preserve the original volume. Supply a real directory, without
+symbolic links, hard links or concurrent writers. The existing WAL files
+and `fsm.db/LOCK` must permit the operating system's exclusive locks.
+
+```sh
+go build -o /tmp/elastickv-mvcc-inventory ./cmd/elastickv-mvcc-inventory
+/tmp/elastickv-mvcc-inventory --raft-data-dir "$GROUP" > "$REPORT"
+```
+
+Record the group, machine, member and backup ID alongside each report.
+The JSON version is 1. IDs, indexes and terms are decimal strings.
+`files` describes local artifacts, `raft` the selected snapshot and
+committed WAL prefix, and `fsm` the durable Pebble state. The scan reads
+retained Pebble versions for encryption indicators. Allow time for a full
+database read. Use a physical path without symbolic links. Missing sections
+or fields are unknown. A missing activation can be normal for fresh v2
+data. A missing configuration index means its original epoch could not
+be reconstructed. Compare membership and committed entries at the same
+cut. Compare `committed_sha256` only for copies with the same snapshot
+position, matching `base_sha256` and equal commit index. The base includes
+WAL metadata, which can bind a specific node ID, and the selected snapshot.
+Different base or physical WAL digests across members do not by themselves
+establish divergence. Compare the logical state in the restore drill.
+
+- Exit 0 means this local inspection found no blockers. Complete every
+  `external_checks` item separately, including the release interval,
+  other copies and older retained snapshots, backups and exports.
+- Exit 1 means stop and inspect `blockers`. Treat an incomplete report
+  as a failure. Resolve pending publications using the matching recovery
+  procedure on a different copy. A durable index behind commit
+  (`replay_required`) can include Raft-only entries. Run the replay drill
+  and compare state. An index ahead of commit requires investigation.
+  Preserve all copies and evidence. Never edit markers to clear a blocker.
+- Exit 2 means invalid arguments. Use `--help` for usage.
+
+The tool takes no keys. It cannot authenticate signed evidence, receipts,
+writer epochs or encryption sidecars. Those cases require separate
+verification even if every file is present. It reads the active WAL into
+memory and streams referenced FSM payloads. Inline Raft snapshots are read
+into memory, including retained snapshots examined during selection. Size
+the inspection host for the retained WAL and inline snapshot sizes. The
+offline reader rejects trees over 65,536 entries or
+256 MiB of Pebble logs. Stop on a failed check and keep the original data.
+An inventory alone never authorizes startup, pruning, downgrade or rollout.
+
 ## Delayed replicas and old backups
 
 From a full checkout, run the following commands to exercise the pinned

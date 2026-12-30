@@ -107,7 +107,7 @@ func ProbeBootstrapBaselineStreamWithDecoder(ctx context.Context, input io.Reade
 	}
 	r := baselineProbeReader{result: BootstrapBaselineProbe{Version: BootstrapBaselineProbeVersion}, hash: sha256.New(), txnHeads: make(map[string]baselineTxnHead), decoder: decoder}
 	_, _ = r.hash.Write([]byte("elastickv/offline-full-mvcc-baseline/v1\x00"))
-	if err := verifyBaselineBody(ctx, input, watermark, &r); err != nil {
+	if err := verifyBaselineBody(ctx, input, watermark, r.row); err != nil {
 		return zero, err
 	}
 	if err := r.finish(ctx); err != nil {
@@ -120,7 +120,7 @@ func ProbeBootstrapBaselineStreamWithDecoder(ctx context.Context, input io.Reade
 	return r.result, nil
 }
 
-func scanOfflineBaselineStream(ctx context.Context, input io.Reader, r *baselineProbeReader) error {
+func scanOfflineBaselineStream(ctx context.Context, input io.Reader, visit func(key, value []byte) error) error {
 	var key, previous []byte
 	for {
 		if err := ctx.Err(); err != nil {
@@ -140,7 +140,7 @@ func scanOfflineBaselineStream(ctx context.Context, input io.Reader, r *baseline
 		if _, err := io.ReadFull(input, value); err != nil {
 			return errors.WithStack(err)
 		}
-		if err := r.row(key[:klen], value); err != nil {
+		if err := visit(key[:klen], value); err != nil {
 			return err
 		}
 		previous = append(previous[:0], key[:klen]...)
@@ -238,10 +238,10 @@ func VerifyBootstrapBaselinePhysicalEquality(ctx context.Context, source, target
 	return nil
 }
 
-func verifyBaselineBody(ctx context.Context, input io.Reader, watermark uint64, r *baselineProbeReader) error {
+func verifyBaselineBody(ctx context.Context, input io.Reader, watermark uint64, visit func(key, value []byte) error) error {
 	sum := sha256.New()
 	_, _ = sum.Write(binary.LittleEndian.AppendUint64(nil, watermark))
-	if err := scanOfflineBaselineStream(ctx, io.TeeReader(input, sum), r); err != nil {
+	if err := scanOfflineBaselineStream(ctx, io.TeeReader(input, sum), visit); err != nil {
 		return err
 	}
 	return verifyMemComparableSnapshotFooter(input, sum.Sum(nil))
