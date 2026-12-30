@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"math"
+	"slices"
 
+	"github.com/bootjp/elastickv/internal/txnrecord"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
@@ -40,6 +42,11 @@ func (f *kvFSM) replayOwnerPrepare(ctx context.Context, r *pb.Request, meta TxnM
 }
 
 func (f *kvFSM) checkPreparedSet(ctx context.Context, r *pb.Request, meta TxnMeta, uniq []*pb.Mutation) (bool, error) {
+	// Check the primary before another key can return a generic conflict.
+	if primary := slices.IndexFunc(uniq, func(mut *pb.Mutation) bool { return bytes.Equal(mut.Key, meta.PrimaryKey) }); primary > 0 {
+		uniq = slices.Clone(uniq)
+		uniq[0], uniq[primary] = uniq[primary], uniq[0]
+	}
 	found := 0
 	for _, mut := range uniq {
 		lock, _, intentKey, exists, err := f.txnLockForMutationKey(ctx, mut.Key, r.ReadKeys)
@@ -61,17 +68,21 @@ func (f *kvFSM) checkPreparedSet(ctx context.Context, r *pb.Request, meta TxnMet
 }
 
 func (f *kvFSM) checkPrepareSlot(ctx context.Context, meta TxnMeta, start uint64, reads [][]byte) error {
-	for _, key := range [][]byte{txnCommitKey(meta.PrimaryKey, start), txnRollbackKey(meta.PrimaryKey, start)} {
-		exists, err := f.store.ExistsAt(ctx, key, math.MaxUint64)
-		if err == nil && !exists {
-			exists, err = f.stagedTxnRecordExists(ctx, meta.PrimaryKey, key, reads)
-		}
+	slot := meta.decisionSlot(start)
+	for _, commit := range []bool{true, false} {
+		data, found, err := f.readDecisionData(ctx, slot, reads, commit)
 		if err != nil {
-			return errors.WithStack(err)
+			return err
 		}
-		if exists {
-			return errors.WithStack(store.NewWriteConflictError(meta.PrimaryKey))
+		if !found {
+			continue
 		}
+		conflict := store.NewWriteConflictError(slot.primary)
+		ts, owner, valid := txnrecord.Decision(data, commit)
+		if valid && owner != (txnOwner{}) && owner != slot.owner && (!commit || ts > slot.start) {
+			return errors.WithStack(&foreignPrimaryOwnerConflict{cause: conflict})
+		}
+		return errors.WithStack(conflict)
 	}
 	return nil
 }

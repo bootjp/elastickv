@@ -58,6 +58,15 @@ func (s txnDecisionSlot) matches(lock txnLock) bool {
 }
 
 func (f *kvFSM) readDecision(ctx context.Context, slot txnDecisionSlot, reads [][]byte, commit bool) (uint64, bool, error) {
+	data, found, err := f.readDecisionData(ctx, slot, reads, commit)
+	if err != nil || !found {
+		return 0, false, err
+	}
+	ts, err := slot.decode(data, commit)
+	return ts, err == nil, err
+}
+
+func (f *kvFSM) readDecisionData(ctx context.Context, slot txnDecisionSlot, reads [][]byte, commit bool) ([]byte, bool, error) {
 	key := slot.key(commit)
 	keys := append([][]byte{key}, stagedVisibilityKeysForReadAlias(reads, slot.primary, key)...)
 	for _, k := range keys {
@@ -66,12 +75,11 @@ func (f *kvFSM) readDecision(ctx context.Context, slot txnDecisionSlot, reads []
 			continue
 		}
 		if err != nil {
-			return 0, false, errors.WithStack(err)
+			return nil, false, errors.WithStack(err)
 		}
-		ts, err := slot.decode(data, commit)
-		return ts, err == nil, err
+		return data, true, nil
 	}
-	return 0, false, nil
+	return nil, false, nil
 }
 
 // A resolver must not manufacture a rollback for a missing owned primary.

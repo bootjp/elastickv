@@ -3104,19 +3104,6 @@ func (f *kvFSM) appendRollbackRecord(ctx context.Context, meta TxnMeta, startTS 
 	return nil
 }
 
-func (f *kvFSM) stagedTxnRecordExists(ctx context.Context, primaryKey, recordKey []byte, readKeys [][]byte) (bool, error) {
-	for _, key := range stagedVisibilityKeysForReadAlias(readKeys, primaryKey, recordKey) {
-		exists, err := f.store.ExistsAt(ctx, key, ^uint64(0))
-		if err != nil {
-			return false, errors.WithStack(err)
-		}
-		if exists {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 func (f *kvFSM) prepareTxnMutation(ctx context.Context, mut *pb.Mutation, meta TxnMeta, startTS, expireAt uint64) ([]*store.KVPairMutation, error) {
 	if isTxnInternalKey(mut.Key) || f.isMigrationOnlyControlKeyForApply(mut.Key) {
 		return nil, errors.WithStack(ErrInvalidRequest)

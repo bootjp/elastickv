@@ -128,6 +128,7 @@ func TestTxnOwnerForwardedPrimaryConflict(t *testing.T) {
 		return &kv.OperationGroup[kv.OP]{IsTxn: true, StartTS: 10, CommitTS: 30, PrimaryKey: []byte("z"),
 			Elems: []*kv.Elem[kv.OP]{
 				{Op: kv.Put, Key: []byte("a"), Value: []byte(value)},
+				{Op: kv.Put, Key: []byte("n"), Value: []byte(value)},
 				{Op: kv.Put, Key: []byte("z"), Value: []byte(value)},
 			}}
 	}
@@ -156,4 +157,29 @@ func TestTxnOwnerForwardedPrimaryConflict(t *testing.T) {
 	_, err = proxy.Commit(ctx, winner.reqs)
 	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
 	require.EqualValues(t, 1, lostReplyCalls.Load())
+	dropReply.Store(false)
+
+	meta, err := kv.DecodeTxnMetaForLeaderStamp(winner.reqs[0])
+	require.NoError(t, err)
+	meta.OwnerManifest = nil
+	meta.LockTTLms = 0
+	meta.PrepareCommitTS = 0
+	commit := &pb.Request{IsTxn: true, Phase: pb.Phase_COMMIT, Ts: 10, Mutations: []*pb.Mutation{
+		{Op: pb.Op_PUT, Key: []byte(kv.TxnMetaPrefix), Value: kv.EncodeTxnMeta(meta)},
+		{Op: pb.Op_PUT, Key: []byte("n")},
+		{Op: pb.Op_PUT, Key: []byte("z")},
+	}}
+	_, err = proxy.Commit(ctx, []*pb.Request{commit})
+	require.NoError(t, err)
+	value, err := st.GetAt(ctx, []byte("z"), 30)
+	require.NoError(t, err)
+	require.Equal(t, []byte("winner"), value)
+
+	late := kv.NewShardedCoordinator(routes, groups, 1, kv.NewHLC(), nil)
+	_, err = late.Dispatch(ctx, request("late contender"))
+	require.ErrorIs(t, err, store.ErrWriteConflict)
+	require.NotErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+	require.Empty(t, secondary.reqs)
+	_, err = proxy.Commit(ctx, winner.reqs)
+	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown, "the same owner may be retrying a request that already applied")
 }
