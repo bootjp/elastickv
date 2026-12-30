@@ -160,6 +160,11 @@ func TestInventoryCLIProcess(t *testing.T) {
 	require.NotContains(t, string(goodJSON), path)
 	usage := runInventoryProcess(t, 2)
 	require.Contains(t, string(usage), "Usage:")
+	other := filepath.Join(t.TempDir(), "other-missing")
+	duplicate := runInventoryProcess(t, 2, "--raft-data-dir", path, "--raft-data-dir", other)
+	require.Contains(t, string(duplicate), "Usage:")
+	require.NotContains(t, string(duplicate), path)
+	require.NotContains(t, string(duplicate), other)
 }
 
 func runInventoryProcess(t *testing.T, want int, args ...string) []byte {

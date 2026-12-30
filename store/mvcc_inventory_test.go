@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -469,6 +470,29 @@ func TestMVCCInventoryPendingCompaction(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, report.History)
 		require.Equal(t, pending != 0, report.History.PendingCompaction)
+	}
+}
+
+func TestMVCCInventorySnapshotHistoryHold(t *testing.T) {
+	for _, applied := range []uint64{11, 12} {
+		s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+		prepareTestHistoryHold(t, s)
+		// Exercise a coherently encoded snapshot whose history hold may
+		// disagree with the durable applied index in that payload.
+		require.NoError(t, s.db.Set(s.keys.meta(metaAppliedIndexBytes), binary.LittleEndian.AppendUint64(nil, applied), pebble.Sync))
+		image, err := s.Snapshot()
+		require.NoError(t, err)
+		var body bytes.Buffer
+		_, err = image.WriteTo(&body)
+		require.NoError(t, err)
+		require.NoError(t, image.Close())
+		format, err := InspectMVCCSnapshot(t.Context(), &body, applied)
+		if applied == 11 {
+			require.ErrorIs(t, err, ErrStaleMVCCHistoryHold)
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, "EKVPBBL2", format)
+		}
 	}
 }
 

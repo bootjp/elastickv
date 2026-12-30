@@ -67,8 +67,10 @@ establish divergence. Compare the logical state in the restore drill.
 The tool takes no keys. It cannot authenticate signed evidence, receipts,
 writer epochs or encryption sidecars. Those cases require separate
 verification even if every file is present. It reads the active WAL into
-memory and streams the selected FSM payload. Size the inspection host for
-the retained WAL. The offline reader rejects trees over 65,536 entries or
+memory and streams referenced FSM payloads. Inline Raft snapshots are read
+into memory, including retained snapshots examined during selection. Size
+the inspection host for the retained WAL and inline snapshot sizes. The
+offline reader rejects trees over 65,536 entries or
 256 MiB of Pebble logs. Stop on a failed check and keep the original data.
 An inventory alone never authorizes startup, pruning, downgrade or rollout.
 

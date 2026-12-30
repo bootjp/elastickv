@@ -183,11 +183,14 @@ func validateInventoryOrigin(dir string, snapshot *raftpb.Snapshot) (*externalRe
 		return nil, err
 	}
 	meta := snapshot.GetMetadata()
-	if !marker.Completed || meta.GetIndex() < marker.Index || meta.GetTerm() < marker.Term {
+	if meta.GetIndex() < marker.Index || meta.GetTerm() < marker.Term {
 		return nil, ErrExternalSnapshotRestoreOrigin
 	}
 	if err := validateInventoryToken(dir, snapshot, marker); err != nil {
 		return nil, err
+	}
+	if !marker.Completed {
+		return nil, ErrOfflineMVCCSnapshotPending
 	}
 	return marker, nil
 }

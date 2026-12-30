@@ -129,8 +129,16 @@ func TestMVCCInventoryReferencedSnapshot(t *testing.T) {
 			require.ErrorIs(t, err, ErrExternalSnapshotRestoreOrigin)
 		}
 	}
+	pending := origin
+	pending.Completed = false
+	raw, err := json.Marshal(pending)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(o.DataDir, externalRestoreOriginFile), raw, 0o600))
+	_, err = InspectOfflineMVCCWAL(t.Context(), o.DataDir, o.Ownership, classify)
+	require.ErrorIs(t, err, ErrOfflineMVCCSnapshotPending)
+
 	origin.Index = 2
-	raw, err := json.Marshal(origin)
+	raw, err = json.Marshal(origin)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(o.DataDir, externalRestoreOriginFile), raw, 0o600))
 	descendant, err := InspectOfflineMVCCWAL(t.Context(), o.DataDir, o.Ownership, classify)
@@ -142,6 +150,25 @@ func TestMVCCInventoryReferencedSnapshot(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, image, 0o600))
 	_, err = InspectOfflineMVCCWAL(t.Context(), o.DataDir, o.Ownership, classify)
 	require.Error(t, err)
+}
+
+func TestMVCCInventoryRejectsWALReplacementDuringClassification(t *testing.T) {
+	o, _ := offlineBaselineFixture(t, true)
+	walDir := filepath.Join(o.DataDir, walDirName)
+	entries, err := os.ReadDir(walDir)
+	require.NoError(t, err)
+	require.NotEmpty(t, entries)
+	walPath := filepath.Join(walDir, entries[0].Name())
+	content, err := os.ReadFile(walPath)
+	require.NoError(t, err)
+	replacement := filepath.Join(t.TempDir(), "wal-copy")
+	require.NoError(t, os.WriteFile(replacement, content, 0o600))
+
+	_, err = InspectOfflineMVCCWAL(t.Context(), o.DataDir, o.Ownership, func(io.Reader, uint64, uint64, bool) (string, error) {
+		require.NoError(t, os.Rename(replacement, walPath))
+		return "fixture", nil
+	})
+	require.ErrorIs(t, err, ErrOfflineBaseline)
 }
 
 func TestMVCCInventorySnapshotMarker(t *testing.T) {

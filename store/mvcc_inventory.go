@@ -294,10 +294,11 @@ var ErrInventorySnapshotEncryption = errors.New("snapshot contains encryption ev
 var ErrInventorySnapshotProtection = errors.New("snapshot contains protection evidence")
 
 type inventorySnapshotRows struct {
-	appliedKey, activationKey []byte
-	applied                   uint64
-	activation                MVCCActivation
-	encrypted, protection     bool
+	appliedKey, activationKey, holdKey []byte
+	applied                            uint64
+	activation                         MVCCActivation
+	hold                               *MVCCHistoryHold
+	encrypted, protection              bool
 }
 
 func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, minimum, index uint64, external bool) (*OfflineMVCCActivation, error) {
@@ -305,7 +306,12 @@ func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, mi
 	if err != nil {
 		return nil, err
 	}
+	hold, err := raftControlKey(mvccHistoryHoldKey)
+	if err != nil {
+		return nil, err
+	}
 	rows := inventorySnapshotRows{
+		holdKey:       pebbleMemComparableKeys.meta(hold),
 		appliedKey:    pebbleMemComparableKeys.meta(metaAppliedIndexBytes),
 		activationKey: pebbleMemComparableKeys.meta(activation),
 	}
@@ -315,8 +321,8 @@ func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, mi
 	if !external && !validInventoryApplied(rows.applied, minimum, index) {
 		return nil, errors.New("snapshot payload does not match Raft index")
 	}
-	if rows.activation.Index > rows.applied {
-		return nil, errors.New("snapshot activation is ahead of its applied index")
+	if err := rows.verifyAppliedMetadata(); err != nil {
+		return nil, err
 	}
 	if rows.encrypted {
 		err = ErrInventorySnapshotEncryption
@@ -325,6 +331,16 @@ func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, mi
 		err = errors.Join(err, ErrInventorySnapshotProtection)
 	}
 	return offlineInventoryActivation(rows.activation), err
+}
+
+func (r *inventorySnapshotRows) verifyAppliedMetadata() error {
+	if r.activation.Index > r.applied {
+		return errors.New("snapshot activation is ahead of its applied index")
+	}
+	if r.hold != nil && r.hold.PrepareIndex > r.applied {
+		return errors.WithStack(ErrStaleMVCCHistoryHold)
+	}
+	return nil
 }
 
 func (r *inventorySnapshotRows) visit(raw, value []byte) error {
@@ -341,10 +357,30 @@ func (r *inventorySnapshotRows) visit(raw, value []byte) error {
 		r.activation, err = inventorySnapshotActivation(raw, value)
 		return err
 	}
+	if !encrypted && bytes.Equal(raw, r.holdKey) {
+		r.hold, err = inventorySnapshotHistoryHold(raw, value)
+		return err
+	}
 	if bytes.Equal(raw, r.appliedKey) {
 		r.applied, err = baselineUint64(value)
 	}
 	return err
+}
+
+func inventorySnapshotHistoryHold(key, value []byte) (*MVCCHistoryHold, error) {
+	var decoder pebbleStore
+	body, err := decoder.decodeRaftControlValue(key, value)
+	if err != nil {
+		return nil, err
+	}
+	var state mvccHistoryState
+	if err := decodeOnlineTransfer(body, &state); err != nil {
+		return nil, errors.Join(ErrStaleMVCCHistoryHold, err)
+	}
+	if !state.Hold.valid() {
+		return nil, errors.WithStack(ErrStaleMVCCHistoryHold)
+	}
+	return &state.Hold, nil
 }
 
 func inventorySnapshotActivation(key, value []byte) (MVCCActivation, error) {

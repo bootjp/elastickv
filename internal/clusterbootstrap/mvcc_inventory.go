@@ -257,7 +257,12 @@ func (r *MVCCInventory) inspectPendingPaths(dir string, f *MVCCInventoryFiles) b
 			return false
 		}
 		for _, entry := range names {
-			kind := pendingInventoryPath(folder, entry.Name())
+			name := entry.Name()
+			if folder == "." && slices.Contains([]string{"raft.db", "logs.dat", "stable.dat"}, name) {
+				r.block("mixed_raft_engine")
+				return false
+			}
+			kind := pendingInventoryPath(folder, name)
 			if kind != "" && !slices.Contains(f.Pending, kind) {
 				f.Pending = append(f.Pending, kind)
 			}
@@ -282,11 +287,25 @@ func pendingInventoryPath(folder, name string) string {
 	return ""
 }
 
+func pendingBootstrapPublication(name string) bool {
+	if !strings.HasSuffix(name, ".tmp") {
+		return false
+	}
+	for _, file := range []string{raftbootstrap.IntentFile, raftbootstrap.PolicyFile, raftbootstrap.MarkerFile} {
+		if strings.HasPrefix(name, "."+file+"-") {
+			return true
+		}
+	}
+	return false
+}
+
 func pendingGroupPath(name string) string {
 	switch {
 	case name == ".mvcc-learner-genesis.json":
 		// The published learner keeps its genesis binding across restarts.
 		return ""
+	case pendingBootstrapPublication(name):
+		return "bootstrap"
 	case name == "fsm.db.restore-tmp", strings.HasPrefix(name, "fsm.db-restore-"):
 		return "restore"
 	case strings.HasPrefix(name, "fsm.db-startup-replay-"):
@@ -295,7 +314,7 @@ func pendingGroupPath(name string) string {
 		return "fsm_stage"
 	case name == encryption.SidecarTmpFilename:
 		return "encryption"
-	case name == "mvcc-wal.prepare", strings.HasPrefix(name, "mvcc-sender-cutover.v1.tmp-"), strings.HasPrefix(name, ".mvcc-"),
+	case name == "wal.tmp", name == "mvcc-wal.prepare", strings.HasPrefix(name, "mvcc-sender-cutover.v1.tmp-"), strings.HasPrefix(name, ".mvcc-"),
 		strings.HasPrefix(name, "mvcc-wal.prepare.tmp-"), strings.HasPrefix(name, "mvcc-wal.commit.tmp-"):
 		return "wal_or_snapshot"
 	default:

@@ -147,6 +147,7 @@ func TestMVCCInventoryStoppedCopy(t *testing.T) {
 		{"complete", "", "", 2},
 		{"inline", "EKVPBBL2", "", 2},
 		{"legacy valid outer checksum", "EKVPBBL1", "legacy_or_unknown_snapshot", 2},
+		{"unknown valid outer checksum", "UNKNOWN!", "legacy_or_unknown_snapshot", 2},
 		{"different snapshot cut", "EKVPBBL2", "invalid_raft_generation", 1},
 		{"ahead", "", "fsm_ahead_of_commit", 3},
 		{"behind", "", "replay_required", 1},
@@ -175,6 +176,8 @@ func TestMVCCInventoryStoppedCopy(t *testing.T) {
 
 func TestMVCCInventoryRejectsIncompleteEvidence(t *testing.T) {
 	for _, tc := range []struct{ path, blocker string }{
+		{".bootstrap-intent-123.tmp", "pending_publication"},
+		{"raft.db", "mixed_raft_engine"},
 		{"fsm.db/ELASTICKV-MVCC-BUILD", "pending_publication"},
 		{"fsm.db/ELASTICKV-MVCC-FORMAT.tmp-pending", "pending_publication"},
 		{"fsm.db-restore-backup-abc", "pending_publication"},
@@ -203,6 +206,11 @@ func TestMVCCInventoryRejectsIncompleteEvidence(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, []byte(inventorySecret), 0o600))
 			r := inspectInventoryCopy(t, dir)
 			require.Contains(t, r.Blockers, tc.blocker)
+			if tc.blocker == "mixed_raft_engine" {
+				require.Nil(t, r.WAL)
+				require.Nil(t, r.FSM)
+				return
+			}
 			require.Equal(t, tc.path == "mvcc-wal.commit", r.Files.RecoveryReceipt)
 			require.Equal(t, tc.path == "mvcc-sender-cutover.v1", r.Files.SenderCutover)
 			require.Equal(t, tc.path == "fsm.db/ELASTICKV-RAFT-SNAPSHOT-GENERATION", r.Files.SnapshotGeneration)
@@ -228,6 +236,13 @@ func TestMVCCInventoryLearnerWALPublication(t *testing.T) {
 	require.Contains(t, pending.Blockers, "pending_publication")
 	require.NotContains(t, pending.Blockers, "directory_or_wal_unavailable")
 	require.Equal(t, []string{"wal_or_snapshot"}, pending.Files.Pending)
+	require.Nil(t, pending.WAL)
+	require.Nil(t, pending.FSM)
+
+	require.NoError(t, os.Rename(filepath.Join(dir, ".mvcc-learner-wal"), filepath.Join(dir, "wal.tmp")))
+	pending = inspectInventoryCopy(t, dir)
+	require.Contains(t, pending.Blockers, "pending_publication")
+	require.NotContains(t, pending.Blockers, "directory_or_wal_unavailable")
 	require.Nil(t, pending.WAL)
 	require.Nil(t, pending.FSM)
 }
@@ -658,11 +673,17 @@ func TestMVCCInventoryOuterCutover(t *testing.T) {
 }
 
 func TestMVCCInventoryEmptySnapshotTail(t *testing.T) {
+	testInventoryEmptySnapshotTail(t, 1)
+	testInventoryEmptySnapshotTail(t, 2)
+}
+
+func testInventoryEmptySnapshotTail(t *testing.T, applied uint64) {
+	t.Helper()
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(raftbootstrap.MarkerLegacyFenced), 0o600))
 	st, err := store.NewPebbleStore(filepath.Join(dir, BootstrapOfflineDataPath))
 	require.NoError(t, err)
-	require.NoError(t, testutil.RequireType[interface{ SetDurableAppliedIndex(uint64) error }](t, st).SetDurableAppliedIndex(2))
+	require.NoError(t, testutil.RequireType[interface{ SetDurableAppliedIndex(uint64) error }](t, st).SetDurableAppliedIndex(applied))
 	image, err := st.Snapshot()
 	require.NoError(t, err)
 	var body bytes.Buffer
@@ -673,6 +694,12 @@ func TestMVCCInventoryEmptySnapshotTail(t *testing.T) {
 	require.NoError(t, st.Close())
 	inventoryFixtureWAL(t, dir, body.Bytes(), true, nil, true)
 	report := inspectInventoryCopy(t, dir)
+	if applied == 1 {
+		require.Contains(t, report.Blockers, "invalid_raft_generation")
+		require.Nil(t, report.WAL)
+		require.Nil(t, report.FSM)
+		return
+	}
 	require.Empty(t, report.Blockers)
 	require.NotNil(t, report.WAL)
 	require.Equal(t, uint64(3), report.WAL.SnapshotIndex)
