@@ -448,9 +448,16 @@ func testDynamoReceiptPhysicalRestore(t *testing.T, sourceRequired, restoreOptio
 	// Snapshot offload already rejects snapshots with these GC control rows.
 	t.Setenv(redisFenceGCEnv, "false")
 	t.Setenv(txnDecisionGCEnv, "false")
+	t.Setenv(dynamoReceiptGroupsEnv, "")
+	t.Setenv("ELASTICKV_DYNAMODB_ONEPHASE_DEDUP", "1")
 	c := newReceiptCluster(t, 1, 0)
 	c.start(0, "", sourceRequired)
 	leader := c.waitLeader()
+	if !sourceRequired {
+		// The V4 worker runs every three seconds. Allow two rounds, then
+		// require the seeding PutItem to produce a real V4 receipt.
+		time.Sleep(6 * time.Second)
+	}
 	c.call(leader, "CreateTable", `{"TableName":"receipt-test","AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],"KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],"BillingMode":"PAY_PER_REQUEST"}`)
 	if sourceRequired {
 		c.waitItemReceiptActivation()
@@ -463,6 +470,10 @@ func testDynamoReceiptPhysicalRestore(t *testing.T, sourceRequired, restoreOptio
 	node := c.nodes[leader]
 	before := c.itemReceipts(node.id)
 	require.Len(t, before, priorReceiptCount)
+	var beforeV4 receiptRestoreProof
+	if !sourceRequired {
+		beforeV4 = readPhysicalRestoreV4Proof(t, c, node.id)
+	}
 	root := t.TempDir()
 	source := filepath.Join(root, "source")
 	payload := filepath.Join(root, "physical.fsm")
@@ -499,9 +510,13 @@ func testDynamoReceiptPhysicalRestore(t *testing.T, sourceRequired, restoreOptio
 	if restoreOption {
 		c.waitItemReceiptActivation()
 	}
+	c.checkItems(leader, 0)
 	c.put(leader, 1)
 	c.drain()
 	after := c.itemReceipts(node.id)
+	if !sourceRequired {
+		require.Equal(t, beforeV4, readPhysicalRestoreV4Proof(t, c, node.id))
+	}
 	require.Len(t, after, len(before)+1)
 	for _, receipt := range before {
 		require.Contains(t, after, receipt)
@@ -522,4 +537,37 @@ func writeReceiptFSMSnapshot(t *testing.T, dbPath, payload string) {
 	defer func() { require.NoError(t, file.Close()) }()
 	_, err = snapshot.WriteTo(file)
 	require.NoError(t, err)
+}
+
+type receiptRestoreProof struct {
+	key, value []byte
+	commitTS   uint64
+}
+
+func readPhysicalRestoreV4Proof(t *testing.T, c *receiptCluster, id string) receiptRestoreProof {
+	t.Helper()
+	db, err := store.NewPebbleStore(filepath.Join(c.dir, id, "fsm.db"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+	ctx := t.Context()
+	receipts := c.scan(db, "!txn|meta|attempt|")
+	require.Len(t, receipts, 1, "the pre-cut item must leave a V4 receipt")
+	receipt := receipts[0]
+	ts, found, err := db.LatestCommitTS(ctx, receipt.Key)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.NotZero(t, ts)
+	items := c.scan(db, "!ddb|item|")
+	require.NotEmpty(t, items)
+	itemTS, found, err := db.LatestCommitTS(ctx, items[0].Key)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, ts, itemTS, "the V4 receipt belongs to the pre-cut item-0 commit")
+	reader, ok := db.(store.ExactValueReader)
+	require.True(t, ok)
+	value, found, err := reader.CommittedValueAt(ctx, receipt.Key, ts)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, receipt.Value, value)
+	return receiptRestoreProof{key: receipt.Key, value: value, commitTS: ts}
 }
