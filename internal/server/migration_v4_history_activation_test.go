@@ -382,7 +382,8 @@ func TestV4HistoryFencesRefreshAdmission(t *testing.T) {
 
 func checkV4HistoryAdmissionRetry(t *testing.T, refusal error) {
 	t.Helper()
-	engine := &raftenginetest.StubEngine{}
+	// A nonempty pre-fence sample must not be reused after the election.
+	engine := &raftenginetest.StubEngine{StatusValue: raftengine.Status{Term: 6, ConfigurationIndex: 2}}
 	rt := newV4HistoryTarget(t, engine)
 	parent, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -534,35 +535,46 @@ func TestV4HistoryFencesDoNotRetryTerminalProposal(t *testing.T) {
 		{"native denial", raftengine.ErrNativeAdmissionDenied},
 		{"permanent rejection", raftengine.ErrProposalConfigurationChanged},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			for i, stage := range []string{"commit timestamp fence", "migration version identity"} {
+		for i, stage := range []string{"commit timestamp fence", "migration version identity"} {
+			t.Run(tc.name+"/"+stage, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					// A permanent refusal must return before even a short parent
-					// expires. Running the retry delay would mask the cause.
-					parent, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
-					defer cancel()
-					start := time.Now()
-					calls := 0
-					engine := &raftenginetest.StubEngine{ProposeFunc: func(ctx context.Context, _ []byte) (*raftengine.ProposalResult, error) {
-						calls++
-						require.NoError(t, ctx.Err())
-						if calls == i+1 {
-							return nil, tc.cause
-						}
-						return &raftengine.ProposalResult{CommitIndex: uint64(calls)}, nil
-					}}
-					err := waitV4HistoryFences(parent, newV4HistoryTarget(t, engine))
-					require.ErrorIs(t, err, tc.cause)
-					require.NotErrorIs(t, err, raftadmission.ErrStale)
-					require.ErrorContains(t, err, stage)
-					require.NotErrorIs(t, err, context.DeadlineExceeded)
-					require.Equal(t, i+1, calls)
-					require.NoError(t, parent.Err())
-					require.Zero(t, time.Since(start))
+					checkV4TerminalProposal(t, i+1, stage, tc.cause)
 				})
-			}
-		})
+			})
+		}
 	}
+}
+
+func checkV4TerminalProposal(t *testing.T, failAt int, stage string, cause error) {
+	t.Helper()
+	// A permanent refusal must return before even a short parent expires.
+	// Running the retry delay would mask the cause.
+	parent, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	calls := 0
+	engine := &raftenginetest.StubEngine{ProposeFunc: func(ctx context.Context, _ []byte) (*raftengine.ProposalResult, error) {
+		calls++
+		require.NoError(t, ctx.Err())
+		require.LessOrEqual(t, calls, failAt)
+		if calls == failAt {
+			return nil, cause
+		}
+		return &raftengine.ProposalResult{CommitIndex: uint64(calls)}, nil
+	}}
+	check := func(err error) {
+		t.Helper()
+		require.ErrorIs(t, err, cause)
+		require.NotErrorIs(t, err, raftadmission.ErrStale)
+		require.ErrorContains(t, err, stage)
+		require.NotErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, failAt, calls)
+		require.NoError(t, parent.Err())
+		require.Zero(t, time.Since(start))
+	}
+	check(waitV4HistoryFences(parent, newV4HistoryTarget(t, engine)))
+	calls = 0
+	check(checkV4HistoryPublicationBlocked(t, engine))
 }
 
 func TestV4HistoryFencesReleaseOnInterruptedProposal(t *testing.T) {
