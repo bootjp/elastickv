@@ -985,11 +985,18 @@ func TestV4ReservationRemoteRefusals(t *testing.T) {
 	}
 }
 
-func checkV4ReservationRefusal(t *testing.T, refusal error, phaseD, retry bool) {
-	t.Helper()
+func v4ReservationRefusalForms(refusal error) []error {
+	if v4ReservationRemoteStatus(refusal) == nil {
+		return []error{refusal}
+	}
 	// A wrapped handler can emit the inner status as the wire message.
 	wrapped := errors.WithStack(status.Error(status.Code(refusal), refusal.Error()))
-	for _, wire := range []error{refusal, wrapped} {
+	return []error{refusal, wrapped}
+}
+
+func checkV4ReservationRefusal(t *testing.T, refusal error, phaseD, retry bool) {
+	t.Helper()
+	for _, wire := range v4ReservationRefusalForms(refusal) {
 		synctest.Test(t, func(t *testing.T) {
 			calls := 0
 			parent, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -1421,6 +1428,8 @@ func TestV4ReservationChecksAppliedWindow(t *testing.T) {
 	}{
 		{"replay", 9, 10, 10, false},
 		{"older window", 8, 9, 10, false},
+		// An omitted proto3 floor is zero, even after a durable allocation.
+		{"omitted previous floor", 0, 11, 11, false},
 		{"stale previous floor", 9, 11, 11, false},
 		{"past the durable end", 10, 12, 11, false},
 		{"no allocation", 10, 11, 10, false},
@@ -1578,10 +1587,12 @@ func TestV4ReservationRefreshesAppliedWindow(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, phaseD := range []bool{false, true} {
-				for _, fresh := range []bool{false, true} {
-					synctest.Test(t, func(t *testing.T) {
-						checkV4ReservationAfterRefusal(t, tc.refusal, phaseD, fresh)
-					})
+				for _, wire := range v4ReservationRefusalForms(tc.refusal) {
+					for _, fresh := range []bool{false, true} {
+						synctest.Test(t, func(t *testing.T) {
+							checkV4ReservationAfterRefusal(t, wire, phaseD, fresh)
+						})
+					}
 				}
 			}
 		})
