@@ -1369,13 +1369,16 @@ func TestV4ReservationParentInterruptsRPC(t *testing.T) {
 
 func TestV4ReservationCanceledDuringBackoff(t *testing.T) {
 	for _, phaseD := range []bool{false, true} {
-		for _, wantCalls := range []int{1, 2} {
+		for _, wantCalls := range []int{0, 1, 2} {
 			synctest.Test(t, func(t *testing.T) {
 				parent, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				calls := 0
-				var requested time.Time
-				floor, err := runV4ReservationProbe(t, parent, phaseD, func(context.Context, *pb.GetTimestampResponse) (bool, error) {
+				calls, lookups := 0, 0
+				requested := time.Now()
+				if wantCalls == 0 {
+					cancel()
+				}
+				caller, leader := newV4ReservationPeers(t, phaseD, newV4ReservationState(t, phaseD), func(context.Context, *pb.GetTimestampResponse) (bool, error) {
 					calls++
 					if calls == wantCalls {
 						const delay = 20 * time.Millisecond
@@ -1384,10 +1387,18 @@ func TestV4ReservationCanceledDuringBackoff(t *testing.T) {
 					}
 					return true, raftadmission.ErrStale
 				})
+				caller.sessionGeneration = func() uint64 {
+					lookups++
+					return 1
+				}
+				floor, err := requestV4DedicatedTimestamp(parent, caller, leader, phaseD)
 				require.ErrorIs(t, err, context.Canceled)
-				require.ErrorIs(t, err, raftadmission.ErrStale)
+				if wantCalls != 0 {
+					require.ErrorIs(t, err, raftadmission.ErrStale)
+				}
 				require.Zero(t, floor)
 				require.Equal(t, wantCalls, calls)
+				require.Equal(t, wantCalls, lookups)
 				require.Equal(t, requested, time.Now())
 			})
 		}
@@ -1511,23 +1522,34 @@ func TestV4ReservationDeadlineBeforeNotification(t *testing.T) {
 		{"within retry", 20 * time.Millisecond, true, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				parent := v4PendingDeadline{Context: t.Context(), at: time.Now().Add(tc.until)}
-				calls := 0
-				floor, err := runV4ReservationProbe(t, parent, true, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
-					calls++
-					if tc.retry && calls == 1 {
-						return true, raftadmission.ErrStale
+			for _, phaseD := range []bool{false, true} {
+				synctest.Test(t, func(t *testing.T) {
+					parent := v4PendingDeadline{Context: t.Context(), at: time.Now().Add(tc.until)}
+					calls, lookups := 0, 0
+					state := newV4ReservationState(t, phaseD)
+					caller, leader := newV4ReservationPeers(t, phaseD, state, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
+						calls++
+						if tc.retry && calls == 1 {
+							return true, raftadmission.ErrStale
+						}
+						time.Sleep(time.Until(parent.at))
+						require.NoError(t, ctx.Err())
+						applyV4ReservationEnd(t, state, 11)
+						return true, nil
+					})
+					// A lookup also acquires the owner's non-cancelable lock.
+					caller.sessionGeneration = func() uint64 {
+						lookups++
+						return 1
 					}
-					time.Sleep(time.Until(parent.at))
-					require.NoError(t, ctx.Err())
-					return true, nil
+					floor, err := requestV4DedicatedTimestamp(parent, caller, leader, phaseD)
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.Equal(t, tc.wantCalls, lookups)
+					require.Equal(t, tc.wantCalls, calls)
+					require.Equal(t, parent.at, time.Now())
+					require.Zero(t, floor)
 				})
-				require.ErrorIs(t, err, context.DeadlineExceeded)
-				require.Equal(t, tc.wantCalls, calls)
-				require.Equal(t, parent.at, time.Now())
-				require.Zero(t, floor)
-			})
+			}
 		})
 	}
 }
@@ -1830,17 +1852,21 @@ func TestV4ReservationRequiresCutoverEvidence(t *testing.T) {
 		for _, id := range []uint64{1, 2} {
 			for _, missing := range []string{"data group", "store for group"} {
 				t.Run(fmt.Sprintf("%s/peer=%d/group=%d", missing, peer, id), func(t *testing.T) {
-					checkV4MissingCutoverEvidence(t, peer, id, missing)
+					checkV4MissingCutoverEvidence(t, peer, id, missing, 42)
 				})
 			}
 		}
 	}
-	t.Run("seed at legacy allocation", func(t *testing.T) {
-		checkV4MissingCutoverEvidence(t, 0, 0, "seed")
-	})
+	// The largest data commit is 100. Both equality and a legacy
+	// allocation above that value must stop the first reservation.
+	for _, legacy := range []uint64{100, 101} {
+		t.Run(fmt.Sprintf("seed=100/legacy=%d", legacy), func(t *testing.T) {
+			checkV4MissingCutoverEvidence(t, 0, 0, "seed", legacy)
+		})
+	}
 }
 
-func checkV4MissingCutoverEvidence(t *testing.T, peer int, id uint64, missing string) {
+func checkV4MissingCutoverEvidence(t *testing.T, peer int, id uint64, missing string, legacy uint64) {
 	t.Helper()
 	state := kv.NewTSOStateMachine(kv.NewHLC())
 	calls := 0
@@ -1850,14 +1876,13 @@ func checkV4MissingCutoverEvidence(t *testing.T, peer int, id uint64, missing st
 	})
 	peers := v4CutoverTestPeers(t, leader, caller)
 	want := fmt.Sprintf("TSO peer %d missing %s %d", peer, missing, id)
-	legacy := uint64(42)
 	switch missing {
 	case "data group":
 		delete(peers[peer].shards, id)
 	case "store for group":
 		peers[peer].shards[id] = &kv.ShardGroup{}
 	case "seed":
-		legacy, want = 100, "missing seeded data above legacy allocation"
+		want = "missing seeded data above legacy allocation"
 	}
 	applyV4ReservationEnd(t, state, legacy)
 	failure := &v4ReservationFailure{TB: t}
