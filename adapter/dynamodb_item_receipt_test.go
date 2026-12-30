@@ -69,6 +69,7 @@ type itemFormatCoordinator struct {
 	otherDefault      bool
 	rejectBeforeApply bool
 	allowFollowup     bool
+	beforeConflict    func(uint64)
 	firstLock         func(*kv.OperationGroup[kv.OP]) error
 }
 
@@ -97,6 +98,9 @@ func (c *itemFormatCoordinator) Dispatch(ctx context.Context, req *kv.OperationG
 		return nil, c.err
 	}
 	if len(c.writes) > 1 {
+		if c.beforeConflict != nil {
+			c.beforeConflict(req.CommitTS)
+		}
 		return nil, store.ErrWriteConflict
 	}
 	return c.applyFirstWrite(ctx, req)
@@ -495,4 +499,26 @@ func TestItemWriteDedupLostReplyRecreatedTable(t *testing.T) {
 	_, err = st.GetAt(t.Context(), old, ^uint64(0))
 	require.ErrorIs(t, err, store.ErrKeyNotFound)
 	require.Equal(t, []string{"3"}, readListValues(t, server, schema))
+}
+
+func TestItemWriteDedupSupersededFirstProof(t *testing.T) {
+	for _, active := range []bool{false, true} {
+		server, st, coord := newItemFormatServer(t, active)
+		coord.err = store.ErrWriteConflict
+		coord.beforeConflict = func(ts uint64) {
+			first := coord.writes[0]
+			key := kv.PrimaryKeyForElems(first.Elems)
+			if active {
+				key = first.PrimaryKey
+			}
+			next, err := kv.TxnMeta{PrimaryKey: key, CommitTS: ts + 1, AttemptID: []byte("different-writer"), DynamoItemReceipt: active}.AttemptReceiptMutation()
+			require.NoError(t, err)
+			require.NoError(t, st.PutAt(t.Context(), next.Key, next.Value, ts+1, 0))
+		}
+		plan, err := server.updateItemWithRetry(t.Context(), appendListInput())
+		require.NoError(t, err)
+		require.NotNil(t, plan)
+		require.Len(t, coord.writes, 2)
+		require.Equal(t, []string{"1", "2", "3"}, readListValues(t, server, dedupItemTable()))
+	}
 }

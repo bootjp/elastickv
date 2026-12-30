@@ -149,3 +149,24 @@ func TestDynamoItemIndexedDelete(t *testing.T) {
 	_, err = marshalDynamoItemFrame(req)
 	require.ErrorIs(t, err, ErrInvalidRequest)
 }
+
+func TestDynamoItemPreviousCommitBounds(t *testing.T) {
+	key := []byte(DynamoItemPrefix + "table|1|a")
+	for _, prev := range []uint64{0, 9, 10, 11, 19, 20, 21} {
+		req := itemReceiptRequest(key, 10, 20, prev, "v")
+		want := prev == 0 || prev > 10 && prev < 20
+		op := &OperationGroup[OP]{IsTxn: true, StartTS: 10, CommitTS: 20, PrevCommitTS: prev, PrimaryKey: key, TxnAttemptID: []byte("original-attempt"), DynamoItemReceipt: true, Elems: []*Elem[OP]{{Op: Put, Key: key, Value: []byte("v")}}}
+		require.Equal(t, want, validItemAttemptOperation(op))
+		_, stampErr := DecodeTxnMetaForLeaderStamp(req)
+		raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(req)
+		require.NoError(t, err)
+		_, decodeErr := DecodeDynamoItemRaftPayload(append([]byte(raftengine.DynamoItemFrame), raw...))
+		if want {
+			require.NoError(t, stampErr)
+			require.NoError(t, decodeErr)
+		} else {
+			require.ErrorIs(t, stampErr, ErrTxnInvalidMeta)
+			require.ErrorIs(t, decodeErr, ErrInvalidRequest)
+		}
+	}
+}

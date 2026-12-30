@@ -108,7 +108,11 @@ func DecodeTxnMetaForLeaderStamp(req *pb.Request) (TxnMeta, error) {
 }
 
 func validStampCandidate(meta TxnMeta, startTS uint64) bool {
-	return pendingDynamoItemMeta(meta) || (validDynamoItemMeta(meta) && meta.CommitTS > startTS)
+	return pendingDynamoItemMeta(meta) || validStampedItem(meta, startTS)
+}
+
+func validStampedItem(meta TxnMeta, startTS uint64) bool {
+	return validDynamoItemMeta(meta) && meta.CommitTS > startTS && (meta.PrevCommitTS == 0 || meta.PrevCommitTS > startTS)
 }
 
 func validItemOps(elems []*Elem[OP]) bool {
@@ -136,7 +140,7 @@ func validDynamoItemRequest(req *pb.Request) bool {
 	}
 	header := req.Mutations[0]
 	meta, muts, err := extractTxnMeta(req.Mutations)
-	if err != nil || !meta.DynamoItemReceipt || meta.CommitTS <= req.Ts || !validDynamoHeader(header) || !bytes.Equal(header.Value, EncodeTxnMeta(meta)) {
+	if err != nil || !meta.DynamoItemReceipt || !validStampedItem(meta, req.Ts) || !validDynamoHeader(header) || !bytes.Equal(header.Value, EncodeTxnMeta(meta)) {
 		return false
 	}
 	return validItemWrites(meta.PrimaryKey, muts)

@@ -40,7 +40,10 @@ func TestDynamoItemInvalidMetadata(t *testing.T) {
 		{PrimaryKey: []byte(DynamoItemPrefix + "t|1|a"), AttemptID: []byte("original-attempt"), CommitTS: 10, LockTTLms: 1},
 	} {
 		m.DynamoItemReceipt = true
-		_, err := DecodeTxnMeta(EncodeTxnMeta(m))
-		require.Error(t, err)
+		require.Nil(t, EncodeTxnMeta(m))
+		raw := encodeDynamoItemMeta(m)
+		require.NotEmpty(t, raw)
+		_, err := DecodeTxnMeta(raw)
+		require.ErrorIs(t, err, ErrTxnInvalidMeta)
 	}
 }

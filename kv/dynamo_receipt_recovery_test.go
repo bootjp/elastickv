@@ -168,3 +168,24 @@ func TestDynamoReceiptBeforeActivation(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, found)
 }
+
+func TestDynamoReceiptRejectDifferentConfigurationAtApply(t *testing.T) {
+	st, err := store.NewPebbleStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	f := newKVFSMWithHLC(st, NewHLC(), WithRouteHistory(nil, 1))
+	frames := receiptCutFrames(t, []byte(DynamoItemPrefix+"table|1|a"))
+	for i, frame := range frames[:2] {
+		f.SetApplyIndex(uint64(i + 1))
+		require.Nil(t, f.Apply(frame))
+	}
+	f.SetApplyIndex(3)
+	marker := dynamoActivationMarker(1, raftengine.NativeConfiguration{Index: 2, Voters: []uint64{1}})
+	require.IsType(t, (*haltApplyResponse)(nil), f.Apply(marker))
+	idx, present := g17AppliedIndex(t, st)
+	require.True(t, present)
+	require.Equal(t, uint64(2), idx)
+	got, err := readDynamoActivation(t.Context(), st, 1)
+	require.NoError(t, err)
+	require.Nil(t, got)
+}
