@@ -9,6 +9,7 @@ import (
 	"github.com/bootjp/elastickv/internal/s3keys"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
@@ -189,8 +190,10 @@ func TestS3OffloadedChunkRefsFlushAtMetaBatchLimit(t *testing.T) {
 	t.Parallel()
 
 	coordinator := &recordingS3MetaCoordinator{}
+	st := store.NewMVCCStore()
+	defer st.Close()
 	uploader := &s3ChunkUploader{
-		server: &S3Server{coordinator: coordinator},
+		server: &S3Server{coordinator: coordinator, store: st},
 		ctx:    context.Background(),
 		cfg:    s3ChunkUploadConfig{offloaded: true},
 	}

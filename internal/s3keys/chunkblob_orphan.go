@@ -68,6 +68,7 @@ const (
 	OrphanReasonQueueOwnsIt       = "queue_owns_it"
 	OrphanReasonRecordUnreadable  = "record_unreadable"
 	OrphanReasonPending           = "pending"
+	OrphanReasonWriterPinned      = "writer_pinned"
 	OrphanReasonPayloadChanged    = "payload_changed"
 )
 
@@ -148,9 +149,17 @@ func chunkRefRCIsZero(rcValue []byte, rcFound bool) bool {
 	return ok && rc.Count == 0
 }
 
+// ChunkBlobOrphanReference holds the count and any writer protection
+// observed together, after listing local payload versions.
+type ChunkBlobOrphanReference struct {
+	Value  []byte
+	Found  bool
+	Pinned bool
+}
+
 // ChunkBlobOrphanStore is the replicated state the scan consults.
 type ChunkBlobOrphanStore interface {
-	ReadChunkRefRC(ctx context.Context, sha [chunkBlobSHA256Bytes]byte) ([]byte, bool, error)
+	ReadOrphanReference(ctx context.Context, sha [chunkBlobSHA256Bytes]byte) (ChunkBlobOrphanReference, error)
 	// GCQueueEntryExists reports whether any queue entry references
 	// this SHA. The scan only needs presence, not the timestamp, so
 	// this stays a cheaper question than a range scan.
@@ -362,6 +371,26 @@ func (s *ChunkBlobOrphanScanner) pruneMarks(blobs []LocalChunkBlob) {
 	}
 }
 
+func (s *ChunkBlobOrphanScanner) classifyOrphan(ctx context.Context, blob LocalChunkBlob, boundary uint64) (ChunkBlobOrphanDecision, error) {
+	ref, err := s.store.ReadOrphanReference(ctx, blob.ContentSHA256)
+	if err != nil {
+		return ChunkBlobOrphanDecision{}, errors.Wrapf(err, "orphan scan: read reference for %x", blob.ContentSHA256[:4])
+	}
+	if ref.Pinned {
+		return ChunkBlobOrphanDecision{Verdict: OrphanKeep, Reason: OrphanReasonWriterPinned}, nil
+	}
+	// Only a decodable zero count can change the verdict on a queue
+	// lookup. Keep the common referenced case to one metadata read.
+	var queueFound bool
+	if chunkRefRCIsZero(ref.Value, ref.Found) {
+		queueFound, err = s.store.GCQueueEntryExists(ctx, blob.ContentSHA256)
+		if err != nil {
+			return ChunkBlobOrphanDecision{}, errors.Wrapf(err, "orphan scan: queue lookup for %x", blob.ContentSHA256[:4])
+		}
+	}
+	return ClassifyChunkBlobOrphan(blob, boundary, ref.Value, ref.Found, queueFound), nil
+}
+
 func (s *ChunkBlobOrphanScanner) scanBlob(
 	ctx context.Context, blob LocalChunkBlob, boundary uint64,
 ) error {
@@ -373,26 +402,10 @@ func (s *ChunkBlobOrphanScanner) scanBlob(
 		return nil
 	}
 
-	rcValue, rcFound, err := s.store.ReadChunkRefRC(ctx, blob.ContentSHA256)
+	decision, err := s.classifyOrphan(ctx, blob, boundary)
 	if err != nil {
-		return errors.Wrapf(err, "orphan scan: read reference count for %x", blob.ContentSHA256[:4])
+		return err
 	}
-	queueFound := false
-	if chunkRefRCIsZero(rcValue, rcFound) {
-		// Consulted ONLY for a decodable zero count, because that is the
-		// only state where the answer can change the verdict. Gating on
-		// rcFound alone meant every old, healthy, still-referenced blob
-		// paid for a replicated queue read before the classifier looked
-		// at its count -- making the hourly scan's read cost
-		// proportional to the whole retained dataset instead of to the
-		// blobs that could actually be orphans.
-		queueFound, err = s.store.GCQueueEntryExists(ctx, blob.ContentSHA256)
-		if err != nil {
-			return errors.Wrapf(err, "orphan scan: queue lookup for %x", blob.ContentSHA256[:4])
-		}
-	}
-
-	decision := ClassifyChunkBlobOrphan(blob, boundary, rcValue, rcFound, queueFound)
 	if decision.Verdict != OrphanReclaim {
 		s.observer.ObserveChunkBlobOrphan(OrphanKeep, decision.Reason)
 		s.dropMark(blob.ContentSHA256)
