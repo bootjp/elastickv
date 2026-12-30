@@ -833,6 +833,8 @@ func TestV4ReservationSessionChange(t *testing.T) {
 		{"stable denial", peersession.ErrDenied, []uint64{1}, false},
 		{"stable after rotation", peersession.ErrDenied, []uint64{2, 2}, false},
 		{"two rotations", peersession.ErrDenied, []uint64{2, 3}, true},
+		{"two rotations in one handshake", peersession.ErrDenied, []uint64{3}, true},
+		{"stable after skipped generation", peersession.ErrDenied, []uint64{3, 3}, false},
 		{"owner closed", peersession.ErrDenied, []uint64{0}, false},
 		{"remote denial", status.Error(codes.PermissionDenied, peersession.ErrDenied.Error()), []uint64{2}, false},
 		{"outcome unknown", errors.Join(peersession.ErrDenied, kv.ErrTransactionOutcomeUnknown), []uint64{2}, false},
@@ -1495,9 +1497,12 @@ func TestV4ReservationLateApplyAfterDisconnect(t *testing.T) {
 				}
 				for _, interrupted := range []int{1, 2, 3} {
 					for _, duringLookup := range []bool{false, true} {
-						synctest.Test(t, func(t *testing.T) {
-							checkV4LateApply(t, phaseD, tc.refusal, interrupted, duringLookup)
-						})
+						// A single timestamp may cross a physical HLC boundary.
+						for _, w := range []struct{ before, end uint64 }{{10, 11}, {42, 1 << kv.HLCLogicalBits}} {
+							synctest.Test(t, func(t *testing.T) {
+								checkV4LateApply(t, phaseD, tc.refusal, interrupted, duringLookup, w.before, w.end)
+							})
+						}
 					}
 				}
 				synctest.Test(t, func(t *testing.T) {
@@ -1536,10 +1541,10 @@ func checkV4UnchangedAfterDisconnect(t *testing.T, phaseD bool, refusal error) {
 	require.Equal(t, uint64(43), state.AllocationFloor())
 }
 
-func checkV4LateApply(t *testing.T, phaseD bool, refusal error, interrupted int, duringLookup bool) {
+func checkV4LateApply(t *testing.T, phaseD bool, refusal error, interrupted int, duringLookup bool, before, end uint64) {
 	t.Helper()
 	state := newV4ReservationState(t, phaseD)
-	applyV4ReservationEnd(t, state, 10)
+	applyV4ReservationEnd(t, state, before)
 	applied := make(chan any, 1)
 	calls := 0
 	caller, leader := newV4ReservationPeers(t, phaseD, state, func(ctx context.Context, r *pb.GetTimestampResponse) (bool, error) {
@@ -1558,13 +1563,13 @@ func checkV4LateApply(t *testing.T, phaseD bool, refusal error, interrupted int,
 				delay = 120 * time.Millisecond
 			}
 			time.AfterFunc(delay, func() {
-				applied <- state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOF\x01"), 11))
+				applied <- state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOF\x01"), end))
 			})
 			return true, refusal
 		}
 		// A later valid window must not mask an earlier lost allocation.
-		r.PreviousAllocationFloor, r.Timestamp = 11, 12
-		applyV4ReservationEnd(t, state, 12)
+		r.PreviousAllocationFloor, r.Timestamp = end, end+1
+		applyV4ReservationEnd(t, state, end+1)
 		return true, nil
 	})
 	if duringLookup {
@@ -1587,7 +1592,7 @@ func checkV4LateApply(t *testing.T, phaseD bool, refusal error, interrupted int,
 	require.ErrorIs(t, err, refusal)
 	require.Zero(t, floor)
 	require.Equal(t, interrupted, calls)
-	require.Equal(t, uint64(11), state.AllocationFloor())
+	require.Equal(t, end, state.AllocationFloor())
 }
 
 func TestV4ReservationInterruptedAcrossRefusals(t *testing.T) {
