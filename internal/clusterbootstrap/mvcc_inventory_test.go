@@ -482,7 +482,7 @@ func TestMVCCInventoryUnknownConfigurationEpoch(t *testing.T) {
 }
 
 func TestMVCCInventoryHistoryBlockers(t *testing.T) {
-	for _, h := range []*store.OfflineMVCCHistory{{Held: true}, {UnfinishedMigration: true}} {
+	for _, h := range []*store.OfflineMVCCHistory{{Held: true}, {UnfinishedMigration: true}, {PendingCompaction: true}} {
 		var r MVCCInventory
 		r.checkHistory(h)
 		require.Equal(t, []string{"history_or_export_pending"}, r.Blockers)

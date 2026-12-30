@@ -450,3 +450,15 @@ func TestMVCCInventoryDeclarationDigest(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, append(raw, ' '), 0o600))
 	require.NotEqual(t, before, check())
 }
+
+func TestMVCCInventoryPendingCompaction(t *testing.T) {
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, s.SetDurableAppliedIndex(2))
+	for _, pending := range []uint64{0, 5} {
+		require.NoError(t, s.savePendingMinRetainedTS(pending, pebble.Sync))
+		report, err := InspectOfflineMVCC(t.Context(), s.dir, s.db, 2)
+		require.NoError(t, err)
+		require.NotNil(t, report.History)
+		require.Equal(t, pending != 0, report.History.PendingCompaction)
+	}
+}

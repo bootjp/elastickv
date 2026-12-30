@@ -315,7 +315,7 @@ func (r *MVCCInventory) checkFSM() {
 func (r *MVCCInventory) checkHistory(h *store.OfflineMVCCHistory) {
 	if h == nil {
 		r.block("history_unknown")
-	} else if h.Held || h.UnfinishedMigration || h.PendingReclamations != 0 {
+	} else if h.Held || h.PendingCompaction || h.UnfinishedMigration || h.PendingReclamations != 0 {
 		r.block("history_or_export_pending")
 	}
 }

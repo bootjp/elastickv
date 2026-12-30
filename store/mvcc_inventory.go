@@ -43,6 +43,7 @@ type OfflineMVCCHistory struct {
 	Rebased             bool `json:"rebased"`
 	Held                bool `json:"held"`
 	HasCursor           bool `json:"has_cursor"`
+	PendingCompaction   bool `json:"pending_compaction"`
 	PendingReclamations int  `json:"pending_reclamations"`
 	UnfinishedMigration bool `json:"unfinished_migration"`
 }
@@ -210,17 +211,27 @@ func (s *pebbleStore) inspectOfflineHistory(ctx context.Context, applied uint64)
 	if err := s.readMVCCReclamationReceipts(); err != nil {
 		return nil, err
 	}
-	h := &OfflineMVCCHistory{Rebased: rebased, Held: held, HasCursor: len(hold.Cursor) > 0}
-	for _, state := range states {
-		if !s.reclamationOpen(state) {
-			h.PendingReclamations++
-		}
+	pending, err := s.findPendingMinRetainedTS()
+	if err != nil {
+		return nil, err
 	}
+	h := &OfflineMVCCHistory{Rebased: rebased, Held: held, HasCursor: len(hold.Cursor) > 0, PendingCompaction: pending != 0}
+	h.PendingReclamations = s.countPendingInventoryReclamations(states)
 	h.UnfinishedMigration, err = s.offlineMigrationPending(ctx)
 	if err != nil {
 		return nil, err
 	}
 	return h, nil
+}
+
+func (s *pebbleStore) countPendingInventoryReclamations(states []mvccReclamationState) int {
+	pending := 0
+	for _, state := range states {
+		if !s.reclamationOpen(state) {
+			pending++
+		}
+	}
+	return pending
 }
 
 func (s *pebbleStore) offlineMigrationPending(ctx context.Context) (bool, error) {
