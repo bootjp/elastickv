@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -276,6 +277,7 @@ func InspectMVCCSnapshotRange(ctx context.Context, input io.Reader, minimum, ind
 type OfflineMVCCSnapshotEvidence struct {
 	Activation           *OfflineMVCCActivation
 	ConfigurationMembers []uint64
+	ConfigurationIndex   uint64
 }
 
 // InspectMVCCSnapshotEvidence also returns control evidence of a verified v2 image.
@@ -314,6 +316,7 @@ type inventorySnapshotRows struct {
 	activation                                         MVCCActivation
 	hold                                               *MVCCHistoryHold
 	reclamations                                       []mvccReclamationState
+	reclaimedAnchors                                   map[string]uint64
 	minRetained, pendingRetained                       uint64
 	encrypted, protection                              bool
 }
@@ -356,6 +359,7 @@ func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, mi
 	return &OfflineMVCCSnapshotEvidence{
 		Activation:           offlineInventoryActivation(rows.activation),
 		ConfigurationMembers: rows.configuration.Members,
+		ConfigurationIndex:   rows.configuration.Index,
 	}, rows.unsupportedEvidence()
 }
 
@@ -413,6 +417,12 @@ func (r *inventorySnapshotRows) visit(raw, value []byte) error {
 }
 
 func (r *inventorySnapshotRows) visitSnapshotProjection(raw, value []byte, encrypted bool) error {
+	if !pebbleMemComparableKeys.isMeta(raw) && r.reclaimedAnchors != nil {
+		prefix, suffix := raw[:len(raw)-timestampSize], raw[len(raw)-timestampSize:]
+		if anchor := r.reclaimedAnchors[string(prefix)]; anchor != 0 && ^binary.BigEndian.Uint64(suffix) <= anchor {
+			return errors.WithStack(ErrMVCCHistoryRangeFence)
+		}
+	}
 	if r.configurationKey != nil && !r.configurationSeen {
 		if _, match := pebbleMemComparableKeys.exactVersion(raw, r.configurationKey); match {
 			r.configurationSeen = true
@@ -432,7 +442,18 @@ func (r *inventorySnapshotRows) readReclamations(key, value []byte) error {
 	if err != nil {
 		return err
 	}
-	return decodeOnlineTransfer(body, &r.reclamations)
+	if err := decodeOnlineTransfer(body, &r.reclamations); err != nil {
+		return err
+	}
+	// Native rows sort the metadata namespace before the user versions.
+	// Retain only the encoded key prefix and the largest reclaimed anchor.
+	r.reclaimedAnchors = make(map[string]uint64, len(r.reclamations))
+	for _, state := range r.reclamations {
+		raw := pebbleMemComparableKeys.point(state.Key, state.AnchorTS)
+		prefix := string(raw[:len(raw)-timestampSize])
+		r.reclaimedAnchors[prefix] = max(r.reclaimedAnchors[prefix], state.AnchorTS)
+	}
+	return nil
 }
 
 func (r *inventorySnapshotRows) visitRetentionMetadata(key, value []byte) error {

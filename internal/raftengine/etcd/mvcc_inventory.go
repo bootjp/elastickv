@@ -38,6 +38,7 @@ type OfflineMVCCWAL struct {
 	SnapshotTerm       uint64   `json:"snapshot_term,string"`
 	SnapshotFormat     string   `json:"snapshot_format"`
 	SnapshotMembers    []uint64 `json:"-"`
+	SnapshotEpoch      uint64   `json:"-"`
 	BaseDigest         string   `json:"base_sha256"`
 	CommittedDigest    string   `json:"committed_sha256"`
 	PhysicalDigest     string   `json:"wal_sha256"`
@@ -159,7 +160,7 @@ func inspectWALGeneration(ctx context.Context, image *baselineWALImage, snapshot
 	}
 	// Read membership before boundaryFromWALImage retains only the suffix
 	// after the snapshot. The prefix can prove the configuration index.
-	state, index, err := inventoryConfiguration(image, snapshot)
+	state, index, snapshotEpoch, err := inventoryConfiguration(image, snapshot)
 	if err != nil || len(state.GetVoters()) == 0 {
 		return nil, errors.Join(errors.New("missing committed membership"), err)
 	}
@@ -172,7 +173,7 @@ func inspectWALGeneration(ctx context.Context, image *baselineWALImage, snapshot
 		Term: b.Term, Commit: b.Commit, LastIndex: b.Last, FirstSegment: b.FirstSegment, LastSegment: b.LastSegment,
 		SnapshotIndex: b.SnapshotIndex, SnapshotTerm: b.SnapshotTerm, BaseDigest: hex.EncodeToString(b.BaseDigest[:]),
 		CommittedDigest: hex.EncodeToString(b.Committed[:]), PhysicalDigest: hex.EncodeToString(b.Physical[:]),
-		ConfigurationIndex: index, Voters: inventoryIDs(state.Voters), Learners: inventoryIDs(state.Learners),
+		ConfigurationIndex: index, SnapshotEpoch: snapshotEpoch, Voters: inventoryIDs(state.Voters), Learners: inventoryIDs(state.Learners),
 		Outgoing: inventoryIDs(state.VotersOutgoing), LearnersNext: inventoryIDs(state.LearnersNext), AutoLeave: state.GetAutoLeave(),
 		BoundIdentity: verifyWALIdentity(image.metadata, nil) != nil,
 	}, nil
@@ -372,36 +373,33 @@ func validateInventoryTransitions(image *baselineWALImage) error {
 // If the prefix was compacted and no committed change follows the
 // snapshot, its ConfState is still observable. Do not claim its index.
 // The stricter bootstrap check continues to require an independent epoch.
-func inventoryConfiguration(image *baselineWALImage, snapshot *raftpb.Snapshot) (*raftpb.ConfState, uint64, error) {
+func inventoryConfiguration(image *baselineWALImage, snapshot *raftpb.Snapshot) (*raftpb.ConfState, uint64, uint64, error) {
 	if err := validateInventoryTransitions(image); err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	meta := snapshot.GetMetadata()
 	if meta.GetIndex() == 0 {
-		return baselineReplayedConfiguration(image, snapshot, BaselineStoreProof{})
+		state, index, err := baselineReplayedConfiguration(image, snapshot, BaselineStoreProof{})
+		return state, index, 0, err
 	}
-	state, err := inventorySnapshotMembership(image, meta.GetConfState())
+	snapshotProgress, err := inventorySnapshotMembership(image, meta.GetConfState())
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
+	var snapshotEpoch uint64
 	// A conflicting entry at the cut makes the retained history unsuitable
 	// for proving the configuration epoch of the received snapshot.
-	retained := inventoryCutTermMatches(image, meta.GetIndex(), meta.GetTerm()) && inventoryHasPrefix(image, meta.GetIndex())
-	tailChange := baselineTailChangesConfiguration(image, meta.GetIndex())
-	// Bootstrap can derive the epoch from the tail alone. Inventory must
-	// also check the snapshot against any complete retained history.
-	if retained && tailChange {
-		if _, err := baselineFullPrefixConfiguration(image, snapshot); err != nil {
-			return nil, 0, err
+	if inventoryCutTermMatches(image, meta.GetIndex(), meta.GetTerm()) && inventoryHasPrefix(image, meta.GetIndex()) {
+		snapshotEpoch, err = baselineFullPrefixConfiguration(image, snapshot)
+		if err != nil {
+			return nil, 0, 0, err
 		}
 	}
-	if retained || tailChange {
-		return baselineReplayedConfiguration(image, snapshot, BaselineStoreProof{})
-	}
-	return state, 0, nil
+	current, err := baselineReplayConfigurationTail(image, snapshot, snapshotProgress, snapshotEpoch)
+	return snapshotProgress.ConfState(), current, snapshotEpoch, err
 }
 
-func inventorySnapshotMembership(image *baselineWALImage, state *raftpb.ConfState) (*raftpb.ConfState, error) {
+func inventorySnapshotMembership(image *baselineWALImage, state *raftpb.ConfState) (*tracker.ProgressTracker, error) {
 	if state == nil {
 		return nil, errors.New("missing snapshot membership")
 	}
@@ -415,7 +413,7 @@ func inventorySnapshotMembership(image *baselineWALImage, state *raftpb.ConfStat
 	if err := state.Equivalent(restored); err != nil {
 		return nil, errors.WithStack(err)
 	}
-	return restored, nil
+	return &p, nil
 }
 
 func inventoryIDs(ids []uint64) []string {

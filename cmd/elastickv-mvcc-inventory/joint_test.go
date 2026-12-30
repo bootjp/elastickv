@@ -19,20 +19,24 @@ import (
 )
 
 func TestInventoryJointMembershipOutput(t *testing.T) {
-	for _, leaveJoint := range []bool{false, true} {
-		name := "joint"
-		if leaveJoint {
-			name = "left joint"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		transition raftpb.ConfChangeTransition
+		leaveJoint bool
+	}{
+		{"explicit joint", raftpb.ConfChangeTransitionJointExplicit, false},
+		{"implicit joint", raftpb.ConfChangeTransitionJointImplicit, false},
+		{"left joint", raftpb.ConfChangeTransitionJointExplicit, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(raftbootstrap.MarkerLegacyFenced), 0o600))
 			changes := []*raftpb.ConfChangeV2{
 				{Changes: []*raftpb.ConfChangeSingle{{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(7)}}},
 				{Changes: []*raftpb.ConfChangeSingle{{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(8)}}},
-				{Transition: raftpb.ConfChangeTransitionJointExplicit.Enum(), Changes: []*raftpb.ConfChangeSingle{{Type: raftpb.ConfChangeAddLearnerNode.Enum(), NodeId: proto.Uint64(8)}}},
+				{Transition: tc.transition.Enum(), Changes: []*raftpb.ConfChangeSingle{{Type: raftpb.ConfChangeAddLearnerNode.Enum(), NodeId: proto.Uint64(8)}}},
 			}
-			if leaveJoint {
+			if tc.leaveJoint {
 				changes = append(changes, &raftpb.ConfChangeV2{})
 			}
 			entries := make([]*raftpb.Entry, 0, len(changes))
@@ -57,9 +61,10 @@ func TestInventoryJointMembershipOutput(t *testing.T) {
 			require.NotNil(t, report.WAL)
 			require.Equal(t, []string{"7"}, report.WAL.Voters)
 			require.Equal(t, commit, report.WAL.ConfigurationIndex)
+			require.Equal(t, tc.transition == raftpb.ConfChangeTransitionJointImplicit && !tc.leaveJoint, report.WAL.AutoLeave)
 			require.NotNil(t, report.FSM)
 			require.Equal(t, commit, report.FSM.AppliedIndex)
-			if leaveJoint {
+			if tc.leaveJoint {
 				require.Empty(t, report.WAL.Outgoing)
 				require.Empty(t, report.WAL.LearnersNext)
 				require.Equal(t, []string{"8"}, report.WAL.Learners)

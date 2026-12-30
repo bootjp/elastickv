@@ -34,6 +34,7 @@ type MVCCInventory struct {
 	snapshotActivation *store.OfflineMVCCActivation
 	snapshotNativeV2   bool
 	snapshotMembers    []uint64
+	snapshotEpoch      uint64
 }
 
 type MVCCInventoryFiles struct {
@@ -186,7 +187,7 @@ func (r *MVCCInventory) readInventoryFSM(ctx context.Context, dir string) {
 }
 
 func (r *MVCCInventory) snapshotActivationMismatch() bool {
-	if !r.snapshotNativeV2 {
+	if !r.snapshotNativeV2 || r.FSM.EncryptedRowsOrRegistry || r.FSM.EncryptionCheckpoint {
 		return false
 	}
 	live := r.FSM.Activation
@@ -359,9 +360,7 @@ func (r *MVCCInventory) checkRaft() {
 	if r.WAL.SnapshotIndex != 0 && r.WAL.SnapshotFormat != "EKVPBBL2" {
 		r.block("legacy_or_unknown_snapshot")
 	}
-	if len(r.snapshotMembers) != 0 && !slices.Equal(r.snapshotMembers, r.WAL.SnapshotMembers) {
-		r.block("snapshot_configuration_members_mismatch")
-	}
+	r.checkSnapshotConfiguration()
 	if r.WAL.ExternalOrigin {
 		r.block("verify_external_receipt")
 	}
@@ -370,6 +369,15 @@ func (r *MVCCInventory) checkRaft() {
 	}
 	if len(r.WAL.Outgoing) != 0 || len(r.WAL.LearnersNext) != 0 {
 		r.block("joint_configuration")
+	}
+}
+
+func (r *MVCCInventory) checkSnapshotConfiguration() {
+	if len(r.snapshotMembers) != 0 && !slices.Equal(r.snapshotMembers, r.WAL.SnapshotMembers) {
+		r.block("snapshot_configuration_members_mismatch")
+	}
+	if r.snapshotEpoch != 0 && r.WAL.SnapshotEpoch != 0 && r.snapshotEpoch != r.WAL.SnapshotEpoch {
+		r.block("snapshot_configuration_epoch_mismatch")
 	}
 }
 
@@ -451,6 +459,7 @@ func (r *MVCCInventory) inspectSnapshot(ctx context.Context, payload io.Reader, 
 		r.snapshotNativeV2 = true
 		r.snapshotActivation = evidence.Activation
 		r.snapshotMembers = evidence.ConfigurationMembers
+		r.snapshotEpoch = evidence.ConfigurationIndex
 	}
 	return format, errors.WithStack(err)
 }

@@ -542,6 +542,12 @@ func TestMVCCInventorySnapshotRejectsReclamationReleaseBeyondCut(t *testing.T) {
 	require.ErrorIs(t, err, ErrStaleMVCCHistoryHold)
 	_, err = InspectMVCCSnapshotRange(t.Context(), bytes.NewReader(body), 0, 16)
 	require.NoError(t, err)
+	require.NoError(t, st.PutAt(t.Context(), reclamation.Key, []byte("retained"), reclamation.AnchorTS+1, 0))
+	_, err = InspectMVCCSnapshotRange(t.Context(), bytes.NewReader(inventorySnapshotBytes(t, st)), 0, 16)
+	require.NoError(t, err)
+	require.NoError(t, st.PutAt(t.Context(), reclamation.Key, []byte("must be absent"), reclamation.AnchorTS, 0))
+	_, err = InspectMVCCSnapshotRange(t.Context(), bytes.NewReader(inventorySnapshotBytes(t, st)), 0, 16)
+	require.ErrorIs(t, err, ErrMVCCHistoryRangeFence)
 }
 
 func TestMVCCInventorySnapshotChecksNewestConfiguration(t *testing.T) {

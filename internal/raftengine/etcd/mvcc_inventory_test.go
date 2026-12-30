@@ -28,6 +28,17 @@ func TestMVCCInventorySnapshotVerificationCancellation(t *testing.T) {
 	cut := &inventoryPayloadCancelContext{Context: ctx, cancel: cancel}
 	require.ErrorIs(t, verifyFSMSnapshotFileWithContext(cut, path, crc, true), context.Canceled)
 	require.GreaterOrEqual(t, cut.reads, 2)
+
+	// The origin check must also forward cancellation while hashing the payload.
+	file, err := os.Open(path)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, file.Close()) }()
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	cut = &inventoryPayloadCancelContext{Context: ctx, cancel: cancel}
+	_, _, err = verifiedExternalRestorePayloadContext(cut, file, crc)
+	require.ErrorIs(t, err, context.Canceled)
+	require.GreaterOrEqual(t, cut.reads, 2)
 }
 
 func TestMVCCInventoryInlineSnapshotReadCancellation(t *testing.T) {
@@ -134,12 +145,12 @@ func TestMVCCInventoryCommittedMembersOnly(t *testing.T) {
 		index := uint64(i + 1)
 		image.entries[index] = &raftpb.Entry{Index: proto.Uint64(index), Term: proto.Uint64(2), Type: raftpb.EntryConfChange.Enum(), Data: data}
 	}
-	conf, idx, err := inventoryConfiguration(image, &raftpb.Snapshot{})
+	conf, idx, _, err := inventoryConfiguration(image, &raftpb.Snapshot{})
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), idx)
 	require.Equal(t, []uint64{7}, conf.GetVoters())
 	image.hardState.Commit = proto.Uint64(2)
-	conf, idx, err = inventoryConfiguration(image, &raftpb.Snapshot{})
+	conf, idx, _, err = inventoryConfiguration(image, &raftpb.Snapshot{})
 	require.NoError(t, err)
 	require.Equal(t, uint64(2), idx)
 	require.ElementsMatch(t, []uint64{7, 8}, conf.GetVoters())
@@ -346,7 +357,7 @@ func TestMVCCInventoryUnknownTransition(t *testing.T) {
 	})
 	require.NoError(t, err)
 	image.entries[1] = &raftpb.Entry{Index: proto.Uint64(1), Term: proto.Uint64(1), Type: raftpb.EntryConfChangeV2.Enum(), Data: data}
-	_, _, err = inventoryConfiguration(image, &raftpb.Snapshot{})
+	_, _, _, err = inventoryConfiguration(image, &raftpb.Snapshot{})
 	require.ErrorContains(t, err, "unknown configuration transition")
 	require.NotContains(t, err.Error(), "private membership context")
 }
@@ -372,7 +383,7 @@ func TestMVCCInventorySnapshotWithCommittedChange(t *testing.T) {
 				delete(image.entries, 2)
 				delete(image.entries, 3)
 				image.entryIndexes = []uint64{1}
-				_, index, err := inventoryConfiguration(image, snapshot)
+				_, index, _, err := inventoryConfiguration(image, snapshot)
 				require.NoError(t, err)
 				require.Zero(t, index)
 			}

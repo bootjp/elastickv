@@ -629,35 +629,65 @@ func TestMVCCInventoryConfigurationMembers(t *testing.T) {
 }
 
 func TestMVCCInventoryChecksSelectedSnapshotConfigurationMembers(t *testing.T) {
-	for _, member := range []uint64{7, 8} {
+	for _, tc := range []struct {
+		member, epoch uint64
+		blocker       string
+	}{{7, 1, ""}, {8, 1, "snapshot_configuration_members_mismatch"}, {7, 2, "snapshot_configuration_epoch_mismatch"}} {
 		dir := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(raftbootstrap.MarkerLegacyFenced), 0o600))
-		writeInventoryNamespaceFixture(t, filepath.Join(dir, BootstrapOfflineDataPath), 7)
-		snapshot := writeInventoryNamespaceFixture(t, filepath.Join(t.TempDir(), "snapshot"), member)
+		writeInventoryNamespaceFixture(t, filepath.Join(dir, BootstrapOfflineDataPath), 1, 2, []uint64{7})
+		snapshot := writeInventoryNamespaceFixture(t, filepath.Join(t.TempDir(), "snapshot"), tc.epoch, 2, []uint64{tc.member})
 		inventoryFixtureWAL(t, dir, snapshot, true, nil, nil)
 
 		report := inspectInventoryCopy(t, dir)
 		require.NotNil(t, report.FSM)
 		require.Equal(t, []uint64{7}, report.FSM.ConfigurationMembers)
-		if member == 7 {
+		if tc.blocker == "" {
 			require.Empty(t, report.Blockers)
 		} else {
-			require.Equal(t, []string{"snapshot_configuration_members_mismatch"}, report.Blockers)
+			require.Equal(t, []string{tc.blocker}, report.Blockers)
 		}
 	}
 }
 
-func writeInventoryNamespaceFixture(t *testing.T, path string, member uint64) []byte {
+func TestMVCCInventoryUsesSnapshotEpochBeforeCommittedTailChange(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(raftbootstrap.MarkerLegacyFenced), 0o600))
+	writeInventoryNamespaceFixture(t, filepath.Join(dir, BootstrapOfflineDataPath), 3, 3, []uint64{7, 8})
+	snapshot := writeInventoryNamespaceFixture(t, filepath.Join(t.TempDir(), "snapshot"), 1, 2, []uint64{7})
+	inventoryFixtureWAL(t, dir, snapshot, true, nil, nil)
+
+	marker := walpb.Snapshot{Index: proto.Uint64(2), Term: proto.Uint64(3), ConfState: &raftpb.ConfState{Voters: []uint64{7}}}
+	w, err := wal.Open(zap.NewNop(), filepath.Join(dir, "wal"), &marker)
+	require.NoError(t, err)
+	_, _, _, err = w.ReadAll()
+	require.NoError(t, err)
+	change, err := proto.Marshal(&raftpb.ConfChange{Type: raftpb.ConfChangeAddLearnerNode.Enum(), NodeId: proto.Uint64(8)})
+	require.NoError(t, err)
+	require.NoError(t, w.Save(&raftpb.HardState{Term: proto.Uint64(3), Vote: proto.Uint64(7), Commit: proto.Uint64(3)}, []*raftpb.Entry{
+		{Index: proto.Uint64(3), Term: proto.Uint64(3), Type: raftpb.EntryConfChange.Enum(), Data: change},
+	}))
+	require.NoError(t, w.Close())
+
+	report := inspectInventoryCopy(t, dir)
+	require.Empty(t, report.Blockers)
+	require.Equal(t, uint64(1), report.WAL.SnapshotEpoch)
+	require.Equal(t, uint64(3), report.WAL.ConfigurationIndex)
+	require.Equal(t, []uint64{7}, report.WAL.SnapshotMembers)
+	require.Equal(t, []uint64{7, 8}, report.FSM.ConfigurationMembers)
+}
+
+func writeInventoryNamespaceFixture(t *testing.T, path string, epoch, applied uint64, members []uint64) []byte {
 	t.Helper()
 	st, err := store.NewPebbleStore(path)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, st.Close()) }()
 	value, err := store.EncodeMigrationNamespaceConfiguration(store.MigrationNamespaceConfiguration{
-		Index: 1, Version: store.MigrationNamespaceVersion, ActivatedAt: 1, Members: []uint64{member},
+		Index: epoch, Version: store.MigrationNamespaceVersion, ActivatedAt: 1, Members: members,
 	})
 	require.NoError(t, err)
 	mutation := &store.KVPairMutation{Op: store.OpTypePut, Key: store.MigrationConfigurationIndexKey(), Value: value}
-	require.NoError(t, st.ApplyMutationsRaftAt(t.Context(), []*store.KVPairMutation{mutation}, nil, 1, 1, 2))
+	require.NoError(t, st.ApplyMutationsRaftAt(t.Context(), []*store.KVPairMutation{mutation}, nil, 1, 1, applied))
 	image, err := st.Snapshot()
 	require.NoError(t, err)
 	defer func() { require.NoError(t, image.Close()) }()
@@ -1006,6 +1036,9 @@ func TestMVCCInventoryActivationConsistencyAtSnapshotCut(t *testing.T) {
 	changed.EntryDigest = "second"
 	report.snapshotActivation = &changed
 	require.True(t, report.snapshotActivationMismatch(), "the entry digest must also match")
+	report.FSM.Activation = nil
+	report.FSM.EncryptedRowsOrRegistry = true
+	require.False(t, report.snapshotActivationMismatch(), "encrypted activation evidence is unknown")
 }
 
 func TestMVCCInventoryClosesStoreAfterInspectionPanic(t *testing.T) {
