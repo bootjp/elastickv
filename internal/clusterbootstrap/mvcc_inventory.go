@@ -129,13 +129,26 @@ func (r *MVCCInventory) inspectBeforeWALPublication(dir string) bool {
 		return true
 	}
 	if pending {
-		if r.Files == nil {
-			r.Files = &MVCCInventoryFiles{pendingOnly: true}
-		}
-		r.Files.Pending = append(r.Files.Pending, "snapshot")
-		r.block("pending_publication")
+		r.recordPendingSnapshot()
 	}
 	return r.Files != nil && len(r.Files.Pending) != 0
+}
+
+func (r *MVCCInventory) inspectStagedSnapshot(dir string) {
+	err := etcd.CheckOfflineMVCCSnapshotPublication(dir)
+	if errors.Is(err, etcd.ErrOfflineMVCCSnapshotPending) {
+		r.recordPendingSnapshot()
+	} else if err != nil {
+		r.block("directory_unavailable")
+	}
+}
+
+func (r *MVCCInventory) recordPendingSnapshot() {
+	if r.Files == nil {
+		r.Files = &MVCCInventoryFiles{pendingOnly: true}
+	}
+	r.Files.Pending = append(r.Files.Pending, "snapshot")
+	r.block("pending_publication")
 }
 
 // filepath.Abs removes "component/.." even if component is missing or a
@@ -166,6 +179,7 @@ func (r *MVCCInventory) inspectLocked(ctx context.Context, dir string, owner io.
 		return
 	}
 	if !r.inspectInventoryFiles(dir) || len(r.Files.Pending) > 0 {
+		r.inspectStagedSnapshot(dir)
 		return
 	}
 	wal, err := etcd.InspectOfflineMVCCWAL(ctx, dir, owner, func(payload io.Reader, index uint64, external bool) (string, error) {
@@ -182,8 +196,7 @@ func (r *MVCCInventory) inspectLocked(ctx context.Context, dir string, owner io.
 		return
 	}
 	if errors.Is(err, etcd.ErrOfflineMVCCSnapshotPending) {
-		r.Files.Pending = append(r.Files.Pending, "snapshot")
-		r.block("pending_publication")
+		r.recordPendingSnapshot()
 		return
 	}
 	if err != nil {

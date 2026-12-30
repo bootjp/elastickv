@@ -867,21 +867,37 @@ func TestMVCCInventoryReportsPendingInitialBootstrap(t *testing.T) {
 	require.JSONEq(t, `{"pending":["bootstrap"]}`, string(files))
 }
 
-func TestMVCCInventoryReportsSnapshotBeforeWALAndEngineMarker(t *testing.T) {
-	dir := inventoryFixture(t, 2, "")
-	require.NoError(t, os.Remove(filepath.Join(dir, raftbootstrap.MarkerFile)))
-	require.NoError(t, os.Rename(filepath.Join(dir, "wal"), filepath.Join(t.TempDir(), "wal")))
-	snapshotDir := filepath.Join(dir, "fsm-snap")
-	require.NoError(t, os.MkdirAll(snapshotDir, 0o700))
-	require.NoError(t, os.WriteFile(filepath.Join(snapshotDir, "0000000000000001.fsm.tmp"), []byte("unpublished snapshot"), 0o600))
-
-	report := inspectInventoryCopy(t, dir)
-	require.ElementsMatch(t, []string{"invalid_engine_marker", "pending_publication"}, report.Blockers)
-	require.Nil(t, report.WAL)
-	require.Nil(t, report.FSM)
-	files, err := json.Marshal(report.Files)
-	require.NoError(t, err)
-	require.JSONEq(t, `{"pending":["snapshot"]}`, string(files))
+func TestMVCCInventoryReportsStagedSnapshotWithoutEngineMarker(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wal  bool
+	}{{name: "before WAL"}, {name: "with WAL", wal: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := inventoryFixture(t, 2, "")
+			require.NoError(t, os.Remove(filepath.Join(dir, raftbootstrap.MarkerFile)))
+			if !tc.wal {
+				require.NoError(t, os.Rename(filepath.Join(dir, "wal"), filepath.Join(t.TempDir(), "wal")))
+			}
+			snapshotDir := filepath.Join(dir, "fsm-snap")
+			require.NoError(t, os.MkdirAll(snapshotDir, 0o700))
+			if tc.wal {
+				full := filepath.Join(snapshotDir, "0000000000000001.fsm")
+				require.NoError(t, os.WriteFile(full, []byte("completed snapshot"), 0o600))
+				report := inspectInventoryCopy(t, dir)
+				require.Equal(t, []string{"invalid_engine_marker"}, report.Blockers)
+				require.Nil(t, report.Files)
+			}
+			staged := filepath.Join(snapshotDir, "0000000000000001.fsm.tmp")
+			require.NoError(t, os.WriteFile(staged, []byte("unpublished snapshot"), 0o600))
+			report := inspectInventoryCopy(t, dir)
+			require.ElementsMatch(t, []string{"invalid_engine_marker", "pending_publication"}, report.Blockers)
+			require.Nil(t, report.WAL)
+			require.Nil(t, report.FSM)
+			files, err := json.Marshal(report.Files)
+			require.NoError(t, err)
+			require.JSONEq(t, `{"pending":["snapshot"]}`, string(files))
+		})
+	}
 }
 
 func TestMVCCInventoryIgnoresRetiredSnapshotBackup(t *testing.T) {

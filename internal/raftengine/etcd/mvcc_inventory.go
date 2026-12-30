@@ -128,7 +128,7 @@ func InspectOfflineMVCCWAL(ctx context.Context, dir string, owner io.Closer, cla
 	if _, err := verifyOfflineWALOwnership(opts, true); err != nil {
 		return nil, err
 	}
-	if err := checkInventorySnapshotFiles(dir); err != nil {
+	if err := CheckOfflineMVCCSnapshotPublication(dir); err != nil {
 		return nil, err
 	}
 	image, err := readInventoryWAL(ctx, filepath.Join(dir, walDirName))
@@ -418,7 +418,8 @@ func verifyInventoryOriginPayload(ctx context.Context, dir string, token snapsho
 	return nil
 }
 
-func checkInventorySnapshotFiles(dir string) error {
+// CheckOfflineMVCCSnapshotPublication detects unfinished snapshot files by name.
+func CheckOfflineMVCCSnapshotPublication(dir string) error {
 	for _, folder := range []string{".", snapDirName, fsmSnapDirName} {
 		entries, err := os.ReadDir(filepath.Join(dir, folder))
 		if os.IsNotExist(err) {
