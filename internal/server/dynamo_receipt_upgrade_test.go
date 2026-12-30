@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"math"
@@ -18,6 +19,9 @@ import (
 	"github.com/bootjp/elastickv/adapter"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
+	"github.com/bootjp/elastickv/internal/snapshotoffload"
+	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/assert"
@@ -315,15 +319,132 @@ func TestDynamoReceiptLearnerAdvertisesBeforeEnrollment(t *testing.T) {
 	leader := c.waitLeader()
 	learner := c.nodes[1]
 	c.start(1, "", true, c.members+","+learner.id+"="+learner.raftAddr)
-	require.EventuallyWithT(t, func(ct *assert.CollectT) {
-		ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2ERPCRequestTimeout)
-		defer cancel()
-		require.NoError(ct, adapter.ProbeDynamoReceiptPeer(ctx, learner.raftAddr, 1, raftengine.DeriveNodeID(learner.id)))
-	}, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
+	c.waitReceiptCapability(learner)
 	ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2EWaitTimeout)
 	defer cancel()
 	added, err := c.nodes[leader].admin.AddLearner(ctx, &pb.RaftAdminAddLearnerRequest{Id: learner.id, Address: learner.raftAddr, PreviousIndex: c.status(leader).GetConfigurationIndex()})
 	require.NoError(t, err)
 	c.waitApplied(1, added.GetIndex())
 	c.drain()
+}
+
+func TestDynamoReceiptRestartRecertifiesWithOptionDisabled(t *testing.T) {
+	c := newReceiptCluster(t, 1, 1)
+	c.start(0, "", true)
+	leader := c.waitLeader()
+	c.call(leader, "CreateTable", `{"TableName":"receipt-test","AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],"KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],"BillingMode":"PAY_PER_REQUEST"}`)
+	c.put(leader, 0)
+	c.stop(leader)
+
+	c.start(leader, "", false)
+	require.Equal(t, leader, c.waitLeader())
+	learner := c.nodes[1]
+	c.start(1, "", true, c.members+","+learner.id+"="+learner.raftAddr)
+	c.waitReceiptCapability(learner)
+	ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2EWaitTimeout)
+	defer cancel()
+	priorIndex := c.status(leader).GetConfigurationIndex()
+	added, err := c.nodes[leader].admin.AddLearner(ctx, &pb.RaftAdminAddLearnerRequest{
+		Id: learner.id, Address: learner.raftAddr, PreviousIndex: priorIndex,
+	})
+	require.NoError(t, err)
+	require.Greater(t, added.GetIndex(), priorIndex)
+	c.waitApplied(1, added.GetIndex())
+
+	c.put(leader, 1)
+	c.put(1, 2)
+	c.drain()
+	var expected []*store.KVPair
+	for _, node := range c.nodes {
+		dir := filepath.Join(c.dir, node.id)
+		required, err := raftbootstrap.DynamoReceiptFence(dir)
+		require.NoError(t, err)
+		require.True(t, required)
+		db, err := store.NewPebbleStore(filepath.Join(dir, "fsm.db"))
+		require.NoError(t, err)
+		receipts := c.scan(db, "!txn|meta|ddb-item|")
+		require.NoError(t, db.Close())
+		require.Len(t, receipts, 3)
+		if expected == nil {
+			expected = receipts
+		} else {
+			require.Equal(t, expected, receipts)
+		}
+	}
+}
+
+func (c *receiptCluster) waitReceiptCapability(node receiptProcess) {
+	c.t.Helper()
+	require.EventuallyWithT(c.t, func(ct *assert.CollectT) {
+		ctx, cancel := context.WithTimeout(c.t.Context(), bootstrapE2ERPCRequestTimeout)
+		defer cancel()
+		require.NoError(ct, adapter.ProbeDynamoReceiptPeer(ctx, node.raftAddr, 1, raftengine.DeriveNodeID(node.id)))
+	}, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
+}
+
+func TestDynamoReceiptPhysicalRestoreStartsWithOptionDisabled(t *testing.T) {
+	// Snapshot offload already rejects snapshots with these GC control rows.
+	t.Setenv(redisFenceGCEnv, "false")
+	t.Setenv(txnDecisionGCEnv, "false")
+	c := newReceiptCluster(t, 1, 0)
+	c.start(0, "", true)
+	leader := c.waitLeader()
+	c.call(leader, "CreateTable", `{"TableName":"receipt-test","AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],"KeySchema":[{"AttributeName":"id","KeyType":"HASH"}],"BillingMode":"PAY_PER_REQUEST"}`)
+	c.put(leader, 0)
+	status := c.status(leader)
+	require.NotNil(t, status)
+	c.drain()
+
+	node := c.nodes[leader]
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	payload := filepath.Join(root, "physical.fsm")
+	writeReceiptFSMSnapshot(t, filepath.Join(c.dir, node.id, "fsm.db"), payload)
+	peers := []etcdraftengine.Peer{{
+		ID: node.id, NodeID: raftengine.DeriveNodeID(node.id), Address: node.raftAddr,
+	}}
+	_, err := etcdraftengine.PreparePhysicalSnapshotRestore(etcdraftengine.PhysicalSnapshotRestoreOptions{
+		Context: t.Context(), InputFSMPath: payload, DataDir: source,
+		Index: status.GetCommitIndex(), Term: status.GetTerm(), Peers: peers, DynamoReceipts: true,
+	})
+	require.NoError(t, err)
+	objects, err := snapshotoffload.NewLocalStore(filepath.Join(root, "objects"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, objects.Close()) })
+	group := uint64(1)
+	manifest, err := snapshotoffload.PublishPersistedSnapshot(t.Context(), snapshotoffload.PublishOptions{
+		Store: objects, DataDir: source, GroupID: group, SourceCluster: "receipt-source",
+	})
+	require.NoError(t, err)
+	require.True(t, manifest.DynamoReceipts)
+
+	c.dir = t.TempDir()
+	sourcePayload, err := os.ReadFile(payload)
+	require.NoError(t, err)
+	_, err = snapshotoffload.RestorePhysicalSnapshot(t.Context(), snapshotoffload.RestoreOptions{
+		Store: objects, ManifestKey: manifest.ManifestKey, DataDir: filepath.Join(c.dir, node.id),
+		Peers: peers, ExpectGroupID: &group, ExpectSourceCluster: manifest.SourceCluster,
+		ApprovedCatalogPayloadSHA256: fmt.Sprintf("%x", sha256.Sum256(sourcePayload)),
+	})
+	require.NoError(t, err)
+	c.start(leader, "", false)
+	require.Equal(t, leader, c.waitLeader())
+	c.put(leader, 1)
+	c.drain()
+}
+
+func writeReceiptFSMSnapshot(t *testing.T, dbPath, payload string) {
+	t.Helper()
+	db, err := store.NewPebbleStore(dbPath)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+	fsm := kv.NewKvFSMWithHLC(db, kv.NewHLC())
+	snapshot, err := fsm.Snapshot()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, snapshot.Close()) }()
+	file, err := os.Create(payload)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, file.Close()) }()
+	_, err = snapshot.WriteTo(file)
+	require.NoError(t, err)
 }

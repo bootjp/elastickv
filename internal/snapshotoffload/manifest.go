@@ -64,6 +64,7 @@ type Manifest struct {
 	CreatedAt      time.Time         `json:"created_at"`
 	SourceCluster  string            `json:"source_cluster,omitempty"`
 	GroupID        uint64            `json:"group_id"`
+	DynamoReceipts bool              `json:"dynamo_receipts_required,omitempty"`
 	SnapshotIndex  uint64            `json:"snapshot_index"`
 	SnapshotTerm   uint64            `json:"snapshot_term"`
 	ConfState      ManifestConfState `json:"conf_state"`
@@ -139,6 +140,8 @@ func validateManifestIdentity(manifest Manifest) error {
 		return errors.Wrapf(ErrInvalidOptions, "unsupported manifest schema version %d", manifest.SchemaVersion)
 	case manifest.GroupID == 0 && strings.TrimSpace(manifest.SourceCluster) == "":
 		return errors.Wrap(ErrInvalidOptions, "source cluster is required for group 0 manifests")
+	case manifest.GroupID == 0 && manifest.DynamoReceipts:
+		return errors.Wrap(ErrInvalidOptions, "the TSO group cannot require DynamoDB item receipts")
 	case manifest.CreatedAt.IsZero():
 		return errors.Wrap(ErrInvalidOptions, "manifest creation time is required")
 	case manifest.SnapshotIndex == 0:

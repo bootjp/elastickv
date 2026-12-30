@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
@@ -111,6 +112,46 @@ func TestRestoreRejectsCorruptPayloadAndLeavesDestinationAbsent(t *testing.T) {
 	require.ErrorIs(t, err, ErrIntegrity)
 	_, statErr := os.Stat(restoreDataDir)
 	require.True(t, os.IsNotExist(statErr))
+}
+
+func TestPhysicalSnapshotPreservesDynamoReceiptFence(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	root := t.TempDir()
+	source := seedPhysicalSnapshot(t, root, []byte("EKVTHLC1receipt-fence-fixture"), 17, 4, singlePeer())
+	objects := newTestLocalStore(t, filepath.Join(root, "objects"))
+	opts := PublishOptions{Store: objects, DataDir: source, GroupID: 7, SourceCluster: "cluster-a"}
+	first, err := PublishPersistedSnapshot(ctx, opts)
+	require.NoError(t, err)
+	require.False(t, first.DynamoReceipts)
+
+	marker := filepath.Join(source, raftbootstrap.MarkerFile)
+	require.NoError(t, os.WriteFile(marker, []byte("etcd+ddi1\n"), 0o600))
+	enrolled, err := PublishPersistedSnapshot(ctx, opts)
+	require.NoError(t, err)
+	require.True(t, enrolled.DynamoReceipts)
+	require.Equal(t, first.ManifestKey, enrolled.ManifestKey)
+	require.Equal(t, first.Payload, enrolled.Payload)
+
+	unfenced := seedPhysicalSnapshot(t, t.TempDir(), []byte("EKVTHLC1receipt-fence-fixture"), 17, 4, singlePeer())
+	opts.DataDir = unfenced
+	reused, err := PublishPersistedSnapshot(ctx, opts)
+	require.NoError(t, err)
+	require.True(t, reused.DynamoReceipts)
+
+	dest := filepath.Join(root, "restored")
+	_, err = RestorePhysicalSnapshot(ctx, RestoreOptions{
+		Store:               objects,
+		ManifestKey:         reused.ManifestKey,
+		DataDir:             dest,
+		Peers:               singlePeer(),
+		ExpectGroupID:       expectGroup(7),
+		ExpectSourceCluster: "cluster-a",
+	})
+	require.NoError(t, err)
+	required, err := raftbootstrap.DynamoReceiptFence(dest)
+	require.NoError(t, err)
+	require.True(t, required)
 }
 
 func TestPublishRejectsExistingPayloadMismatchBeforeManifest(t *testing.T) {

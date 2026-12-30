@@ -176,14 +176,17 @@ func TestDynamoReceiptFencePreservesCopiedLegacyMarker(t *testing.T) {
 func TestDynamoReceiptEnrollsCopiedLegacyMarkers(t *testing.T) {
 	for _, tc := range []struct {
 		marker, canonical string
+		mode              os.FileMode
 	}{
-		{MarkerLegacyFenced, "etcd+m1b+ddi1\n"},
-		{" ETCD \n", "etcd+ddi1\n"},
+		{MarkerLegacyFenced, "etcd+m1b+ddi1\n", 0o640},
+		{" ETCD \n", "etcd+ddi1\n", 0o640},
+		{" ETCD \n", "etcd+ddi1\n", 0o600},
+		{"", "etcd+ddi1\n", 0o600},
 	} {
 		dir := t.TempDir()
 		path := filepath.Join(dir, MarkerFile)
-		require.NoError(t, os.WriteFile(path, []byte(tc.marker), 0o640))
-		require.NoError(t, os.Chmod(path, 0o640))
+		require.NoError(t, os.WriteFile(path, []byte(tc.marker), 0o600))
+		require.NoError(t, os.Chmod(path, tc.mode))
 		require.NoError(t, NewStore(dir).RequireDynamoReceipts(nil))
 		require.Equal(t, tc.canonical, string(diskBytes(t, dir, MarkerFile)))
 		info, err := os.Stat(path)
