@@ -294,3 +294,63 @@ func TestMVCCInventoryWALScanCancellation(t *testing.T) {
 	err := readBaselineSegments(filepath.Join(options.DataDir, walDirName), image)
 	require.ErrorIs(t, err, context.Canceled)
 }
+
+func TestMVCCInventoryAllowsSupersededSnapshotMarker(t *testing.T) {
+	dir := inventorySegmentFixture(t, 2, false, false)
+	walDir, snapDir, fsmDir := filepath.Join(dir, walDirName), filepath.Join(dir, snapDirName), filepath.Join(dir, fsmSnapDirName)
+	require.NoError(t, os.Mkdir(snapDir, 0o700))
+	require.NoError(t, os.Mkdir(fsmDir, 0o700))
+	lg := zap.NewNop()
+	snapshotter := snap.New(lg, snapDir)
+	w, err := wal.Open(lg, walDir, &walpb.Snapshot{})
+	require.NoError(t, err)
+	_, _, _, err = w.ReadAll()
+	require.NoError(t, err)
+	abandoned := &raftpb.Snapshot{Metadata: &raftpb.SnapshotMetadata{
+		Index: proto.Uint64(4), Term: proto.Uint64(3), ConfState: &raftpb.ConfState{Voters: []uint64{7}},
+	}, Data: []byte("abandoned")}
+	require.NoError(t, snapshotter.SaveSnap(abandoned))
+	require.NoError(t, w.SaveSnapshot(raftSnapshotMarker(abandoned)))
+	require.NoError(t, w.Close())
+
+	selected, err := loadPersistedSnapshot(lg, walDir, snapshotter)
+	require.NoError(t, err)
+	require.Zero(t, selected.GetMetadata().GetIndex())
+	require.NoError(t, discardUncommittedSnapshotFiles(snapDir, fsmDir, 2))
+
+	w, err = wal.Open(lg, walDir, &walpb.Snapshot{})
+	require.NoError(t, err)
+	_, _, _, err = w.ReadAll()
+	require.NoError(t, err)
+	entries := []*raftpb.Entry{{Index: proto.Uint64(3), Term: proto.Uint64(4)}, {Index: proto.Uint64(4), Term: proto.Uint64(4)}}
+	require.NoError(t, w.Save(&raftpb.HardState{Commit: proto.Uint64(4), Term: proto.Uint64(4)}, entries))
+	require.NoError(t, w.Close())
+
+	selected, err = loadPersistedSnapshot(lg, walDir, snapshotter)
+	require.NoError(t, err)
+	require.Zero(t, selected.GetMetadata().GetIndex())
+	w, state, replay, err := openAndReadWAL(lg, walDir, walpb.Snapshot{})
+	require.NoError(t, err)
+	require.Equal(t, uint64(4), state.GetCommit())
+	require.Len(t, replay, 4)
+	require.NoError(t, w.Close())
+
+	result, err := inspectSegmentFixture(t, dir)
+	require.NoError(t, err)
+	require.Equal(t, uint64(0), result.SnapshotIndex)
+	require.Equal(t, uint64(4), result.Commit)
+
+	image, err := readInventoryWAL(t.Context(), walDir)
+	require.NoError(t, err)
+	marker := image.snapshots[len(image.snapshots)-1]
+	record := image.inventory.snapshotRecords[marker]
+	writtenAfterMarker := image.inventory.replacements[4]
+	image.inventory.replacements[4] = record.entries
+	_, err = selectInventorySnapshot(t.Context(), dir, image)
+	require.ErrorContains(t, err, "no WAL-valid snapshot available")
+
+	image.inventory.replacements[4] = writtenAfterMarker
+	image.entries[4].Term = proto.Uint64(3)
+	_, err = selectInventorySnapshot(t.Context(), dir, image)
+	require.ErrorContains(t, err, "no WAL-valid snapshot available")
+}

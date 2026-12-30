@@ -508,7 +508,9 @@ func TestMVCCInventoryRejectsMalformedCapacityLedger(t *testing.T) {
 		return stageV4Metadata(tx, s, []byte(v4IsolatedBudgetKey), []byte{1})
 	}))
 	_, err = InspectOfflineMVCC(t.Context(), s.dir, s.db, 3)
-	require.Error(t, err)
+	require.ErrorIs(t, err, errV4StoredCapacity)
+	_, err = InspectMVCCSnapshot(t.Context(), bytes.NewReader(inventorySnapshotBytes(t, s)), 3)
+	require.ErrorIs(t, err, errV4StoredCapacity)
 }
 
 func TestMVCCInventoryDeclarationDigest(t *testing.T) {

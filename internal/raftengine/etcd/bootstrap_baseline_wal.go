@@ -305,7 +305,7 @@ func (w *baselineWALImage) consumeValue(record *walpb.Record) error {
 		}
 		w.observeGenesis(snapshot)
 		if w.inventory != nil {
-			w.inventory.snapshotPriorCommit[snapshot] = w.hardState.GetCommit()
+			w.inventory.recordSnapshot(snapshot, w.hardState.GetCommit())
 		}
 		w.snapshots = append(w.snapshots, snapshot)
 	default:

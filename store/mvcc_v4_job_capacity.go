@@ -224,11 +224,17 @@ func readV4IsolatedBudget(ctx context.Context, st RaftControlMetadataStore) (v4C
 	if err != nil {
 		return b, false, err
 	}
-	_, err = b.loadLedger(raw, false)
-	if err != nil || b.certified {
-		return b, false, errV4StoredCapacity
+	if err := b.loadIsolatedLedger(raw); err != nil {
+		return b, false, err
 	}
 	return b, true, nil
+}
+
+func (b *v4ControlBudget) loadIsolatedLedger(raw []byte) error {
+	if _, err := b.loadLedger(raw, false); err != nil || b.certified {
+		return errV4StoredCapacity
+	}
+	return nil
 }
 
 func initializeV4IsolatedBudget(ctx context.Context, sc *raftEntryScope, b *v4ControlBudget) error {

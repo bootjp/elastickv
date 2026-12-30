@@ -52,6 +52,24 @@ type OfflineMVCCWAL struct {
 	BoundIdentity      bool     `json:"bound_identity"`
 }
 
+// HasOfflineMVCCUnpublishedSnapshot observes native snapshot artifacts
+// in a stopped directory before the first WAL has been published.
+func HasOfflineMVCCUnpublishedSnapshot(dir string) (bool, error) {
+	for _, folder := range []string{fsmSnapDirName, snapDirName} {
+		entries, err := os.ReadDir(filepath.Join(dir, folder))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false, errors.WithStack(err)
+		}
+		if len(entries) != 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // InspectOfflineMVCCWAL uses only the pinned WAL and its matching snapshot.
 // The caller retains ownership through the corresponding store inspection.
 // The native layer is intentionally unaware of FSM serialization.
@@ -170,10 +188,39 @@ func selectInventorySnapshot(ctx context.Context, dir string, image *baselineWAL
 	if unmatched != 0 && unmatched >= selected.GetMetadata().GetIndex() {
 		return nil, ErrOfflineMVCCSnapshotPending
 	}
-	if err := validateSelectedBaselineSnapshot(ctx, dir, image, selected); err != nil {
+	if err := validateInventorySelectedSnapshot(ctx, dir, image, selected); err != nil {
 		return nil, err
 	}
 	return selected, nil
+}
+
+func validateInventorySelectedSnapshot(ctx context.Context, dir string, image *baselineWALImage, selected *raftpb.Snapshot) error {
+	if selected.GetMetadata().GetIndex() == 0 && inventorySnapshotMarkersSuperseded(image) {
+		return nil
+	}
+	return validateSelectedBaselineSnapshot(ctx, dir, image, selected)
+}
+
+// A previous native restart can discard an uncommitted snapshot without
+// deleting its WAL marker. Accept only markers superseded by a committed
+// entry at the same index in a newer term. The WAL must still replay from zero.
+func inventorySnapshotMarkersSuperseded(image *baselineWALImage) bool {
+	if image.inventory == nil {
+		return false
+	}
+	for _, marker := range image.snapshots {
+		index := marker.GetIndex()
+		if index == 0 {
+			continue
+		}
+		record, found := image.inventory.snapshotRecords[marker]
+		entry := image.entries[index]
+		if !found || record.commit >= index || index > image.hardState.GetCommit() ||
+			image.inventory.replacements[index] <= record.entries || entry.GetTerm() <= marker.GetTerm() {
+			return false
+		}
+	}
+	return true
 }
 
 func inspectWALGeneration(ctx context.Context, image *baselineWALImage, snapshot *raftpb.Snapshot, base [32]byte) (*OfflineMVCCWAL, error) {
@@ -333,8 +380,8 @@ func inventoryCutTermMatches(image *baselineWALImage, index, term uint64) bool {
 func validateInventoryMarkerPrefix(image *baselineWALImage, marker *walpb.Snapshot) error {
 	index, term := marker.GetIndex(), marker.GetTerm()
 	if image.inventory != nil {
-		if prior, found := image.inventory.snapshotPriorCommit[marker]; found && prior < index {
-			return validateInventoryPrefixTerms(image, prior, term)
+		if record, found := image.inventory.snapshotRecords[marker]; found && record.commit < index {
+			return validateInventoryPrefixTerms(image, record.commit, term)
 		}
 	}
 	if !inventoryCutTermMatches(image, index, term) {

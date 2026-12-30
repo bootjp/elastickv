@@ -396,6 +396,23 @@ func TestMVCCInventoryPendingSnapshotPublication(t *testing.T) {
 	}
 }
 
+func TestMVCCInventoryReportsSnapshotBeforeFirstWAL(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	require.NoError(t, os.Rename(filepath.Join(dir, "wal"), filepath.Join(t.TempDir(), "wal")))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "fsm-snap"), 0o700))
+	missing := inspectInventoryCopy(t, dir)
+	require.Contains(t, missing.Blockers, "directory_or_wal_unavailable")
+	require.Empty(t, missing.Files.Pending)
+
+	path := filepath.Join(dir, "fsm-snap", "0000000000000001.fsm")
+	require.NoError(t, os.WriteFile(path, []byte("unpublished snapshot"), 0o600))
+	result := inspectInventoryCopy(t, dir)
+	require.Equal(t, []string{"pending_publication"}, result.Blockers)
+	require.Equal(t, []string{"snapshot"}, result.Files.Pending)
+	require.Nil(t, result.WAL)
+	require.Nil(t, result.FSM)
+}
+
 func TestMVCCInventoryUnknownFileState(t *testing.T) {
 	for _, path := range []string{raftbootstrap.MarkerFile, "bootstrap-policy"} {
 		t.Run(path, func(t *testing.T) {

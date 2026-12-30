@@ -19,13 +19,16 @@ func readInventoryWAL(ctx context.Context, dir string) (*baselineWALImage, error
 	image := newBaselineWALImage()
 	image.scanContext = ctx
 	image.keepPayloads = true
-	image.inventory = &inventoryReplay{snapshotPriorCommit: make(map[*walpb.Snapshot]uint64)}
+	image.inventory = &inventoryReplay{
+		snapshotRecords: make(map[*walpb.Snapshot]inventorySnapshotRecord),
+		replacements:    make(map[uint64]int),
+	}
 	image.segmentWitness = sha256.New()
 	_, _ = image.segmentWitness.Write([]byte("elastickv/mvcc/wal-physical/v1\x00"))
 	retried := make(map[uint64]*raftpb.Entry)
 	image.inspectEntry = func(entry *raftpb.Entry) error {
 		index, commit := entry.GetIndex(), image.hardState.GetCommit()
-		image.inventory.indexes = append(image.inventory.indexes, index)
+		image.inventory.recordEntry(index, commit)
 		if index > commit {
 			return nil
 		}
@@ -52,11 +55,38 @@ func readInventoryWAL(ctx context.Context, dir string) (*baselineWALImage, error
 // Record physical order before rewrites. Native replay checks for gaps
 // before later entries can repair them, starting at the last eligible segment.
 type inventoryStart struct{ entries, snapshots int }
+type inventorySnapshotRecord struct {
+	entries int
+	commit  uint64
+}
 type inventoryReplay struct {
-	stateSegment        int
-	starts              []inventoryStart
-	indexes             []uint64
-	snapshotPriorCommit map[*walpb.Snapshot]uint64
+	stateSegment    int
+	starts          []inventoryStart
+	indexes         []uint64
+	snapshotRecords map[*walpb.Snapshot]inventorySnapshotRecord
+	replacements    map[uint64]int
+}
+
+func (r *inventoryReplay) recordSnapshot(marker *walpb.Snapshot, commit uint64) {
+	r.snapshotRecords[marker] = inventorySnapshotRecord{entries: len(r.indexes), commit: commit}
+	if index := marker.GetIndex(); index != 0 {
+		if _, tracked := r.replacements[index]; !tracked {
+			r.replacements[index] = 0
+		}
+	}
+}
+
+func (r *inventoryReplay) recordEntry(index, commit uint64) {
+	r.indexes = append(r.indexes, index)
+	if _, tracked := r.replacements[index]; !tracked {
+		return
+	}
+	// Only a new entry written while its position was still uncommitted
+	// can prove that a previously recorded snapshot was superseded.
+	r.replacements[index] = 0
+	if index > commit {
+		r.replacements[index] = len(r.indexes)
+	}
 }
 
 // A receiver can durably write a snapshot marker before its HardState.

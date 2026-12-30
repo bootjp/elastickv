@@ -329,6 +329,7 @@ var ErrInventorySnapshotProtection = errors.New("snapshot contains protection ev
 
 type inventorySnapshotRows struct {
 	appliedKey, activationKey, holdKey, reclamationKey []byte
+	isolatedBudgetKey                                  []byte
 	applied                                            uint64
 	configurationKey                                   []byte
 	configuration                                      MigrationNamespaceConfiguration
@@ -355,10 +356,11 @@ func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, mi
 		return nil, err
 	}
 	rows := inventorySnapshotRows{
-		reclamationKey: pebbleMemComparableKeys.meta(reclamation),
-		holdKey:        pebbleMemComparableKeys.meta(hold),
-		appliedKey:     pebbleMemComparableKeys.meta(metaAppliedIndexBytes),
-		activationKey:  pebbleMemComparableKeys.meta(activation),
+		reclamationKey:    pebbleMemComparableKeys.meta(reclamation),
+		holdKey:           pebbleMemComparableKeys.meta(hold),
+		appliedKey:        pebbleMemComparableKeys.meta(metaAppliedIndexBytes),
+		activationKey:     pebbleMemComparableKeys.meta(activation),
+		isolatedBudgetKey: pebbleMemComparableKeys.meta([]byte(RaftControlMetadataPrefix + v4IsolatedBudgetKey)),
 	}
 	if !external {
 		rows.configurationKey = MigrationConfigurationIndexKey()
@@ -454,7 +456,7 @@ func (r *inventorySnapshotRows) visitSnapshotProjection(raw, value []byte, encry
 			}
 		}
 	}
-	return r.visitRetentionMetadata(raw, value)
+	return r.visitSnapshotMetadata(raw, value, encrypted)
 }
 
 func (r *inventorySnapshotRows) readReclamations(key, value []byte) error {
@@ -477,12 +479,14 @@ func (r *inventorySnapshotRows) readReclamations(key, value []byte) error {
 	return nil
 }
 
-func (r *inventorySnapshotRows) visitRetentionMetadata(key, value []byte) error {
+func (r *inventorySnapshotRows) visitSnapshotMetadata(key, value []byte, encrypted bool) error {
 	if !pebbleMemComparableKeys.isMeta(key) {
 		return nil
 	}
 	var err error
 	switch raw := pebbleMemComparableKeys.rawMetadata(key); {
+	case !encrypted && bytes.Equal(key, r.isolatedBudgetKey):
+		return inventorySnapshotIsolatedBudget(key, value)
 	case bytes.Equal(raw, metaMinRetainedTSBytes):
 		r.minRetained, err = baselineUint64(value)
 	case bytes.Equal(raw, metaPendingMinRetainedTSBytes):
@@ -511,6 +515,17 @@ func inventorySnapshotHistoryHold(key, value []byte) (*MVCCHistoryHold, error) {
 		return nil, errors.WithStack(ErrStaleMVCCHistoryHold)
 	}
 	return &state.Hold, nil
+}
+
+func inventorySnapshotIsolatedBudget(key, value []byte) error {
+	var decoder pebbleStore
+	body, err := decoder.decodeRaftControlValue(key, value)
+	if err != nil {
+		return err
+	}
+	budget := newV4ControlBudget()
+	budget.isolated = true
+	return budget.loadIsolatedLedger(body)
 }
 
 func inventorySnapshotActivation(key, value []byte) (MVCCActivation, error) {

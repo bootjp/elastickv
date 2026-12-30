@@ -106,7 +106,19 @@ func (r *MVCCInventory) inspectBeforeWALPublication(dir string) bool {
 		r.block("invalid_group_tree")
 		return true
 	}
-	return r.inspectInventoryFiles(dir) && len(r.Files.Pending) != 0
+	if !r.inspectInventoryFiles(dir) {
+		return false
+	}
+	pending, err := etcd.HasOfflineMVCCUnpublishedSnapshot(dir)
+	if err != nil {
+		r.block("directory_unavailable")
+		return true
+	}
+	if pending {
+		r.Files.Pending = append(r.Files.Pending, "snapshot")
+		r.block("pending_publication")
+	}
+	return len(r.Files.Pending) != 0
 }
 
 // filepath.Abs removes "component/.." even if component is missing or a
