@@ -3,6 +3,7 @@ package clusterbootstrap
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -46,6 +47,20 @@ type MVCCInventoryFiles struct {
 	RecoveryReceipt    bool     `json:"wal_receipt"`
 	Pending            []string `json:"pending"`
 	boundBaseline      bool
+	pendingOnly        bool
+}
+
+// MarshalJSON omits unverified file indicators in a pending-only report.
+func (f MVCCInventoryFiles) MarshalJSON() ([]byte, error) {
+	type wireFiles MVCCInventoryFiles
+	var wire any = wireFiles(f)
+	if f.pendingOnly {
+		wire = struct {
+			Pending []string `json:"pending"`
+		}{Pending: f.Pending}
+	}
+	data, err := json.Marshal(wire)
+	return data, errors.Wrap(err, "marshal inventory files")
 }
 
 // InspectStoppedMVCC does not run server initialization or restore. Keep
@@ -107,19 +122,20 @@ func (r *MVCCInventory) inspectBeforeWALPublication(dir string) bool {
 		r.block("invalid_group_tree")
 		return true
 	}
-	if !r.inspectInventoryFiles(dir) && r.Files == nil {
-		return false
-	}
+	r.inspectInventoryFiles(dir)
 	pending, err := etcd.HasOfflineMVCCUnpublishedSnapshot(dir)
 	if err != nil {
 		r.block("directory_unavailable")
 		return true
 	}
 	if pending {
+		if r.Files == nil {
+			r.Files = &MVCCInventoryFiles{pendingOnly: true}
+		}
 		r.Files.Pending = append(r.Files.Pending, "snapshot")
 		r.block("pending_publication")
 	}
-	return len(r.Files.Pending) != 0
+	return r.Files != nil && len(r.Files.Pending) != 0
 }
 
 // filepath.Abs removes "component/.." even if component is missing or a
@@ -231,7 +247,7 @@ func (r *MVCCInventory) inspectInventoryFiles(dir string) bool {
 		// An invalid engine marker leaves the file inventory unverified.
 		// Report only explicit evidence of an interrupted publication.
 		if len(files.Pending) != 0 {
-			r.Files = &MVCCInventoryFiles{Pending: files.Pending}
+			r.Files = &MVCCInventoryFiles{Pending: files.Pending, pendingOnly: true}
 			r.block("pending_publication")
 		}
 		return false

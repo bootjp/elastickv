@@ -861,6 +861,27 @@ func TestMVCCInventoryReportsPendingInitialBootstrap(t *testing.T) {
 	require.NotNil(t, report.Files)
 	require.Contains(t, report.Files.Pending, "bootstrap")
 	require.Nil(t, report.FSM)
+	require.FileExists(t, filepath.Join(dir, BootstrapOfflineDataPath, "ELASTICKV-MVCC-FORMAT"))
+	files, err := json.Marshal(report.Files)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"pending":["bootstrap"]}`, string(files))
+}
+
+func TestMVCCInventoryReportsSnapshotBeforeWALAndEngineMarker(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	require.NoError(t, os.Remove(filepath.Join(dir, raftbootstrap.MarkerFile)))
+	require.NoError(t, os.Rename(filepath.Join(dir, "wal"), filepath.Join(t.TempDir(), "wal")))
+	snapshotDir := filepath.Join(dir, "fsm-snap")
+	require.NoError(t, os.MkdirAll(snapshotDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(snapshotDir, "0000000000000001.fsm.tmp"), []byte("unpublished snapshot"), 0o600))
+
+	report := inspectInventoryCopy(t, dir)
+	require.ElementsMatch(t, []string{"invalid_engine_marker", "pending_publication"}, report.Blockers)
+	require.Nil(t, report.WAL)
+	require.Nil(t, report.FSM)
+	files, err := json.Marshal(report.Files)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"pending":["snapshot"]}`, string(files))
 }
 
 func TestMVCCInventoryIgnoresRetiredSnapshotBackup(t *testing.T) {
