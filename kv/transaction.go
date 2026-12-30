@@ -148,6 +148,10 @@ func classifyProposalConditions(reqs []*pb.Request) proposalConditions {
 }
 
 func (c proposalConditions) validate(reqs []*pb.Request) error {
+	// Validate before commitSequential splits the input into singletons.
+	if len(reqs) > 1 && hasDynamoItemAttempt(reqs) {
+		return ErrInvalidRequest
+	}
 	if c.cas {
 		// The standalone CAS shape also forbids require_absent.
 		return validateCASProposalShape(reqs)

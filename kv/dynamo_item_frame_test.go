@@ -3,6 +3,7 @@ package kv
 import (
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
@@ -51,6 +52,7 @@ func TestDynamoItemFrameShape(t *testing.T) {
 	for name, mutate := range map[string]func(*pb.Request){
 		"missing header":    func(r *pb.Request) { r.Mutations[0] = nil },
 		"swapped":           func(r *pb.Request) { r.Mutations[1], r.Mutations[2] = r.Mutations[2], r.Mutations[1] },
+		"duplicate GSI":     func(r *pb.Request) { r.Mutations = append(r.Mutations, proto.CloneOf(r.Mutations[3])) },
 		"duplicate":         func(r *pb.Request) { r.Mutations[2].Key = key },
 		"two puts":          func(r *pb.Request) { r.Mutations[2].Op = pb.Op_PUT },
 		"same generation":   func(r *pb.Request) { r.Mutations[2].Key = []byte(DynamoItemPrefix + "table|2|c") },
@@ -70,6 +72,12 @@ func TestDynamoItemFrameShape(t *testing.T) {
 			mutate(r)
 			_, err := marshalDynamoItemFrame(r)
 			require.ErrorIs(t, err, ErrInvalidRequest)
+			if name == "duplicate GSI" {
+				raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(r)
+				require.NoError(t, err)
+				_, err = DecodeDynamoItemRaftPayload(append([]byte(raftengine.DynamoItemFrame), raw...))
+				require.ErrorIs(t, err, ErrInvalidRequest)
+			}
 		})
 	}
 }
@@ -80,5 +88,17 @@ func TestDynamoItemKeyShape(t *testing.T) {
 		r := itemReceiptRequest([]byte(DynamoItemPrefix+suffix), 10, 20, 0, "v")
 		_, err := DecodeTxnMeta(r.Mutations[0].Value)
 		require.ErrorIs(t, err, ErrTxnInvalidMeta, suffix)
+	}
+}
+
+func TestDynamoItemRejectLocalBatch(t *testing.T) {
+	first := itemReceiptRequest([]byte(DynamoItemPrefix+"t|1|a"), 10, 20, 0, "a")
+	second := itemReceiptRequest([]byte(DynamoItemPrefix+"t|1|b"), 10, 30, 0, "b")
+	ordinary := onePhaseReq(10, 20, 0, []byte("ordinary"), []byte("x"))
+	for _, batch := range [][]*pb.Request{{first, second}, {first, ordinary}, {ordinary, second}} {
+		p := &fakeProposer{resp: &raftengine.ProposalResult{CommitIndex: 12}}
+		_, err := NewTransactionWithProposer(p).Commit(t.Context(), batch)
+		require.ErrorIs(t, err, ErrInvalidRequest)
+		require.Zero(t, p.calls.Load())
 	}
 }

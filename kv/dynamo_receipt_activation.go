@@ -3,6 +3,7 @@ package kv
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"math"
 
@@ -170,4 +171,34 @@ func (g *ShardGroup) activateDynamoReceipts(ctx context.Context, probe DynamoRec
 	ctx = context.WithValue(raftengine.WithProposalConfigurationFence(ctx, n.Index), dynamoReceiptProofKey{}, marker)
 	_, err = p.ProposeIfTerm(ctx, term, marker)
 	return errors.WithStack(err)
+}
+
+// CanForwardDynamoItemReceipt lets a follower use the replicated format
+// after snapshot recovery raised its local configuration index. This is
+// only an ingress decision. The owner still checks both current markers.
+func (s *ShardStore) CanForwardDynamoItemReceipt(ctx context.Context, primary []byte) (bool, error) {
+	route, g, ok := s.routeAndGroupForKey(primary)
+	if !ok || g == nil || g.Store == nil || !g.RequiresDynamoItemReceipts() {
+		return false, nil
+	}
+	if g.Engine.State() != raftengine.StateFollower || g.generationRoute(ctx, route) {
+		return false, nil
+	}
+	marker, err := readDynamoActivation(ctx, g.Store, route.GroupID)
+	if err != nil || marker == nil {
+		return false, err
+	}
+	return g.canForwardRecoveredReceipt(ctx, route.GroupID, marker)
+}
+
+func (g *ShardGroup) canForwardRecoveredReceipt(ctx context.Context, group uint64, marker []byte) (bool, error) {
+	n, _, stable := g.attemptCut()
+	if !stable || bytes.Equal(marker, dynamoActivationMarker(group, n)) {
+		return false, nil
+	}
+	prior, err := g.Store.GetAt(store.WithInternalControlRead(ctx, attemptControlKey), attemptControlKey, math.MaxUint64)
+	if err != nil {
+		return false, errors.WithStack(err)
+	}
+	return len(prior) == 1+sha256.Size && prior[0] == raftEncodeTxnAttemptActivation && bytes.Equal(prior[1:], marker[len(marker)-sha256.Size:]), nil
 }

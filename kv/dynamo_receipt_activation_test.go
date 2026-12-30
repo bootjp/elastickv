@@ -134,10 +134,12 @@ func checkDynamoLearnerFences(t *testing.T, ctx context.Context, g *ShardGroup, 
 }
 
 type receiptRouteEngine struct {
+	role raftengine.State
 	raftengine.Engine
 	conf raftengine.NativeConfiguration
 }
 
+func (e *receiptRouteEngine) State() raftengine.State        { return e.role }
 func (*receiptRouteEngine) RequiresDynamoItemReceipts() bool { return true }
 func (*receiptRouteEngine) AttemptGroupID() uint64           { return 7 }
 func (e *receiptRouteEngine) NativeConfigurationSnapshot() (raftengine.NativeConfiguration, uint64, bool) {
@@ -145,12 +147,16 @@ func (e *receiptRouteEngine) NativeConfigurationSnapshot() (raftengine.NativeCon
 }
 
 type receiptRouteStore struct {
+	prior []byte
 	store.MVCCStore
 	store.RaftControlMetadataStore
 	marker []byte
 }
 
 func (s *receiptRouteStore) GetAt(ctx context.Context, key []byte, ts uint64) ([]byte, error) {
+	if bytes.Equal(key, attemptControlKey) {
+		return s.prior, nil
+	}
 	if bytes.Equal(key, dynamoReceiptControlKey) {
 		return s.marker, nil
 	}
@@ -174,4 +180,33 @@ func checkDynamoReceiptRoute(t *testing.T, st store.MVCCStore, conf raftengine.N
 		require.NoError(t, err)
 		require.Equal(t, floor == 0, active, "write floor %d", floor)
 	}
+}
+
+func TestDynamoReceiptFollowerSnapshotCut(t *testing.T) {
+	ctx := t.Context()
+	n := raftengine.NativeConfiguration{Index: 5, Voters: []uint64{7, 8, 9}}
+	st := &receiptRouteStore{MVCCStore: store.NewMVCCStore(), marker: dynamoActivationMarker(7, n), prior: attemptMarker(7, n)}
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	engine := &receiptRouteEngine{role: raftengine.StateFollower, conf: n}
+	engine.conf.Index = 20
+	g := &ShardGroup{Store: st, Engine: engine}
+	routes := distribution.NewEngine()
+	applyComposed1Snapshot(t, routes, 1, []distribution.RouteDescriptor{{RouteID: 3, GroupID: 7}})
+	shards := NewShardStore(routes, map[uint64]*ShardGroup{7: g})
+	key := []byte(DynamoItemPrefix + "t|1|a")
+	require.ErrorIs(t, g.CheckTxnAttempt(ctx), ErrTxnAttemptInactive)
+	ok, err := shards.CanForwardDynamoItemReceipt(ctx, key)
+	require.NoError(t, err)
+	require.True(t, ok)
+	engine.role = raftengine.StateLeader
+	ok, err = shards.CanForwardDynamoItemReceipt(ctx, key)
+	require.NoError(t, err)
+	require.False(t, ok)
+	_, err = shards.DynamoItemReceiptsActive(ctx, key)
+	require.ErrorIs(t, err, ErrDynamoReceiptInactive)
+	engine.role = raftengine.StateFollower
+	st.prior = attemptMarker(7, engine.conf)
+	ok, err = shards.CanForwardDynamoItemReceipt(ctx, key)
+	require.NoError(t, err)
+	require.False(t, ok)
 }

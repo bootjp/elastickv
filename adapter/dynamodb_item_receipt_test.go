@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
@@ -44,6 +45,7 @@ func (c *lostItemNoOpCoordinator) Dispatch(ctx context.Context, req *kv.Operatio
 }
 
 type itemFormatStore struct {
+	forwardRecovered bool
 	store.MVCCStore
 	store.ExactValueReader
 	active bool
@@ -347,4 +349,45 @@ func TestItemWriteDedupForwardedCapability(t *testing.T) {
 		require.Empty(t, coord.writes[0].TxnAttemptID)
 		require.Zero(t, coord.writes[0].CommitTS)
 	}
+}
+
+type itemLockProposer struct{ raftengine.Proposer }
+
+func (*itemLockProposer) Propose(context.Context, []byte) (*raftengine.ProposalResult, error) {
+	return &raftengine.ProposalResult{CommitIndex: 12, Response: kv.ErrTxnLocked}, nil
+}
+
+func TestItemWriteDedupFirstLockVerdict(t *testing.T) {
+	tm := kv.NewTransactionWithProposer(&itemLockProposer{})
+	req := &pb.Request{IsTxn: true, Phase: pb.Phase_NONE, Ts: 10, Mutations: []*pb.Mutation{
+		{Op: pb.Op_PUT, Key: []byte(kv.TxnMetaPrefix), Value: kv.EncodeTxnMeta(kv.TxnMeta{PrimaryKey: []byte("k"), CommitTS: 12})},
+		{Op: pb.Op_PUT, Key: []byte("k"), Value: []byte("v")}}}
+	_, verdict := tm.Commit(t.Context(), []*pb.Request{req})
+	require.ErrorIs(t, verdict, kv.ErrTxnLocked)
+	require.True(t, kv.IsCertifiedOnePhaseConflict(verdict))
+	server, _, _ := newItemFormatServer(t, true)
+	plan := &itemWritePlan{req: &kv.OperationGroup[kv.OP]{IsTxn: true, TxnAttemptID: []byte("original-attempt"), PrimaryKey: []byte(kv.DynamoItemPrefix + "t|1|a"), DynamoItemReceipt: true}}
+	_, reuse, err := server.resolveForwardedItem(t.Context(), "t", plan, verdict)
+	require.ErrorIs(t, err, kv.ErrTxnLocked)
+	require.NotErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+	require.Nil(t, reuse)
+	_, _, err = server.resolveForwardedItem(t.Context(), "t", plan, kv.ErrTxnLocked)
+	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+}
+
+func (s *itemFormatStore) CanForwardDynamoItemReceipt(context.Context, []byte) (bool, error) {
+	return s.forwardRecovered, nil
+}
+
+func TestItemWriteDedupRecoveredFollower(t *testing.T) {
+	server, st, coord := newItemFormatServer(t, true)
+	coord.remote = true
+	st.forwardRecovered = true
+	WithDynamoTxnAttemptCapabilityGate(func(context.Context, []byte) error { return kv.ErrTxnAttemptInactive })(server)
+	_, err := server.updateItemWithRetry(t.Context(), appendListInput())
+	require.NoError(t, err)
+	require.Len(t, coord.writes, 1)
+	require.True(t, coord.writes[0].DynamoItemReceipt)
+	require.Zero(t, coord.writes[0].CommitTS)
+	require.Len(t, coord.writes[0].TxnAttemptID, 16)
 }

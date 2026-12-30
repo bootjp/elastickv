@@ -322,6 +322,11 @@ func (d *DynamoDBServer) itemWriteFirstAttempt(
 // Without a returned timestamp a forwarded attempt can only be proved
 // by its own receipt. Never infer rejection from a miss or resubmit it.
 func (d *DynamoDBServer) resolveForwardedItem(ctx context.Context, tableName string, plan *itemWritePlan, dispatchErr error) (*itemWritePlan, *reusableItemWrite, error) {
+	// Only the initial dispatch has no earlier attempt that could have
+	// succeeded. An indexed lock rejection therefore permits a fresh read.
+	if errors.Is(dispatchErr, kv.ErrTxnLocked) && kv.IsCertifiedOnePhaseConflict(dispatchErr) {
+		return nil, nil, dispatchErr
+	}
 	if !shouldPreserveTransactWriteAttempt(dispatchErr) && !errors.Is(dispatchErr, kv.ErrTransactionOutcomeUnknown) {
 		return nil, nil, dispatchErr
 	}
@@ -343,7 +348,8 @@ func (d *DynamoDBServer) prepareItemAttempt(ctx context.Context, req *kv.Operati
 	if err != nil {
 		return false, err
 	}
-	if err := d.selectItemReceipt(ctx, req, key, legacy); err != nil {
+	legacy, err = d.chooseNewItemReceipt(ctx, req, key, legacy)
+	if err != nil {
 		return false, err
 	}
 	if err := d.bindItemAttempt(req, observed, legacy); err != nil {
@@ -364,6 +370,24 @@ func (d *DynamoDBServer) prepareItemAttempt(ctx context.Context, req *kv.Operati
 
 func (d *DynamoDBServer) canStampItemAttempt(key []byte) bool {
 	return d.coordinator.IsLeader() && d.coordinator.IsLeaderForKey(key)
+}
+
+func (d *DynamoDBServer) chooseNewItemReceipt(ctx context.Context, req *kv.OperationGroup[kv.OP], key []byte, legacy bool) (bool, error) {
+	gate, ok := d.store.(interface {
+		CanForwardDynamoItemReceipt(context.Context, []byte) (bool, error)
+	})
+	if ok && legacy && !d.canStampItemAttempt(key) {
+		forward, err := gate.CanForwardDynamoItemReceipt(ctx, key)
+		if err != nil {
+			return false, errors.WithStack(err)
+		}
+		if forward {
+			req.DynamoItemReceipt = true
+			req.PrimaryKey = bytes.Clone(key)
+			return false, nil
+		}
+	}
+	return legacy, d.selectItemReceipt(ctx, req, key, legacy)
 }
 
 func (d *DynamoDBServer) selectItemReceipt(ctx context.Context, req *kv.OperationGroup[kv.OP], key []byte, legacy bool) error {

@@ -150,7 +150,9 @@ It can acknowledge only a matching receipt newer than the read, on the
 same tracked route after a read fence. A missing or superseded receipt
 cannot prove rejection. Do not retry or replan an ambiguous forward.
 
-A certified pre-apply rejection of a first dispatch can replan. A
+An indexed apply rejection due to a lock on the first dispatch
+allows a new read and attempt. A lock error alone cannot establish
+rejection. A certified pre-apply rejection of a first dispatch can replan. A
 rejection of a retry cannot cancel an earlier ambiguous result. Only
 replan after a real OCC conflict if stable owner reads also prove
 absence (no receipt since the read, no candidate user version and
@@ -198,9 +200,13 @@ keeps its existing admission path.
 
 An unprotected restore can use the selected snapshot index as a
 conservative configuration index. A changed index invalidates both
-certificates even when the addresses are unchanged. After the first
-activation a new local item plan fails until the background worker
-has recertified the group. Keep all members reachable during recovery.
+certificates even when the addresses are unchanged. A leader must recertify
+before admitting the next item frame. A follower may have restored a
+newer snapshot while the leader retained the original index. When the
+durable V4 and V5 markers still agree on the original configuration,
+that follower may forward a fresh unstamped V5 request. Only the owner
+checks the markers against its current configuration before append.
+An unmatched pair cannot authorize this handoff. Keep all members reachable during recovery.
 Do not resume traffic while `transaction receipt activation deferred`
 continues to appear in the logs. A retry keeps its original format.
 The same check after WAL replay refuses to start a restored replica
