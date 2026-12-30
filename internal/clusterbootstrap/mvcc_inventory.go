@@ -115,7 +115,7 @@ func (r *MVCCInventory) inspectBeforeWALPublication(dir string) bool {
 			r.block("release_failed")
 		}
 	}()
-	if _, err := os.Lstat(filepath.Join(dir, "wal")); !os.IsNotExist(err) {
+	if !inventoryWALAbsentOrEmpty(dir) {
 		return false
 	}
 	if err := bootstrapOfflineCheckTree(dir); err != nil {
@@ -132,6 +132,19 @@ func (r *MVCCInventory) inspectBeforeWALPublication(dir string) bool {
 		r.recordPendingSnapshot()
 	}
 	return r.Files != nil && len(r.Files.Pending) != 0
+}
+
+func inventoryWALAbsentOrEmpty(dir string) bool {
+	path := filepath.Join(dir, "wal")
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return true
+	}
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	entries, err := os.ReadDir(path)
+	return err == nil && len(entries) == 0
 }
 
 func (r *MVCCInventory) inspectStagedSnapshot(dir string) {

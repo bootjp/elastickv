@@ -871,14 +871,19 @@ func TestMVCCInventoryReportsPendingInitialBootstrap(t *testing.T) {
 
 func TestMVCCInventoryReportsStagedSnapshotWithoutEngineMarker(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		wal  bool
-	}{{name: "before WAL"}, {name: "with WAL", wal: true}} {
+		name     string
+		wal      bool
+		emptyWAL bool
+	}{{name: "before WAL"}, {name: "empty WAL directory", emptyWAL: true}, {name: "with WAL", wal: true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := inventoryFixture(t, 2, "")
 			require.NoError(t, os.Remove(filepath.Join(dir, raftbootstrap.MarkerFile)))
 			if !tc.wal {
-				require.NoError(t, os.Rename(filepath.Join(dir, "wal"), filepath.Join(t.TempDir(), "wal")))
+				walDir := filepath.Join(dir, "wal")
+				require.NoError(t, os.Rename(walDir, filepath.Join(t.TempDir(), "wal")))
+				if tc.emptyWAL {
+					require.NoError(t, os.Mkdir(walDir, 0o700))
+				}
 			}
 			snapshotDir := filepath.Join(dir, "fsm-snap")
 			require.NoError(t, os.MkdirAll(snapshotDir, 0o700))
