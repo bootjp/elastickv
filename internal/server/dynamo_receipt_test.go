@@ -204,6 +204,22 @@ func TestDynamoReceiptGroupSelection(t *testing.T) {
 	}
 }
 
+func TestDynamoReceiptStartupAcceptsCopiedLegacyMarker(t *testing.T) {
+	t.Setenv(dynamoReceiptEnv, "0")
+	t.Setenv(dynamoReceiptGroupsEnv, "")
+	dir := t.TempDir()
+	marker := filepath.Join(dir, raftbootstrap.MarkerFile)
+	require.NoError(t, os.WriteFile(marker, []byte(raftbootstrap.MarkerLegacyFenced), 0o644))
+	require.NoError(t, os.Chmod(marker, 0o644))
+	builder := shardGroupBuilder{}
+	st, err := builder.openDataGroupFSMStore(dir, 7, dataGroupMVCCStartup{})
+	require.NoError(t, err)
+	require.NoError(t, st.Close())
+	retained, err := os.Stat(marker)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o644), retained.Mode().Perm())
+}
+
 func TestDynamoReceiptStartupHonorsGroupSelection(t *testing.T) {
 	t.Setenv(dynamoReceiptEnv, "1")
 	t.Setenv(dynamoReceiptGroupsEnv, "7")

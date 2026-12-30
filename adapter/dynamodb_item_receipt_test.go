@@ -160,6 +160,22 @@ func TestItemWriteDedupPreservesFormatAcrossCut(t *testing.T) {
 	}
 }
 
+func TestItemWriteDedupDeleteSelectsItemReceipt(t *testing.T) {
+	server, st, coord := newItemFormatServer(t, true)
+	in := deleteItemInput{TableName: "jepsen_append", Key: appendListInput().Key}
+	_, err := server.deleteItemWithRetry(t.Context(), in)
+	require.NoError(t, err)
+	require.Len(t, coord.writes, 1)
+	write := coord.writes[0]
+	key, err := dedupItemTable().itemKeyFromAttributes(in.Key)
+	require.NoError(t, err)
+	require.Equal(t, key, write.PrimaryKey)
+	require.True(t, write.DynamoItemReceipt)
+	require.Equal(t, kv.Del, write.Elems[0].Op)
+	_, err = st.GetAt(t.Context(), key, write.CommitTS)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
+}
+
 func TestItemWriteDedupPrimaryBeforeGSI(t *testing.T) {
 	t.Parallel()
 	server, _, coord := newItemFormatServer(t, true)
@@ -415,9 +431,15 @@ func TestItemWriteDedupFirstLockVerdict(t *testing.T) {
 
 func checkItemForwardLockVerdict(t *testing.T, req *pb.Request, verdict error, item bool) {
 	t.Helper()
+	req = proto.CloneOf(req)
 	key := []byte(kv.DynamoItemPrefix + "t|1|a")
+	gsi := []byte(kv.DynamoGSIPrefix + "t|1|idx|a")
 	meta := kv.TxnMeta{PrimaryKey: key, AttemptID: []byte("original-attempt"), DynamoItemReceipt: item, CommitTS: 12}
+	if !item {
+		meta.PrimaryKey = gsi
+	}
 	req.Mutations[1].Key = key
+	req.Mutations = append(req.Mutations, &pb.Mutation{Op: pb.Op_PUT, Key: gsi, Value: key})
 	for _, prev := range []uint64{0, 11} {
 		meta.PrevCommitTS = prev
 		req.Mutations[0].Value = kv.EncodeTxnMeta(meta)

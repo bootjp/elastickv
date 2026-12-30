@@ -39,6 +39,9 @@ func DynamoReceiptFence(dir string) (bool, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
+	if errors.Is(err, ErrInvalid) && isCopiedLegacyEngineMarker(dir) {
+		return false, nil
+	}
 	if err != nil || !present {
 		return false, errors.WithStack(err)
 	}
@@ -47,6 +50,20 @@ func DynamoReceiptFence(dir string) (bool, error) {
 		return false, ErrUnsupported
 	}
 	return required, nil
+}
+
+// Ordinary engine markers predate the stricter receipt fence. Preserve
+// startup of conventional copies of those markers without accepting a
+// protected or receipt-required marker in the legacy file mode.
+func isCopiedLegacyEngineMarker(dir string) bool {
+	const legacyCopyMode = 0o644
+	data, present, err := readBoundedWithMode(dir, MarkerFile, legacyCopyMode)
+	if err != nil || !present {
+		return false
+	}
+	_, required := SplitDynamoReceiptMarker(string(data))
+	state, err := ParseMarker(data)
+	return !required && err == nil && state == MarkerLegacy
 }
 
 // RequireDynamoReceipts publishes only under the server's exclusive Raft

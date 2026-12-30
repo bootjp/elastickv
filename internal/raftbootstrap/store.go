@@ -493,7 +493,11 @@ func monotoneIntent(old, next Intent) error {
 	return nil
 }
 
-func readBounded(dir, name string) (_ []byte, present bool, err error) {
+func readBounded(dir, name string) ([]byte, bool, error) {
+	return readBoundedWithMode(dir, name, filePerm)
+}
+
+func readBoundedWithMode(dir, name string, mode os.FileMode) (_ []byte, present bool, err error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, false, errors.WithStack(err)
@@ -506,7 +510,7 @@ func readBounded(dir, name string) (_ []byte, present bool, err error) {
 	if err != nil {
 		return nil, false, errors.WithStack(err)
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != filePerm || info.Size() > MaxFileSize {
+	if !info.Mode().IsRegular() || info.Mode().Perm() != mode || info.Size() > MaxFileSize {
 		return nil, true, ErrInvalid
 	}
 	f, err := root.Open(name)

@@ -73,9 +73,11 @@ that process. Select a group only after coordinating all its members.
 Allow a maintenance window for this separate, irreversible protocol
 switch. A partial switch partitions old and required traffic. Neither
 side can progress without a majority. Finish the transition on the
-remaining nodes before resuming clients. There is no intermediate
-mode that can bridge the two networks. The dedicated timestamp group
-and groups which never opt in retain their existing transport.
+remaining nodes and wait for the item receipt activation to commit
+before resuming clients. A required-mode follower must observe the
+owner's read index before selecting a format for a new item attempt.
+The dedicated timestamp group and groups which never opt in retain
+their existing transport.
 
 Under exclusive recovery ownership, validate the directory and
 atomically extend the raft-engine marker with a required suffix before
