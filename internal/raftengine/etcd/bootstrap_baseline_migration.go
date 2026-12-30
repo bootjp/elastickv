@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/etcd/server/v3/storage/wal"
@@ -474,15 +475,9 @@ func writeBaselineJournal(dir string, journal baselineMigrationJournal) error {
 
 func readBaselineJournal(dir string) (baselineMigrationJournal, error) {
 	var journal baselineMigrationJournal
-	if err := baselineRegularDirectory(dir); err != nil {
-		return journal, err
-	}
-	if err := baselineRegularFile(filepath.Join(dir, "journal")); err != nil {
-		return journal, err
-	}
-	data, err := os.ReadFile(filepath.Join(dir, "journal"))
+	data, err := readBaselineJournalFile(dir)
 	if err != nil {
-		return journal, errors.WithStack(err)
+		return journal, err
 	}
 	if len(data) != baselineJournalSize || string(data[:8]) != "EKVBLJ02" {
 		return journal, errors.Wrap(ErrOfflineBaseline, "invalid migration journal")
@@ -496,6 +491,30 @@ func readBaselineJournal(dir string) (baselineMigrationJournal, error) {
 		copy(target[:], data[9+i*32:9+(i+1)*32])
 	}
 	return journal, nil
+}
+
+func readBaselineJournalFile(dir string) ([]byte, error) {
+	if err := baselineRegularDirectory(dir); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	path := filepath.Join(dir, "journal")
+	info, err := atomicdir.Lstat(path)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	if !info.Mode().IsRegular() || info.Size() != baselineJournalSize {
+		return nil, errors.Wrap(ErrOfflineBaseline, "invalid migration journal")
+	}
+	file, err := atomicdir.OpenFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	opened, err := file.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return nil, errors.Join(err, file.Close(), errors.New("migration journal changed"))
+	}
+	data, err := io.ReadAll(io.LimitReader(file, baselineJournalSize+1))
+	return data, errors.Join(err, file.Close())
 }
 
 func baselineSyncDirectory(dir string) error {

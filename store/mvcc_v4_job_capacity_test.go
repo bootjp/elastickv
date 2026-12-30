@@ -176,6 +176,9 @@ func TestV4IsolatedQuotaRejectsInconsistentSnapshot(t *testing.T) {
 					{Bracket: 2, MaxPages: 2, Control: V4ControlCapacity{Records: 4, Bytes: 512}},
 				}, V4ControlCapacity{Records: 3, Bytes: 1024})
 			}))
+			format, err := InspectMVCCSnapshot(ctx, bytes.NewReader(inventorySnapshotBytes(t, s)), 1)
+			require.NoError(t, err)
+			require.Equal(t, "EKVPBBL2", format)
 			require.NoError(t, s.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
 				if errors.Is(tc.want, ErrInvalidExportBudget) {
 					return stageV4Metadata(tx, s, []byte("migration-v4/corrupt-extra"), []byte{1})
@@ -190,6 +193,8 @@ func TestV4IsolatedQuotaRejectsInconsistentSnapshot(t *testing.T) {
 			require.NoError(t, err)
 			dst := openTestMemComparableStore(t, pebbleMemComparableKeys)
 			require.ErrorIs(t, dst.Restore(bytes.NewReader(raw.Bytes())), tc.want)
+			_, err = InspectMVCCSnapshot(ctx, bytes.NewReader(raw.Bytes()), 2)
+			require.ErrorIs(t, err, tc.want)
 		})
 	}
 }

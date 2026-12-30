@@ -230,6 +230,14 @@ func (r *MVCCInventory) inspectInventoryFiles(dir string) bool {
 	if !r.inspectKnownPaths(dir, files) {
 		return false
 	}
+	pending, err := etcd.HasOfflineMVCCPendingBaseline(dir)
+	if err != nil {
+		r.block("directory_unavailable")
+		return false
+	}
+	if pending {
+		files.Pending = append(files.Pending, "baseline")
+	}
 	r.Files = files
 	r.checkFiles(files)
 	return true

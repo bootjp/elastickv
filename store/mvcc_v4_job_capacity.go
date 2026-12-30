@@ -47,11 +47,15 @@ func v4JobBudgetKey(job, bracket uint64) []byte {
 }
 
 func readV4JobCapacity(ctx context.Context, st RaftControlMetadataStore, job, bracket uint64) (v4JobCapacity, error) {
-	var c v4JobCapacity
 	raw, err := readV4Metadata(ctx, st, v4JobBudgetKey(job, bracket))
 	if err != nil {
-		return c, err
+		return v4JobCapacity{}, err
 	}
+	return decodeV4JobCapacity(raw, bracket)
+}
+
+func decodeV4JobCapacity(raw []byte, bracket uint64) (v4JobCapacity, error) {
+	var c v4JobCapacity
 	if len(raw) != v4JobBudgetSize {
 		return c, errV4StoredCapacity
 	}

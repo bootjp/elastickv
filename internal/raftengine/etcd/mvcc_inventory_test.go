@@ -7,9 +7,11 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -306,6 +308,44 @@ func TestMVCCInventoryValidatesMatchingPeerCache(t *testing.T) {
 	report, err := InspectOfflineMVCCWAL(t.Context(), opts.DataDir, opts.Ownership, classify)
 	require.ErrorIs(t, err, errClusterMismatch)
 	require.Nil(t, report)
+}
+
+func TestMVCCInventoryBaselineJournalPublication(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "group")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	stage := dir + ".baseline-" + strings.Repeat("a", 32)
+	check := func(want bool) {
+		t.Helper()
+		pending, err := HasOfflineMVCCPendingBaseline(dir)
+		require.NoError(t, err)
+		require.Equal(t, want, pending)
+	}
+	require.NoError(t, os.Mkdir(dir+".baseline-not-an-operation", 0o700))
+	check(false)
+	require.NoError(t, os.Mkdir(stage, 0o700))
+	check(true)
+	require.NoError(t, writeBaselineJournal(stage, baselineMigrationJournal{phase: baselinePrepared}))
+	check(true)
+	require.NoError(t, writeBaselineJournal(stage, baselineMigrationJournal{phase: baselineBound}))
+	check(false)
+	require.NoError(t, os.WriteFile(filepath.Join(stage, "journal"), make([]byte, baselineJournalSize+1), 0o600))
+	check(true)
+}
+
+func TestMVCCInventoryRejectsPeerCacheAheadOfCommit(t *testing.T) {
+	for _, withSnapshot := range []bool{false, true} {
+		t.Run(fmt.Sprintf("snapshot=%t", withSnapshot), func(t *testing.T) {
+			opts, _ := offlineBaselineFixture(t, withSnapshot)
+			classify := func(io.Reader, uint64, bool) (string, error) { return "fixture", nil }
+			original, err := InspectOfflineMVCCWAL(t.Context(), opts.DataDir, opts.Ownership, classify)
+			require.NoError(t, err)
+			voter := Peer{NodeID: 7, ID: "n7", Address: "127.0.0.1:17007", Suffrage: SuffrageVoter}
+			require.NoError(t, savePersistedPeers(opts.DataDir, original.Commit+1, []Peer{voter}))
+			report, err := InspectOfflineMVCCWAL(t.Context(), opts.DataDir, opts.Ownership, classify)
+			require.ErrorIs(t, err, errClusterMismatch)
+			require.Nil(t, report)
+		})
+	}
 }
 
 func TestMVCCInventoryComparesWALSnapshotPeerIdentities(t *testing.T) {

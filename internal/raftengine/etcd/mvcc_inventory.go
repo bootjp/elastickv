@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
 	"go.etcd.io/raft/v3/confchange"
@@ -50,6 +51,35 @@ type OfflineMVCCWAL struct {
 	AutoLeave          bool     `json:"auto_leave,omitempty"`
 	ExternalOrigin     bool     `json:"external_origin"`
 	BoundIdentity      bool     `json:"bound_identity"`
+}
+
+// HasOfflineMVCCPendingBaseline checks native operation directories beside
+// the group. A bound operation can retain its backup without being pending.
+func HasOfflineMVCCPendingBaseline(dir string) (bool, error) {
+	parent := filepath.Dir(dir)
+	prefix := filepath.Base(dir) + ".baseline-"
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return false, errors.WithStack(err)
+	}
+	for _, entry := range entries {
+		suffix, match := strings.CutPrefix(entry.Name(), prefix)
+		if !match || len(suffix) != 2*len(raftbootstrap.OperationID{}) || suffix != strings.ToLower(suffix) {
+			continue
+		}
+		if _, err := hex.DecodeString(suffix); err != nil {
+			continue
+		}
+		if pendingBaselineJournal(filepath.Join(parent, entry.Name())) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func pendingBaselineJournal(dir string) bool {
+	journal, err := readBaselineJournal(dir)
+	return err != nil || journal.phase != baselineBound
 }
 
 // HasOfflineMVCCUnpublishedSnapshot observes native snapshot artifacts
@@ -124,6 +154,9 @@ func validateInventoryPeerCache(dir string, image *baselineWALImage, snapshot *r
 	cache, exists, err := readInventoryPeerCache(dir)
 	if err != nil || !exists {
 		return err
+	}
+	if cache.Index > image.hardState.GetCommit() {
+		return errors.Wrap(errClusterMismatch, "peer cache is ahead of the WAL commit")
 	}
 	cut := snapshot.GetMetadata().GetIndex()
 	if cut == 0 || cache.Index > cut {

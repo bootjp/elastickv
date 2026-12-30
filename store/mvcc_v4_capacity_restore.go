@@ -28,17 +28,25 @@ func (s *pebbleStore) verifyV4ControlCapacity(ctx context.Context) error {
 	if !found {
 		return s.rejectV4ControlsWithoutLedger(ctx)
 	}
+	return verifyV4ControlCapacityRecords(expected, s.measureV4CapacityRange, func(key []byte) ([]byte, error) {
+		return readV4Metadata(ctx, s, key)
+	})
+}
+
+type v4CapacityScan func(string, *v4ControlBudget, func([]byte, []byte) error) error
+
+func verifyV4ControlCapacityRecords(expected v4ControlBudget, scan v4CapacityScan, read func([]byte) ([]byte, error)) error {
 	actual := newV4ControlBudget()
 	actual.add(len(v4IsolatedBudgetKey), v4ControlBudgetBytes)
-	usage, err := s.measureV4RestoredUsage(&actual)
+	usage, err := measureV4RestoredUsage(scan, &actual)
 	if err != nil {
 		return err
 	}
-	if err := s.measureV4AllowanceRecords(ctx, &actual); err != nil {
+	if err := measureV4AllowanceRecords(scan, read, &actual); err != nil {
 		return err
 	}
-	credits := v4RestoredCredits{store: s, ctx: ctx, budget: &actual, used: usage.used, source: usage.source}
-	if err := s.measureV4CapacityRange(v4JobBudgetPrefix, &actual, credits.measure); err != nil {
+	credits := v4RestoredCredits{read: read, budget: &actual, used: usage.used, source: usage.source}
+	if err := scan(v4JobBudgetPrefix, &actual, credits.measure); err != nil {
 		return err
 	}
 	if len(credits.source) != 0 {
@@ -50,16 +58,16 @@ func (s *pebbleStore) verifyV4ControlCapacity(ctx context.Context) error {
 	return nil
 }
 
-func (s *pebbleStore) measureV4RestoredUsage(actual *v4ControlBudget) (v4RestoredUsage, error) {
+func measureV4RestoredUsage(scan v4CapacityScan, actual *v4ControlBudget) (v4RestoredUsage, error) {
 	usage := v4RestoredUsage{
 		used:   make(map[v4AllowanceAddress]V4ControlCapacity),
 		dirs:   make(map[[sha256.Size]byte]v4AllowanceAddress),
 		source: make(map[v4AllowanceAddress]bool),
 	}
-	if err := s.measureV4CapacityRange(v4BracketPrefix, actual, usage.measureRecord); err != nil {
+	if err := scan(v4BracketPrefix, actual, usage.measureRecord); err != nil {
 		return usage, err
 	}
-	if err := s.measureV4CapacityRange(v4PageIndexPrefix, actual, usage.measureDirectory); err != nil {
+	if err := scan(v4PageIndexPrefix, actual, usage.measureDirectory); err != nil {
 		return usage, err
 	}
 	actual.records -= usage.abortReserved.Records
@@ -67,8 +75,10 @@ func (s *pebbleStore) measureV4RestoredUsage(actual *v4ControlBudget) (v4Restore
 	return usage, actual.err()
 }
 
+var v4OrphanCapacityPrefixes = [...]string{v4SourcePreparationPrefix, v4TargetPreparationPrefix, v4JobAllowancePrefix, v4SourceExportPrefix, v4AbortReservePrefix}
+
 func (s *pebbleStore) rejectV4ControlsWithoutLedger(ctx context.Context) error {
-	for _, prefix := range []string{v4SourcePreparationPrefix, v4TargetPreparationPrefix, v4JobAllowancePrefix, v4SourceExportPrefix, v4AbortReservePrefix} {
+	for _, prefix := range v4OrphanCapacityPrefixes {
 		if err := rejectV4OrphanCapacity(ctx, s, []byte(prefix)); err != nil {
 			return err
 		}
@@ -76,15 +86,19 @@ func (s *pebbleStore) rejectV4ControlsWithoutLedger(ctx context.Context) error {
 	return nil
 }
 
-func (s *pebbleStore) measureV4AllowanceRecords(ctx context.Context, budget *v4ControlBudget) error {
-	return s.measureV4CapacityRange(v4JobAllowancePrefix, budget, func(key, _ []byte) error {
+func measureV4AllowanceRecords(scan v4CapacityScan, read func([]byte) ([]byte, error), budget *v4ControlBudget) error {
+	return scan(v4JobAllowancePrefix, budget, func(key, _ []byte) error {
 		if len(key) != v4SequenceBytes {
 			return errV4StoredCapacity
 		}
-		_, err := readV4JobCapacity(ctx, s, binary.BigEndian.Uint64(key), 0)
+		body, err := read(v4JobBudgetKey(binary.BigEndian.Uint64(key), 0))
 		if errors.Is(err, ErrKeyNotFound) {
 			return errV4StoredCapacity
 		}
+		if err != nil {
+			return err
+		}
+		_, err = decodeV4JobCapacity(body, 0)
 		return err
 	})
 }
@@ -124,8 +138,7 @@ func (s *pebbleStore) readCapacityMeasureValue(it *pebble.Iterator) ([]byte, err
 }
 
 type v4RestoredCredits struct {
-	store    *pebbleStore
-	ctx      context.Context
+	read     func([]byte) ([]byte, error)
 	budget   *v4ControlBudget
 	job      uint64
 	digest   [sha256.Size]byte
@@ -200,7 +213,7 @@ func (r *v4RestoredCredits) start(job uint64, digest []byte, v2 bool) (V4Bracket
 	if job <= r.job || len(r.brackets) != 0 {
 		return V4BracketCapacity{}, errV4StoredCapacity
 	}
-	raw, err := readV4Metadata(r.ctx, r.store, v4JobAllowanceKey(job))
+	raw, err := r.read(v4JobAllowanceKey(job))
 	if errors.Is(err, ErrKeyNotFound) {
 		// The first isolated ledger format had no independent allowance
 		// record. Preserve aggregate verification for those jobs.

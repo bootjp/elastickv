@@ -214,6 +214,41 @@ func TestMVCCInventoryPublicationCut(t *testing.T) {
 	require.NoError(t, o.checkReplay(format, nil, activation, 7))
 }
 
+func TestMVCCInventoryReadsCommittedPublication(t *testing.T) {
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	ctx := t.Context()
+	cut := startupMigrationCutFixture()
+	require.NoError(t, s.ApplyRaftEntry(ctx, cut.Activation.Index, func(tx context.Context) error {
+		return s.StageMVCCActivation(tx, cut.Activation)
+	}))
+	require.NoError(t, s.SetDurableAppliedIndex(cut.Commit))
+	stage := startupReplayStagePrefix(s.dir) + "inventory"
+	format := MemComparableMigrationResult{
+		Format: mvccV2ComparerName, ReplayGeneration: stage, ReplayActivation: cut.Activation.Index,
+		Cut: MemComparableMigrationCut{AppliedIndex: cut.Commit, RaftDigest: hex.EncodeToString(cut.WALDigest[:])},
+	}
+	record := mvccStartupReplayRecord{
+		Version: 1, Committed: true, Stage: stage, SourceGeneration: [32]byte{1}, Cut: cut, Format: format,
+	}
+	require.NoError(t, writeMigrationFormat(s.dir, format))
+	path := filepath.Join(filepath.Dir(s.dir), startupReplayRecordName(s.dir))
+	body, err := json.Marshal(record)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, body, 0o600))
+
+	out, err := InspectOfflineMVCC(ctx, s.dir, s.db, cut.Commit)
+	require.NoError(t, err)
+	require.Equal(t, "committed", out.Replay)
+	require.Equal(t, cut.Activation.Index, out.Activation.Index)
+
+	record.Cut.Activation.Lineage[0]++
+	body, err = json.Marshal(record)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, body, 0o600))
+	_, err = InspectOfflineMVCC(ctx, s.dir, s.db, cut.Commit)
+	require.ErrorContains(t, err, "MVCC startup generation mismatch")
+}
+
 func TestMVCCInventoryLegacyImportReceipts(t *testing.T) {
 	for _, mode := range []string{"absent", "empty", "pending", "malformed"} {
 		t.Run(mode, func(t *testing.T) {
@@ -519,6 +554,16 @@ func TestMVCCInventoryRejectsMalformedCapacityLedger(t *testing.T) {
 	_, err = InspectOfflineMVCC(t.Context(), s.dir, s.db, 3)
 	require.ErrorIs(t, err, errV4StoredCapacity)
 	_, err = InspectMVCCSnapshot(t.Context(), bytes.NewReader(inventorySnapshotBytes(t, s)), 3)
+	require.ErrorIs(t, err, errV4StoredCapacity)
+}
+
+func TestMVCCInventorySnapshotLedgerAccountsForItself(t *testing.T) {
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	ctx := t.Context()
+	require.NoError(t, s.ApplyRaftEntry(ctx, 3, func(tx context.Context) error {
+		return stageV4Metadata(tx, s, []byte(v4IsolatedBudgetKey), make([]byte, v4ControlBudgetBytes))
+	}))
+	_, err := InspectMVCCSnapshot(ctx, bytes.NewReader(inventorySnapshotBytes(t, s)), 3)
 	require.ErrorIs(t, err, errV4StoredCapacity)
 }
 

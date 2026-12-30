@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/encryption"
@@ -370,6 +371,14 @@ func TestMVCCInventoryRejectsUnsafeCopies(t *testing.T) {
 			require.Contains(t, inspectInventoryCopy(t, dir).Blockers, tc.blocker)
 		})
 	}
+}
+
+func TestMVCCInventoryPendingBaselinePublication(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	require.NoError(t, os.Mkdir(dir+".baseline-"+strings.Repeat("a", 32), 0o700))
+	report := inspectInventoryCopy(t, dir)
+	require.Contains(t, report.Blockers, "pending_publication")
+	require.Contains(t, report.Files.Pending, "baseline")
 }
 
 func TestMVCCInventoryPendingSnapshotPublication(t *testing.T) {
@@ -1077,14 +1086,18 @@ func TestMVCCInventorySnapshotActivationMatchesFSM(t *testing.T) {
 	var wire struct {
 		FSM struct {
 			Activation struct {
-				Group string `json:"group"`
-				Term  string `json:"term"`
+				Group              string `json:"group"`
+				Index              string `json:"index"`
+				ConfigurationIndex string `json:"configuration_index"`
+				Term               string `json:"term"`
 			} `json:"activation"`
 		} `json:"fsm"`
 	}
 	require.NoError(t, json.Unmarshal(encoded, &wire))
 	require.Equal(t, "9007199254740993", wire.FSM.Activation.Group)
 	require.Equal(t, "3", wire.FSM.Activation.Term)
+	require.Equal(t, "2", wire.FSM.Activation.Index)
+	require.Equal(t, "1", wire.FSM.Activation.ConfigurationIndex)
 	replacement := inventoryFixture(t, 2, "")
 	require.NoError(t, os.Rename(dbPath, filepath.Join(t.TempDir(), "original")))
 	require.NoError(t, os.Rename(filepath.Join(replacement, BootstrapOfflineDataPath), dbPath))
