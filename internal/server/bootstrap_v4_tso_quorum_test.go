@@ -522,6 +522,8 @@ func retryableV4ProtocolCheck(detail string) bool {
 
 func v4ProbeDeadline(reason string) bool {
 	reason = strings.TrimPrefix(reason, "rpc error: code = Unknown desc = ")
+	// ReadIndex may time out while acquiring the peer admission lock.
+	reason = strings.TrimPrefix(reason, raftengine.ErrNativeAdmissionDenied.Error()+": ")
 	return reason == context.DeadlineExceeded.Error() || strings.HasPrefix(reason, "rpc error: code = DeadlineExceeded desc = ")
 }
 
@@ -556,22 +558,40 @@ func (f *v4ReservationFailure) Errorf(format string, args ...any) {
 
 func (f *v4ReservationFailure) FailNow() { panic(f) }
 
-func TestV4ReservationFailsSplitOnMalformedSuccess(t *testing.T) {
-	for _, phaseD := range []bool{false, true} {
-		state := newV4ReservationState(t, phaseD)
-		calls := 0
-		caller, leader := newV4ReservationPeers(t, phaseD, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
-			calls++
-			applyV4ReservationEnd(t, state, 10)
-			r.Count = 0
-			return true, nil
+func TestV4ReservationFailsSplitOnInvalidSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		late bool
+		want string
+	}{
+		{"malformed", false, "invalid timestamp reservation"},
+		{"late", true, context.DeadlineExceeded.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, phaseD := range []bool{false, true} {
+				synctest.Test(t, func(t *testing.T) {
+					state := newV4ReservationState(t, phaseD)
+					calls := 0
+					caller, leader := newV4ReservationPeers(t, phaseD, state, func(ctx context.Context, r *pb.GetTimestampResponse) (bool, error) {
+						calls++
+						applyV4ReservationEnd(t, state, 10)
+						if tc.late {
+							<-ctx.Done()
+							require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+						} else {
+							r.Count = 0
+						}
+						return true, nil
+					})
+					failure := &v4ReservationFailure{TB: t}
+					require.PanicsWithValue(t, failure, func() {
+						reserveV4DedicatedTimestamp(failure, t.Context(), caller, leader, phaseD)
+					})
+					require.Contains(t, failure.message, tc.want)
+					require.Equal(t, 1, calls)
+				})
+			}
 		})
-		failure := &v4ReservationFailure{TB: t}
-		require.PanicsWithValue(t, failure, func() {
-			reserveV4DedicatedTimestamp(failure, t.Context(), caller, leader, phaseD)
-		})
-		require.Contains(t, failure.message, "invalid timestamp reservation")
-		require.Equal(t, 1, calls)
 	}
 }
 
@@ -866,6 +886,7 @@ func TestV4ReservationLocalWatermarkDeadline(t *testing.T) {
 		retryCutover bool
 	}{
 		{"deadline", context.DeadlineExceeded, false},
+		{"timeout before ReadIndex", fmt.Errorf("%w: %w", raftengine.ErrNativeAdmissionDenied, context.DeadlineExceeded), false},
 		{"transfer", raftengine.ErrLeadershipTransferInProgress, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -891,6 +912,7 @@ func TestV4ReservationWatermarkDeadline(t *testing.T) {
 		context.DeadlineExceeded.Error(),
 		status.Error(codes.DeadlineExceeded, context.DeadlineExceeded.Error()).Error(),
 		status.Error(codes.Unknown, context.DeadlineExceeded.Error()).Error(),
+		status.Error(codes.Unknown, raftengine.ErrNativeAdmissionDenied.Error()+": "+context.DeadlineExceeded.Error()).Error(),
 	} {
 		t.Run(timeout, func(t *testing.T) {
 			refusal := status.Error(codes.Unavailable, prefix+timeout+": "+kv.ErrTSOCommitFloorUnavailable.Error())
@@ -1364,6 +1386,33 @@ func TestV4ReservationCutoverDoesNotRetryTimeout(t *testing.T) {
 	}
 }
 
+func TestV4ReservationActivatesAboveCutoverFloor(t *testing.T) {
+	// The first Phase D reservation can raise the floor above a nonzero
+	// cutover allocation. The previous window must cover the new marker.
+	for _, previous := range []uint64{42, 49, 50} {
+		t.Run(fmt.Sprintf("previous=%d", previous), func(t *testing.T) {
+			state := newV4ReservationState(t, false)
+			applyV4ReservationEnd(t, state, 42)
+			calls := 0
+			floor, err := runV4ReservationWithState(t, t.Context(), true, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
+				calls++
+				require.Nil(t, state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOD\x01"), 50)))
+				applyV4ReservationEnd(t, state, 51)
+				r.PhaseDFloor, r.PreviousAllocationFloor, r.Timestamp = 50, previous, 51
+				return true, nil
+			})
+			require.Equal(t, 1, calls)
+			if previous < 50 {
+				require.ErrorContains(t, err, "invalid timestamp reservation")
+				require.Zero(t, floor)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, uint64(50), floor)
+		})
+	}
+}
+
 func TestV4ReservationChecksAppliedWindow(t *testing.T) {
 	for _, tc := range []struct {
 		name                     string
@@ -1420,9 +1469,11 @@ func TestV4ReservationLateApplyAfterDisconnect(t *testing.T) {
 					continue // Already terminal on cutover.
 				}
 				for _, interrupted := range []int{1, 2, 3} {
-					synctest.Test(t, func(t *testing.T) {
-						checkV4LateApply(t, phaseD, tc.refusal, interrupted)
-					})
+					for _, duringLookup := range []bool{false, true} {
+						synctest.Test(t, func(t *testing.T) {
+							checkV4LateApply(t, phaseD, tc.refusal, interrupted, duringLookup)
+						})
+					}
 				}
 				synctest.Test(t, func(t *testing.T) {
 					checkV4UnchangedAfterDisconnect(t, phaseD, tc.refusal)
@@ -1460,13 +1511,13 @@ func checkV4UnchangedAfterDisconnect(t *testing.T, phaseD bool, refusal error) {
 	require.Equal(t, uint64(43), state.AllocationFloor())
 }
 
-func checkV4LateApply(t *testing.T, phaseD bool, refusal error, interrupted int) {
+func checkV4LateApply(t *testing.T, phaseD bool, refusal error, interrupted int, duringLookup bool) {
 	t.Helper()
 	state := newV4ReservationState(t, phaseD)
 	applyV4ReservationEnd(t, state, 10)
 	applied := make(chan any, 1)
 	calls := 0
-	floor, err := runV4ReservationWithState(t, t.Context(), phaseD, state, func(ctx context.Context, r *pb.GetTimestampResponse) (bool, error) {
+	caller, leader := newV4ReservationPeers(t, phaseD, state, func(ctx context.Context, r *pb.GetTimestampResponse) (bool, error) {
 		calls++
 		if calls < interrupted {
 			return true, raftadmission.ErrStale
@@ -1477,7 +1528,11 @@ func checkV4LateApply(t *testing.T, phaseD bool, refusal error, interrupted int)
 				require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
 				refusal = ctx.Err()
 			}
-			time.AfterFunc(50*time.Millisecond, func() {
+			delay := 50 * time.Millisecond
+			if duringLookup {
+				delay = 120 * time.Millisecond
+			}
+			time.AfterFunc(delay, func() {
 				applied <- state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOF\x01"), 11))
 			})
 			return true, refusal
@@ -1487,11 +1542,22 @@ func checkV4LateApply(t *testing.T, phaseD bool, refusal error, interrupted int)
 		applyV4ReservationEnd(t, state, 12)
 		return true, nil
 	})
+	if duringLookup {
+		// The retry starts after 100ms. Its generation read can block on
+		// the owner lock while the previous request takes effect.
+		caller.sessionGeneration = func() uint64 {
+			if calls == interrupted {
+				time.Sleep(40 * time.Millisecond)
+			}
+			return 1
+		}
+	}
+	floor, err := requestV4DedicatedTimestamp(t.Context(), caller, leader, phaseD)
 	select {
 	case result := <-applied:
 		require.Nil(t, result)
 	default:
-		t.Fatal("allocation did not apply during backoff")
+		t.Fatal("allocation did not apply before the next dispatch")
 	}
 	require.ErrorIs(t, err, refusal)
 	require.Zero(t, floor)

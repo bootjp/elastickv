@@ -116,7 +116,9 @@ Check the deadline before and after each call even if the timer has yet
 to publish cancellation. A result lost at admission revalidation has an
 unknown outcome and cannot be retried as a stale refusal. Both calls
 must confirm cutover and return timestamps above the previous allocation
-and the applicable Phase D floor. Sample the applied allocation floor
+and the applicable Phase D floor. On first activation, verify that the
+previous window covers the new marker even when cutover had already
+allocated a nonzero timestamp. Sample the applied allocation floor
 before issuing each RPC. After a leader change this prevents a stale
 reply from validating itself against its own earlier window. A lost
 result remains terminal when the receiver sends only its gRPC status.
@@ -149,7 +151,9 @@ first and later attempts so a stale admission cannot mask a later loss.
 For an obsolete session hello, retry the local handshake only if the
 caller has published a newer generation. Sample the generation again
 on each attempt. Recheck the deadline after sampling because reading the
-session generation can wait for the owner lock. An interrupted call with
+session generation can wait for the owner lock. Sample the allocation
+after that wait so an entry applied while the lock was held stops
+a second dispatch. An interrupted call with
 an unchanged legacy allocation can still retry under the same deadline.
 A stable local denial, a wire permission error and an
 unknown outcome all remain terminal, even after a successful rotation.
@@ -183,7 +187,8 @@ When a watermark read fails, check the embedded peer refusal before
 retrying an unavailable floor. A timeout remains terminal on ordinary
 cutover even if the outer status is Unavailable and the deadline is
 only present in the embedded peer error. A local leader can also
-report a ReadIndex timeout as text inside the unavailable floor.
+report a ReadIndex timeout as text inside the unavailable floor,
+including a native admission denial if the peer lock outlives the read.
 Exercise this path through the shard store and distinguish it from
 a leadership transfer. Phase D may retry a read timeout while
 the caller is live. Malformed requests stay terminal.
