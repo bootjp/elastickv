@@ -557,6 +557,38 @@ func TestMVCCInventoryRejectsMalformedCapacityLedger(t *testing.T) {
 	require.ErrorIs(t, err, errV4StoredCapacity)
 }
 
+func TestMVCCInventoryValidatesSnapshotMigrationMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		key  []byte
+	}{
+		{"legacy ownership", migrationOwnershipMetaKeyBytes},
+		{"ownership partitions", migrationOwnershipPartitionMetaKey},
+		{"retirement", migrationRetiredMetaKeyBytes},
+		{"import acknowledgement", migrationAckMetaKeyBytes},
+		{"HLC floor", migrationHLCFloorMetaKeyBytes},
+		{"promotion", migrationPromoteMetaKeyBytes},
+		{"readiness", migrationReadyKey(7)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+			require.NoError(t, s.SetDurableAppliedIndex(2))
+			require.NoError(t, s.db.Set(s.keys.meta(tc.key), []byte{0xff}, pebble.Sync))
+			_, err := InspectMVCCSnapshot(t.Context(), bytes.NewReader(inventorySnapshotBytes(t, s)), 2)
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestMVCCInventoryAllowsRetainedSnapshotMigrationWitnesses(t *testing.T) {
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, s.SetDurableAppliedIndex(2))
+	require.NoError(t, s.db.Set(s.keys.meta(migrationRetiredMetaKeyBytes), encodeMigrationRetiredJobs(map[uint64]struct{}{7: {}}), pebble.Sync))
+	format, err := InspectMVCCSnapshot(t.Context(), bytes.NewReader(inventorySnapshotBytes(t, s)), 2)
+	require.NoError(t, err)
+	require.Equal(t, "EKVPBBL2", format)
+}
+
 func TestMVCCInventorySnapshotLedgerAccountsForItself(t *testing.T) {
 	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	ctx := t.Context()

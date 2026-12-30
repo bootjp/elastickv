@@ -745,9 +745,11 @@ func writeInventoryNamespaceFixture(t *testing.T, path string, epoch, applied ui
 
 func TestMVCCInventoryReportsSnapshotReclamationMismatch(t *testing.T) {
 	ctx := t.Context()
-	st, err := store.NewPebbleStore(t.TempDir())
+	dir := t.TempDir()
+	fsmDir := filepath.Join(dir, BootstrapOfflineDataPath)
+	st, err := store.NewPebbleStore(fsmDir)
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	t.Cleanup(func() { _ = st.Close() })
 	applier := testutil.RequireType[store.RaftEntryApplier](t, st)
 	activator := testutil.RequireType[store.MVCCActivationStore](t, st)
 	history := testutil.RequireType[store.MVCCHistoryRetainer](t, st)
@@ -771,20 +773,14 @@ func TestMVCCInventoryReportsSnapshotReclamationMismatch(t *testing.T) {
 		JobID: 4, MigrationJobID: 4, Armed: true, SourceReadFence: true, SourceWriteFence: true,
 		MinWriteTSExclusive: 10, RetentionPinTS: 10, RouteStart: hold.Start, RouteEnd: hold.End,
 	}, 11))
+	earlier := readInventoryReclamationSnapshot(t, st, 11)
 	reclaim := store.MVCCHistoryReclamation{Hold: hold, Key: key, AnchorTS: 10, DeleteIndex: 12,
 		AnchorDigest: store.MVCCPromotionDigest(store.MVCCVersion{Key: key, CommitTS: 10, Tombstone: true})}
 	require.NoError(t, reclaimer.BeginMVCCHistoryReclamation(ctx, reclaim))
 	_, err = reclaimer.RecheckMVCCHistoryReclamation(ctx, reclaim, 7)
 	require.NoError(t, err)
 	require.NoError(t, reclaimer.ReleaseMVCCHistoryReclamation(ctx, 13, reclaim))
-	image, err := st.Snapshot()
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, image.Close()) })
-	var snapshot bytes.Buffer
-	_, err = image.WriteTo(&snapshot)
-	require.NoError(t, err)
-	_, evidence, err := store.InspectMVCCSnapshotEvidence(ctx, &snapshot, 0, 13, false)
-	require.NoError(t, err)
+	evidence := readInventoryReclamationSnapshot(t, st, 13)
 
 	report := MVCCInventory{
 		WAL:              &etcd.OfflineMVCCWAL{Commit: 13, SnapshotIndex: 13},
@@ -793,6 +789,30 @@ func TestMVCCInventoryReportsSnapshotReclamationMismatch(t *testing.T) {
 	}
 	report.checkFSM()
 	require.Contains(t, report.Blockers, "snapshot_reclamation_boundary_mismatch")
+
+	require.NoError(t, st.Close())
+	require.NoError(t, withInventoryData(ctx, dir, func(db *pebble.DB) error {
+		report.FSM, err = store.InspectOfflineMVCC(ctx, fsmDir, db, 13)
+		return err
+	}))
+	report.Blockers = nil
+	report.WAL.SnapshotIndex = 11
+	report.snapshotEvidence = earlier
+	report.checkFSM()
+	require.NotContains(t, report.Blockers, "snapshot_reclamation_boundary_mismatch")
+}
+
+func readInventoryReclamationSnapshot(t *testing.T, st store.MVCCStore, index uint64) *store.OfflineMVCCSnapshotEvidence {
+	t.Helper()
+	image, err := st.Snapshot()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, image.Close()) }()
+	var snapshot bytes.Buffer
+	_, err = image.WriteTo(&snapshot)
+	require.NoError(t, err)
+	_, evidence, err := store.InspectMVCCSnapshotEvidence(t.Context(), &snapshot, index, index, false)
+	require.NoError(t, err)
+	return evidence
 }
 
 func TestMVCCInventoryHistoricalActivation(t *testing.T) {

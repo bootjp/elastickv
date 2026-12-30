@@ -492,8 +492,8 @@ func (r *inventorySnapshotRows) visitSnapshotMetadata(key, value []byte, encrypt
 		if !validMVCCRebasedLogicalRulesValue(value) {
 			return errors.New("invalid rebased MVCC logical-rules marker")
 		}
-	case bytes.Equal(raw, migrationOwnershipPartitionMetaKey):
-		_, err = decodeMigrationOwnershipPartitions(value)
+	case isMigrationMetadataKey(raw):
+		_, err = snapshotMigrationMetadataSize(raw, value)
 	default:
 		if !encrypted {
 			return r.v4.visit(key, raw, value)
