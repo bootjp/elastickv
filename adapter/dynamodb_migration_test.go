@@ -190,6 +190,12 @@ func TestDynamoDBMigrationBindsSourceToTargetItem(t *testing.T) {
 	require.Equal(t, sourceKey, req.Elems[1].Key)
 
 	other := map[string]attributeValue{"pk": newStringAttributeValue("tenant"), "sk": newNumberAttributeValue("3")}
+	wrongTarget, err := target.itemKeyFromAttributes(other)
+	require.NoError(t, err)
+	req, _, err = buildItemWriteRequestWithSource(target, wrongTarget, item, source)
+	require.ErrorContains(t, err, "migration locations must refer to the same item")
+	require.Nil(t, req)
+
 	source.key, err = legacy.itemKeyFromAttributes(other)
 	require.NoError(t, err)
 	source.item = other

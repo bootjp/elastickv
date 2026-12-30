@@ -83,6 +83,7 @@ func TestDynamoReceiptRollingUpgrade(t *testing.T) {
 	c.put(target, 5)
 	// No HTTP leader map is configured. This write uses the owner RPC.
 	c.put((target+1)%len(c.nodes), 6)
+	c.checkItems(target, 4, 5, 6)
 	c.drain()
 	require.Equal(t, before, c.checkReplicas(true, 3), "the pre-cut table receipt changed")
 	c.start(0, baseline, false)
@@ -261,8 +262,17 @@ func (c *receiptCluster) put(i, key int) {
 	c.call(i, "PutItem", fmt.Sprintf(`{"TableName":"receipt-test","Item":{"id":{"S":"item-%d"}}}`, key))
 }
 
-func (c *receiptCluster) call(i int, action, body string) {
+func (c *receiptCluster) checkItems(node int, keys ...int) {
 	c.t.Helper()
+	for _, key := range keys {
+		body := c.call(node, "GetItem", fmt.Sprintf(`{"TableName":"receipt-test","Key":{"id":{"S":"item-%d"}},"ConsistentRead":true}`, key))
+		require.JSONEq(c.t, fmt.Sprintf(`{"Item":{"id":{"S":"item-%d"}}}`, key), string(body))
+	}
+}
+
+func (c *receiptCluster) call(i int, action, body string) []byte {
+	c.t.Helper()
+	var result []byte
 	require.EventuallyWithT(c.t, func(t *assert.CollectT) {
 		ctx, cancel := context.WithTimeout(c.t.Context(), bootstrapE2ERPCRequestTimeout)
 		defer cancel()
@@ -276,7 +286,9 @@ func (c *receiptCluster) call(i int, action, body string) {
 		output, err := io.ReadAll(resp.Body)
 		require.NoError(t, err)
 		require.Equal(t, http.StatusOK, resp.StatusCode, string(output))
+		result = output
 	}, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
+	return result
 }
 
 func (c *receiptCluster) checkReplicas(required bool, count int) []*store.KVPair {

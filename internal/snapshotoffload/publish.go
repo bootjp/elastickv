@@ -144,12 +144,9 @@ func buildManifest(
 	if createdAt.IsZero() {
 		createdAt = time.Now().UTC()
 	}
-	var required bool
-	if opts.GroupID != 0 {
-		required, err = raftengine.ReadDynamoReceiptFence(opts.DataDir)
-		if err != nil {
-			return nil, errors.Wrap(err, "read source DynamoDB item receipt fence")
-		}
+	required, err := raftengine.ReadDynamoReceiptFence(opts.DataDir)
+	if err != nil {
+		return nil, errors.Wrap(err, "read source DynamoDB item receipt fence")
 	}
 	return &Manifest{
 		SchemaVersion:  ManifestSchemaVersion,

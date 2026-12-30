@@ -109,6 +109,10 @@ func TestPhysicalSnapshotPreservesDynamoReceiptFence(t *testing.T) {
 	require.ErrorIs(t, validateManifest(tso), ErrInvalidOptions)
 	tso.DynamoReceipts = false
 	require.NoError(t, validateManifest(tso))
+	tsoPublish := opts
+	tsoPublish.GroupID = 0
+	_, err = PublishPersistedSnapshot(ctx, tsoPublish)
+	require.ErrorContains(t, err, "the TSO group cannot require DynamoDB item receipts")
 
 	unfenced := seedPhysicalSnapshot(t, t.TempDir(), []byte("EKVTHLC1receipt-fence-fixture"), 17, 4, singlePeer())
 	opts.DataDir = unfenced
