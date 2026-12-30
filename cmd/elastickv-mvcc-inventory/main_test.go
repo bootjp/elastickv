@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -79,6 +80,7 @@ func TestInventorySuccessOutput(t *testing.T) {
 
 	var out bytes.Buffer
 	require.Equal(t, 0, run(t.Context(), []string{"--raft-data-dir", dir}, &out))
+	require.JSONEq(t, out.String(), string(runInventoryProcess(t, 0, "--raft-data-dir", dir)))
 	require.Equal(t, 1, run(t.Context(), []string{"--raft-data-dir", dir}, failedInventoryWriter{}))
 	// Decode the wire contract independently of the producer's JSON tags.
 	var report struct {
@@ -136,4 +138,42 @@ func TestInventorySuccessOutput(t *testing.T) {
 func assertExternalChecks(t *testing.T, checks []string) {
 	t.Helper()
 	require.ElementsMatch(t, []string{"fleet_and_stopped_replicas", "release_interval", "retained_artifacts", "external_exports", "protection_and_nonce_ledger", "restore_drill"}, checks)
+}
+
+const inventoryProcessTestEnv = "ELASTICKV_INVENTORY_PROCESS_TEST"
+
+func TestInventoryCLIProcess(t *testing.T) {
+	if os.Getenv(inventoryProcessTestEnv) == "1" {
+		for i, arg := range os.Args {
+			if arg == "--" {
+				os.Args = append([]string{os.Args[0]}, os.Args[i+1:]...)
+				main()
+			}
+		}
+		t.Fatal("missing process argument separator")
+	}
+	path := filepath.Join(t.TempDir(), "missing")
+	goodJSON := runInventoryProcess(t, 1, "--raft-data-dir", path)
+	var report clusterbootstrap.MVCCInventory
+	require.NoError(t, json.Unmarshal(goodJSON, &report))
+	require.NotEmpty(t, report.Blockers)
+	require.NotContains(t, string(goodJSON), path)
+	usage := runInventoryProcess(t, 2)
+	require.Contains(t, string(usage), "Usage:")
+}
+
+func runInventoryProcess(t *testing.T, want int, args ...string) []byte {
+	t.Helper()
+	processArgs := append([]string{"-test.run=^TestInventoryCLIProcess$", "--"}, args...)
+	cmd := exec.CommandContext(t.Context(), os.Args[0], processArgs...)
+	cmd.Env = append(os.Environ(), inventoryProcessTestEnv+"=1")
+	out, err := cmd.Output()
+	if want == 0 {
+		require.NoError(t, err)
+		return out
+	}
+	var exit *exec.ExitError
+	require.ErrorAs(t, err, &exit)
+	require.Equal(t, want, exit.ExitCode())
+	return out
 }

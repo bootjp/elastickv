@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"path/filepath"
+	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
@@ -18,7 +19,15 @@ func withInventoryData(ctx context.Context, dir string, inspect func(*pebble.DB)
 		BootstrapOfflineFS: BootstrapOfflineFS{FS: vfs.Default, ReadOnly: true},
 		lock:               filepath.Join(dir, BootstrapOfflineDataPath, "LOCK"),
 	}
-	return withOfflinePebble(ctx, dir, &pebble.Options{ReadOnly: true, FS: fs, Logger: inventoryLogger{}}, inspect)
+	var sawCorruption atomic.Bool
+	opts := &pebble.Options{ReadOnly: true, FS: fs, Logger: inventoryLogger{},
+		EventListener: &pebble.EventListener{DataCorruption: func(pebble.DataCorruptionInfo) { sawCorruption.Store(true) }},
+	}
+	err := withOfflinePebble(ctx, dir, opts, inspect)
+	if sawCorruption.Load() {
+		return errors.New("Pebble reported corruption in the stopped copy")
+	}
+	return err
 }
 
 type inventoryFS struct {

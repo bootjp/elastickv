@@ -262,20 +262,27 @@ func InspectMVCCSnapshot(ctx context.Context, input io.Reader, index uint64) (st
 // InspectMVCCSnapshotRange allows a lower embedded watermark only when
 // the caller established an uninterrupted tail of empty Raft entries.
 func InspectMVCCSnapshotRange(ctx context.Context, input io.Reader, minimum, index uint64) (string, error) {
+	format, _, err := InspectMVCCSnapshotEvidence(ctx, input, minimum, index)
+	return format, err
+}
+
+// InspectMVCCSnapshotEvidence also returns the activation record of a verified v2 image.
+func InspectMVCCSnapshotEvidence(ctx context.Context, input io.Reader, minimum, index uint64) (string, *OfflineMVCCActivation, error) {
 	magic, watermark, err := readPebbleNativeHeader(input)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	switch magic {
 	case pebbleSnapshotMagic, pebbleSSTIngestSnapshotMagic:
-		return string(magic[:]), nil
+		return string(magic[:]), nil, nil
 	case pebbleSnapshotV2Magic:
-		if err := verifyInventorySnapshot(ctx, input, watermark, minimum, index); err != nil {
-			return "", err
+		a, err := verifyInventorySnapshot(ctx, input, watermark, minimum, index)
+		if err != nil {
+			return "", nil, err
 		}
-		return string(magic[:]), nil
+		return string(magic[:]), a, nil
 	default:
-		return "unknown", nil
+		return "unknown", nil, nil
 	}
 }
 
@@ -288,27 +295,28 @@ var ErrInventorySnapshotProtection = errors.New("snapshot contains protection ev
 
 type inventorySnapshotRows struct {
 	appliedKey, activationKey []byte
-	applied, activationIndex  uint64
+	applied                   uint64
+	activation                MVCCActivation
 	encrypted, protection     bool
 }
 
-func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, minimum, index uint64) error {
+func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, minimum, index uint64) (*OfflineMVCCActivation, error) {
 	activation, err := raftControlKey(mvccActivationKey)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	rows := inventorySnapshotRows{
 		appliedKey:    pebbleMemComparableKeys.meta(metaAppliedIndexBytes),
 		activationKey: pebbleMemComparableKeys.meta(activation),
 	}
 	if err := verifyBaselineBody(ctx, input, watermark, rows.visit); err != nil {
-		return err
+		return nil, err
 	}
 	if !validInventoryApplied(rows.applied, minimum, index) {
-		return errors.New("snapshot payload does not match Raft index")
+		return nil, errors.New("snapshot payload does not match Raft index")
 	}
-	if rows.activationIndex > rows.applied {
-		return errors.New("snapshot activation is ahead of its applied index")
+	if rows.activation.Index > rows.applied {
+		return nil, errors.New("snapshot activation is ahead of its applied index")
 	}
 	if rows.encrypted {
 		err = ErrInventorySnapshotEncryption
@@ -316,7 +324,7 @@ func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, mi
 	if rows.protection {
 		err = errors.Join(err, ErrInventorySnapshotProtection)
 	}
-	return err
+	return offlineInventoryActivation(rows.activation), err
 }
 
 func (r *inventorySnapshotRows) visit(raw, value []byte) error {
@@ -330,7 +338,7 @@ func (r *inventorySnapshotRows) visit(raw, value []byte) error {
 	r.encrypted = r.encrypted || encrypted
 	r.protection = r.protection || inventoryProtectedKey(raw)
 	if !encrypted && bytes.Equal(raw, r.activationKey) {
-		r.activationIndex, err = inventorySnapshotActivationIndex(raw, value)
+		r.activation, err = inventorySnapshotActivation(raw, value)
 		return err
 	}
 	if bytes.Equal(raw, r.appliedKey) {
@@ -339,16 +347,15 @@ func (r *inventorySnapshotRows) visit(raw, value []byte) error {
 	return err
 }
 
-func inventorySnapshotActivationIndex(key, value []byte) (uint64, error) {
+func inventorySnapshotActivation(key, value []byte) (MVCCActivation, error) {
 	// This decoder receives cleartext only. The inventory handles encrypted
 	// rows separately without opening a key provider.
 	var decoder pebbleStore
 	body, err := decoder.decodeRaftControlValue(key, value)
 	if err != nil {
-		return 0, err
+		return MVCCActivation{}, err
 	}
-	a, err := decodeMVCCActivation(body)
-	return a.Index, err
+	return decodeMVCCActivation(body)
 }
 
 func (s *pebbleStore) inspectInventoryActivation(out *OfflineMVCCInventory, format MemComparableMigrationResult, record *mvccStartupReplayRecord, commit uint64) error {
@@ -372,8 +379,7 @@ func (s *pebbleStore) inspectInventoryActivation(out *OfflineMVCCInventory, form
 		return err
 	}
 	if found {
-		out.Activation = &OfflineMVCCActivation{Group: a.Group, Index: a.Index, Term: a.Term, ConfigurationIndex: a.ConfigurationIndex,
-			Lineage: hex.EncodeToString(a.Lineage[:]), EntryDigest: hex.EncodeToString(a.EntryDigest[:])}
+		out.Activation = offlineInventoryActivation(a)
 	}
 	return nil
 }
@@ -454,4 +460,12 @@ func validateInventoryPoint(it *pebble.Iterator) error {
 	}
 	_, err := validateMemComparableSnapshotKey(nil, it.Key())
 	return err
+}
+
+func offlineInventoryActivation(a MVCCActivation) *OfflineMVCCActivation {
+	if a.Index == 0 {
+		return nil
+	}
+	return &OfflineMVCCActivation{Group: a.Group, Index: a.Index, Term: a.Term, ConfigurationIndex: a.ConfigurationIndex,
+		Lineage: hex.EncodeToString(a.Lineage[:]), EntryDigest: hex.EncodeToString(a.EntryDigest[:])}
 }

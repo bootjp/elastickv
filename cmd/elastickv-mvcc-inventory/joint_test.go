@@ -29,7 +29,8 @@ func TestInventoryJointMembershipOutput(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(raftbootstrap.MarkerLegacyFenced), 0o600))
 			changes := []*raftpb.ConfChangeV2{
 				{Changes: []*raftpb.ConfChangeSingle{{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(7)}}},
-				{Transition: raftpb.ConfChangeTransitionJointExplicit.Enum(), Changes: []*raftpb.ConfChangeSingle{{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(8)}}},
+				{Changes: []*raftpb.ConfChangeSingle{{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(8)}}},
+				{Transition: raftpb.ConfChangeTransitionJointExplicit.Enum(), Changes: []*raftpb.ConfChangeSingle{{Type: raftpb.ConfChangeAddLearnerNode.Enum(), NodeId: proto.Uint64(8)}}},
 			}
 			if leaveJoint {
 				changes = append(changes, &raftpb.ConfChangeV2{})
@@ -54,16 +55,20 @@ func TestInventoryJointMembershipOutput(t *testing.T) {
 			var report clusterbootstrap.MVCCInventory
 			require.NoError(t, json.Unmarshal(out.Bytes(), &report))
 			require.NotNil(t, report.WAL)
-			require.Equal(t, []string{"7", "8"}, report.WAL.Voters)
+			require.Equal(t, []string{"7"}, report.WAL.Voters)
 			require.Equal(t, commit, report.WAL.ConfigurationIndex)
 			require.NotNil(t, report.FSM)
 			require.Equal(t, commit, report.FSM.AppliedIndex)
 			if leaveJoint {
 				require.Empty(t, report.WAL.Outgoing)
+				require.Empty(t, report.WAL.LearnersNext)
+				require.Equal(t, []string{"8"}, report.WAL.Learners)
 				require.Empty(t, report.Blockers)
 				require.Zero(t, code)
 			} else {
-				require.Equal(t, []string{"7"}, report.WAL.Outgoing)
+				require.Equal(t, []string{"7", "8"}, report.WAL.Outgoing)
+				require.Equal(t, []string{"8"}, report.WAL.LearnersNext)
+				require.Empty(t, report.WAL.Learners)
 				require.Equal(t, []string{"joint_configuration"}, report.Blockers)
 				require.Equal(t, 1, code)
 			}

@@ -189,6 +189,8 @@ func TestMVCCInventoryRejectsIncompleteEvidence(t *testing.T) {
 		{"fsm.db/ELASTICKV-RAFT-SNAPSHOT-GENERATION", "verify_external_receipt"},
 		{"encryption/keys.json.tmp", "pending_publication"},
 		{"encryption/keys.json", "verify_encryption"},
+		{"keys.json", "verify_encryption"},
+		{"keys.json.tmp", "pending_publication"},
 		{"bootstrap-intent", "verify_protection"},
 		{"bootstrap-policy", "verify_protection"},
 		{"fsm.db/ELASTICKV-MVCC-PROTECTED-MIGRATION", "verify_protection"},
@@ -201,6 +203,11 @@ func TestMVCCInventoryRejectsIncompleteEvidence(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, []byte(inventorySecret), 0o600))
 			r := inspectInventoryCopy(t, dir)
 			require.Contains(t, r.Blockers, tc.blocker)
+			if tc.blocker == "pending_publication" {
+				require.NotEmpty(t, r.Files.Pending)
+				require.Nil(t, r.WAL)
+				require.Nil(t, r.FSM)
+			}
 		})
 	}
 }
@@ -723,4 +730,59 @@ func TestMVCCInventorySnapshotOnlyProtection(t *testing.T) {
 			require.Contains(t, report.Blockers, "verify_encryption")
 		}
 	}
+}
+
+func TestMVCCInventoryCorruptTableReportsBlocker(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	dataDir := filepath.Join(dir, BootstrapOfflineDataPath)
+	comparer, err := store.OfflineMVCCComparer(dataDir)
+	require.NoError(t, err)
+	db, err := pebble.Open(dataDir, &pebble.Options{Comparer: comparer})
+	require.NoError(t, err)
+	require.NoError(t, db.Flush())
+	require.NoError(t, db.Close())
+	tables, err := filepath.Glob(filepath.Join(dataDir, "*.sst"))
+	require.NoError(t, err)
+	require.NotEmpty(t, tables)
+	for _, table := range tables {
+		raw, err := os.ReadFile(table)
+		require.NoError(t, err)
+		require.NotEmpty(t, raw)
+		raw[0] ^= 1
+		require.NoError(t, os.WriteFile(table, raw, 0600))
+	}
+	report := inspectInventoryCopy(t, dir)
+	require.Contains(t, report.Blockers, "fsm_unverified")
+	require.Nil(t, report.FSM)
+}
+
+func TestMVCCInventorySnapshotActivationMatchesFSM(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(raftbootstrap.MarkerLegacyFenced), 0600))
+	dbPath := filepath.Join(dir, BootstrapOfflineDataPath)
+	st, err := store.NewPebbleStore(dbPath)
+	require.NoError(t, err)
+	applier := testutil.RequireType[store.RaftEntryApplier](t, st)
+	activator := testutil.RequireType[store.MVCCActivationStore](t, st)
+	require.NoError(t, applier.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
+		return activator.StageMVCCActivation(tx, store.MVCCActivation{Group: 1, Index: 2, Term: 3, ConfigurationIndex: 1, Lineage: [16]byte{1}, EntryDigest: [32]byte{2}})
+	}))
+	image, err := st.Snapshot()
+	require.NoError(t, err)
+	var body bytes.Buffer
+	_, err = image.WriteTo(&body)
+	require.NoError(t, err)
+	require.NoError(t, image.Close())
+	require.NoError(t, st.Close())
+	inventoryFixtureWAL(t, dir, body.Bytes(), true, nil, false)
+	report := inspectInventoryCopy(t, dir)
+	require.NotNil(t, report.FSM)
+	require.NotNil(t, report.FSM.Activation)
+	require.NotContains(t, report.Blockers, "snapshot_activation_mismatch")
+	replacement := inventoryFixture(t, 2, "")
+	require.NoError(t, os.Rename(dbPath, filepath.Join(t.TempDir(), "original")))
+	require.NoError(t, os.Rename(filepath.Join(replacement, BootstrapOfflineDataPath), dbPath))
+	report = inspectInventoryCopy(t, dir)
+	require.Contains(t, report.Blockers, "snapshot_activation_mismatch")
 }

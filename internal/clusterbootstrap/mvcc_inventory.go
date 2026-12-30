@@ -25,13 +25,14 @@ const inventoryEncryptionDir = "encryption"
 // MVCCInventory describes one stopped local copy. There is deliberately
 // no field authorizing startup, deletion, downgrade or rollout.
 type MVCCInventory struct {
-	Version        int                         `json:"version"`
-	Scope          string                      `json:"scope"`
-	Blockers       []string                    `json:"blockers"`
-	ExternalChecks []string                    `json:"external_checks"`
-	Files          *MVCCInventoryFiles         `json:"files,omitempty"`
-	WAL            *etcd.OfflineMVCCWAL        `json:"raft,omitempty"`
-	FSM            *store.OfflineMVCCInventory `json:"fsm,omitempty"`
+	Version            int                         `json:"version"`
+	Scope              string                      `json:"scope"`
+	Blockers           []string                    `json:"blockers"`
+	ExternalChecks     []string                    `json:"external_checks"`
+	Files              *MVCCInventoryFiles         `json:"files,omitempty"`
+	WAL                *etcd.OfflineMVCCWAL        `json:"raft,omitempty"`
+	FSM                *store.OfflineMVCCInventory `json:"fsm,omitempty"`
+	snapshotActivation *store.OfflineMVCCActivation
 }
 
 type MVCCInventoryFiles struct {
@@ -146,6 +147,9 @@ func (r *MVCCInventory) readInventoryFSM(ctx context.Context, dir string) {
 		return
 	}
 	r.checkFSM()
+	if r.snapshotActivation != nil && (r.FSM.Activation == nil || *r.snapshotActivation != *r.FSM.Activation) {
+		r.block("snapshot_activation_mismatch")
+	}
 }
 
 func (r *MVCCInventory) inspectInventoryFiles(dir string) bool {
@@ -195,6 +199,7 @@ func (r *MVCCInventory) inspectKnownPaths(dir string, f *MVCCInventoryFiles) boo
 		raftbootstrap.PolicyFile:                                          &f.PolicyFile,
 		"fsm.db/ELASTICKV-MVCC-FORMAT":                                    &f.Declared,
 		"fsm.db/ELASTICKV-MVCC-PROTECTED-MIGRATION":                       &f.SignedProofFile,
+		encryption.SidecarFilename:                                        &f.Sidecar,
 		inventoryEncryptionDir + "/" + encryption.SidecarFilename:         &f.Sidecar,
 		BootstrapOfflineDataPath + "/" + atomicdir.SnapshotGenerationFile: &f.SnapshotGeneration,
 		"mvcc-sender-cutover.v1":                                          &f.SenderCutover,
@@ -257,6 +262,8 @@ func pendingGroupPath(name string) string {
 		return "replay_stage"
 	case strings.HasPrefix(name, "fsm.db-") && name != "fsm.db-startup-replay.json":
 		return "fsm_stage"
+	case name == encryption.SidecarTmpFilename:
+		return "encryption"
 	case name == "mvcc-wal.prepare", strings.HasPrefix(name, "mvcc-sender-cutover.v1.tmp-"), strings.HasPrefix(name, ".mvcc-"),
 		strings.HasPrefix(name, "mvcc-wal.prepare.tmp-"), strings.HasPrefix(name, "mvcc-wal.commit.tmp-"):
 		return "wal_or_snapshot"
@@ -351,7 +358,8 @@ func (r *MVCCInventory) inspectSnapshot(ctx context.Context, payload io.Reader, 
 	if cutover != 0 || cp != (encryption.SnapshotCheckpoint{}) {
 		r.block("verify_encryption")
 	}
-	format, err := store.InspectMVCCSnapshotRange(ctx, reader, minimum, index)
+	format, activation, err := store.InspectMVCCSnapshotEvidence(ctx, reader, minimum, index)
+	r.snapshotActivation = activation
 	return format, errors.WithStack(err)
 }
 
