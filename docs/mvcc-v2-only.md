@@ -41,7 +41,9 @@ go build -o /tmp/elastickv-mvcc-inventory ./cmd/elastickv-mvcc-inventory
 Record the group, machine, member and backup ID alongside each report.
 The JSON version is 1. IDs, indexes and terms are decimal strings.
 `files` describes local artifacts, `raft` the selected snapshot and
-committed WAL prefix, and `fsm` the durable Pebble state. Missing sections
+committed WAL prefix, and `fsm` the durable Pebble state. The scan reads
+retained Pebble versions for encryption indicators. Allow time for a full
+database read. Use a physical path without symbolic links. Missing sections
 or fields are unknown. A missing activation can be normal for fresh v2
 data. A missing configuration index means its original epoch could not
 be reconstructed. Compare membership and committed entries at the same

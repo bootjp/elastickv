@@ -579,3 +579,41 @@ func TestMVCCInventoryUnpublishedPayload(t *testing.T) {
 	require.Contains(t, report.Blockers, "pending_publication")
 	require.Nil(t, report.WAL)
 }
+
+func TestMVCCInventoryParentAlias(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	alias := filepath.Join(t.TempDir(), "alias")
+	require.NoError(t, os.Symlink(filepath.Dir(dir), alias))
+	report := InspectStoppedMVCC(t.Context(), filepath.Join(alias, filepath.Base(dir)))
+	require.NotEmpty(t, report.Blockers)
+	require.Nil(t, report.WAL)
+	require.Nil(t, report.FSM)
+}
+
+func TestMVCCInventoryOuterCutover(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	st, err := store.NewPebbleStore(filepath.Join(dir, BootstrapOfflineDataPath))
+	require.NoError(t, err)
+	snap, err := st.Snapshot()
+	require.NoError(t, err)
+	var image bytes.Buffer
+	_, err = snap.WriteTo(&image)
+	require.NoError(t, err)
+	require.NoError(t, snap.Close())
+	require.NoError(t, st.Close())
+	v1 := binary.BigEndian.AppendUint64([]byte("EKVTHLC1"), 1)
+	v2 := binary.BigEndian.AppendUint16([]byte("EKVTHLC2"), 16)
+	v2 = binary.BigEndian.AppendUint64(v2, 1)
+	v2 = binary.BigEndian.AppendUint64(v2, 1)
+	for i, hdr := range [][]byte{v1, v2} {
+		var report MVCCInventory
+		format, err := report.inspectSnapshot(t.Context(), io.MultiReader(bytes.NewReader(hdr), bytes.NewReader(image.Bytes())), 2)
+		require.NoError(t, err)
+		require.Equal(t, "EKVPBBL2", format)
+		if i == 0 {
+			require.Empty(t, report.Blockers)
+		} else {
+			require.Equal(t, []string{"verify_encryption"}, report.Blockers)
+		}
+	}
+}

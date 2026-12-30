@@ -292,6 +292,10 @@ func TestMVCCInventoryCheckpointInBody(t *testing.T) {
 	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	require.NoError(t, s.SaveEncryptionSnapshotCheckpoint(encryption.SnapshotCheckpoint{Index: 3, State: [32]byte{1}}))
 	require.NoError(t, s.SetDurableAppliedIndex(8))
+	live, err := InspectOfflineMVCC(t.Context(), s.dir, s.db, 8)
+	require.NoError(t, err)
+	require.True(t, live.EncryptionCheckpoint)
+	require.Nil(t, live.History)
 	snap, err := s.Snapshot()
 	require.NoError(t, err)
 	var image bytes.Buffer
@@ -321,6 +325,12 @@ func TestMVCCInventoryEncryptedSnapshotRow(t *testing.T) {
 	st, ok := f.mvcc.(interface{ SetDurableAppliedIndex(uint64) error })
 	require.True(t, ok)
 	require.NoError(t, st.SetDurableAppliedIndex(2))
+	ps, ok := f.mvcc.(*pebbleStore)
+	require.True(t, ok)
+	live, err := InspectOfflineMVCC(t.Context(), ps.dir, ps.db, 2)
+	require.NoError(t, err)
+	require.False(t, live.EncryptionCheckpoint)
+	require.True(t, live.EncryptedRowsOrRegistry)
 	snap, err := f.mvcc.Snapshot()
 	require.NoError(t, err)
 	var image bytes.Buffer
@@ -329,4 +339,25 @@ func TestMVCCInventoryEncryptedSnapshotRow(t *testing.T) {
 	require.NoError(t, snap.Close())
 	_, err = InspectMVCCSnapshot(t.Context(), &image, 2)
 	require.ErrorIs(t, err, ErrInventorySnapshotEncryption)
+}
+
+func TestMVCCInventoryRegistryOnly(t *testing.T) {
+	for _, value := range [][]byte{encryption.EncodeRegistryValue(encryption.RegistryValue{}), {1}} {
+		st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+		require.NoError(t, st.SetDurableAppliedIndex(2))
+		reg, err := WriterRegistryFor(st)
+		require.NoError(t, err)
+		require.NoError(t, reg.SetRegistryRow(encryption.RegistryKey(5, 3), value))
+		live, err := InspectOfflineMVCC(t.Context(), st.dir, st.db, 2)
+		require.NoError(t, err)
+		require.True(t, live.EncryptedRowsOrRegistry)
+		snap, err := st.Snapshot()
+		require.NoError(t, err)
+		var data bytes.Buffer
+		_, err = snap.WriteTo(&data)
+		require.NoError(t, err)
+		require.NoError(t, snap.Close())
+		_, err = InspectMVCCSnapshot(t.Context(), &data, 2)
+		require.ErrorIs(t, err, ErrInventorySnapshotEncryption)
+	}
 }

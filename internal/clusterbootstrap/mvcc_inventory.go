@@ -289,7 +289,7 @@ func (r *MVCCInventory) checkAppliedPosition() {
 
 func (r *MVCCInventory) checkFSM() {
 	r.checkAppliedPosition()
-	if r.FSM.EncryptionCheckpoint {
+	if r.FSM.EncryptionCheckpoint || r.FSM.EncryptedRowsOrRegistry {
 		r.block("verify_encryption")
 	}
 	if r.FSM.ProtectedEvidence {
@@ -350,6 +350,12 @@ func (r *MVCCInventory) inspectSnapshot(ctx context.Context, payload io.Reader, 
 // Getwd may use a logical PWD. A leading ".." must still resolve from
 // the physical working directory used by the kernel.
 func sameInventoryDirectory(root, dir string) bool {
+	for parent := filepath.Dir(dir); parent != filepath.Dir(parent); parent = filepath.Dir(parent) {
+		info, err := os.Lstat(parent)
+		if err != nil || !info.IsDir() {
+			return false
+		}
+	}
 	requested, err := os.Stat(root)
 	if err != nil {
 		return false

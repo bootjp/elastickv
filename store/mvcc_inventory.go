@@ -9,6 +9,7 @@ import (
 	"io"
 	"path/filepath"
 
+	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 )
@@ -16,16 +17,17 @@ import (
 // OfflineMVCCInventory only exposes format and progress metadata. A nil
 // History is unknown, for example when control records require decryption.
 type OfflineMVCCInventory struct {
-	Comparer             string                 `json:"comparer"`
-	FormatDigest         string                 `json:"format_sha256"`
-	AppliedIndex         uint64                 `json:"applied_index,string"`
-	ConfigurationMembers []uint64               `json:"-"`
-	ConfigurationIndex   uint64                 `json:"configuration_index,string,omitempty"`
-	EncryptionCheckpoint bool                   `json:"encryption_checkpoint"`
-	ProtectedEvidence    bool                   `json:"protected_evidence"`
-	Replay               string                 `json:"startup_replay"`
-	Activation           *OfflineMVCCActivation `json:"activation,omitempty"`
-	History              *OfflineMVCCHistory    `json:"history,omitempty"`
+	EncryptedRowsOrRegistry bool                   `json:"encrypted_rows_or_registry"`
+	Comparer                string                 `json:"comparer"`
+	FormatDigest            string                 `json:"format_sha256"`
+	AppliedIndex            uint64                 `json:"applied_index,string"`
+	ConfigurationMembers    []uint64               `json:"-"`
+	ConfigurationIndex      uint64                 `json:"configuration_index,string,omitempty"`
+	EncryptionCheckpoint    bool                   `json:"encryption_checkpoint"`
+	ProtectedEvidence       bool                   `json:"protected_evidence"`
+	Replay                  string                 `json:"startup_replay"`
+	Activation              *OfflineMVCCActivation `json:"activation,omitempty"`
+	History                 *OfflineMVCCHistory    `json:"history,omitempty"`
 }
 
 type OfflineMVCCActivation struct {
@@ -67,6 +69,10 @@ func InspectOfflineMVCC(ctx context.Context, dir string, db *pebble.DB, commit u
 	out.Replay = inventoryReplayStatus(record)
 	if out.EncryptionCheckpoint {
 		return out, nil
+	}
+	out.EncryptedRowsOrRegistry, err = s.inventoryEncryptionEvidence(ctx)
+	if err != nil || out.EncryptedRowsOrRegistry {
+		return out, err
 	}
 	out.ConfigurationIndex, err = s.offlineConfigurationIndex(ctx, out)
 	if err != nil {
@@ -314,9 +320,33 @@ func inventoryRowEncryption(key, value []byte) (bool, error) {
 	if pebbleMemComparableKeys.isMeta(key) {
 		raw := pebbleMemComparableKeys.rawMetadata(key)
 		if !IsRaftControlMetadataKey(raw) {
-			return bytes.Equal(raw, encryptionCheckpointKey), nil
+			return bytes.Equal(raw, encryptionCheckpointKey) || encryption.IsRegistryKey(raw), nil
 		}
 	}
 	_, _, state, err := decodeValueHeader(value)
 	return state != encStateCleartext, err
+}
+
+// Check every retained version until there is evidence of encryption.
+// A missing sidecar or checkpoint does not establish a cleartext store.
+func (s *pebbleStore) inventoryEncryptionEvidence(ctx context.Context) (found bool, err error) {
+	it, err := s.db.NewIterWithContext(ctx, nil)
+	if err != nil {
+		return false, errors.WithStack(err)
+	}
+	defer func() { err = errors.Join(err, it.Close()) }()
+	for ok := it.First(); ok; ok = it.Next() {
+		if err := ctx.Err(); err != nil {
+			return false, errors.WithStack(err)
+		}
+		value, err := it.ValueAndErr()
+		if err != nil {
+			return false, errors.WithStack(err)
+		}
+		encrypted, err := inventoryRowEncryption(it.Key(), value)
+		if err != nil || encrypted {
+			return encrypted, err
+		}
+	}
+	return false, errors.WithStack(it.Error())
 }
