@@ -839,15 +839,23 @@ func TestV4ReservationLostNativeResult(t *testing.T) {
 }
 
 func TestV4ReservationBeforeAppend(t *testing.T) {
-	const prefix = "reserve dedicated TSO window: tso commit allocation floor: "
+	const prefix = "reserve dedicated TSO window: "
+	const floor = "tso commit allocation floor: "
 	native := raftengine.ErrNativeAdmissionDenied.Error() + ": "
 	for _, tc := range []struct {
 		cause string
 		retry bool
 	}{
+		// BindProposal returns the refusal directly before enqueue.
+		// The engine loop adds the native mark only before its action.
+		{raftadmission.ErrClosed.Error(), true},
+		{raftadmission.ErrStale.Error(), true},
 		{native + raftadmission.ErrClosed.Error(), true},
 		{native + raftadmission.ErrStale.Error(), true},
 		{raftengine.ErrStaleAdmissionTerm.Error(), true},
+		{raftengine.ErrNotLeader.Error(), true},
+		{raftengine.ErrLeadershipTransferInProgress.Error(), true},
+		{"etcd raft engine is not leader", true},
 		{"etcd raft leadership transfer is in progress", true},
 		{raftengine.ErrNativeAdmissionDenied.Error(), false},
 		{raftengine.ErrLeadershipLost.Error(), false},
@@ -855,9 +863,14 @@ func TestV4ReservationBeforeAppend(t *testing.T) {
 	} {
 		t.Run(tc.cause, func(t *testing.T) {
 			for _, wrapper := range []string{"", "kv: dynamic wrapped propose: "} {
-				err := status.Error(codes.Unavailable, prefix+wrapper+tc.cause)
-				checkV4ReservationRefusal(t, err, false, tc.retry)
-				checkV4ReservationRefusal(t, err, true, tc.retry)
+				// Leadership may also change before the allocator maps the error.
+				for _, err := range []error{
+					status.Error(codes.Unavailable, prefix+floor+wrapper+tc.cause),
+					status.Error(codes.FailedPrecondition, prefix+kv.ErrTSONotLeader.Error()+"\n"+floor+wrapper+tc.cause),
+				} {
+					checkV4ReservationRefusal(t, err, false, tc.retry)
+					checkV4ReservationRefusal(t, err, true, tc.retry)
+				}
 			}
 		})
 	}
@@ -2307,6 +2320,7 @@ func TestV4ReservationRefreshesAppliedWindow(t *testing.T) {
 	}{
 		{"stale admission", raftadmission.ErrStale, both},
 		{"closed admission", raftadmission.ErrClosed, both},
+		{"binding refused before enqueue", status.Error(codes.Unavailable, proposal+raftadmission.ErrStale.Error()), both},
 		{"native refusal before append", status.Error(codes.Canceled, native+context.Canceled.Error()), both},
 		// Ordinary cutover stops on a timeout. Only Phase D can retry.
 		{"native timeout before append", status.Error(codes.DeadlineExceeded, native+context.DeadlineExceeded.Error()), []bool{true}},
