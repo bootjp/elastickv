@@ -626,12 +626,16 @@ func TestV4HistoryFencesParentCancelsProposal(t *testing.T) {
 
 func TestV4HistoryFencesDeadlineDuringProposal(t *testing.T) {
 	for i, stage := range []string{"commit timestamp fence", "migration version identity"} {
-		for _, budget := range []time.Duration{15 * time.Second, 250 * time.Millisecond} {
+		for _, budget := range []time.Duration{15 * time.Second, 250 * time.Millisecond, 30 * time.Second} {
 			t.Run(stage+"/"+budget.String(), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					start := time.Now()
+					limit := min(budget, 15*time.Second)
 					calls := 0
 					engine := &raftenginetest.StubEngine{ProposeFunc: func(ctx context.Context, _ []byte) (*raftengine.ProposalResult, error) {
+						deadline, ok := ctx.Deadline()
+						require.True(t, ok)
+						require.Equal(t, start.Add(limit), deadline)
 						calls++
 						if calls == i+1 {
 							<-ctx.Done()
@@ -646,11 +650,14 @@ func TestV4HistoryFencesDeadlineDuringProposal(t *testing.T) {
 						parent, cancel := context.WithTimeout(t.Context(), budget)
 						defer cancel()
 						err = waitV4HistoryFences(parent, newV4HistoryTarget(t, engine))
+						if budget > limit {
+							require.NoError(t, parent.Err())
+						}
 					}
 					require.ErrorIs(t, err, context.DeadlineExceeded)
 					require.ErrorContains(t, err, stage)
 					require.NotErrorIs(t, err, raftadmission.ErrStale)
-					require.Equal(t, budget, time.Since(start))
+					require.Equal(t, limit, time.Since(start))
 					require.Equal(t, i+1, calls)
 				})
 			})
@@ -762,21 +769,38 @@ func TestV4HistoryFencesFatalDuringRetry(t *testing.T) {
 	})
 }
 
-func TestV4HistoryFencesStopAfterFatal(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		engine := &raftenginetest.StubEngine{ProposeFunc: func(context.Context, []byte) (*raftengine.ProposalResult, error) {
-			t.Fatal("permanently closed admission must not propose")
-			return nil, nil
-		}}
-		rt := newV4HistoryTarget(t, engine)
-		cause := clusterbootstrap.ErrBootstrapAdmissionPayload
-		rt.BootstrapDomain.Admission.LatchFatal(cause)
-		start := time.Now()
-		err := waitV4HistoryFences(t.Context(), rt)
-		require.ErrorIs(t, err, raftadmission.ErrClosed)
-		require.ErrorIs(t, err, cause, "elapsed %v", time.Since(start))
-		require.Zero(t, time.Since(start))
-	})
+func TestV4HistoryFencesStopAfterClosure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause error
+	}{
+		{"shutdown", nil},
+		{"fatal payload", clusterbootstrap.ErrBootstrapAdmissionPayload},
+		{"other fatal cause", errors.New("catalog failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				engine := &raftenginetest.StubEngine{ProposeFunc: func(context.Context, []byte) (*raftengine.ProposalResult, error) {
+					t.Fatal("permanently closed admission must not propose")
+					return nil, nil
+				}}
+				rt := newV4HistoryTarget(t, engine)
+				if tc.cause == nil {
+					rt.BootstrapDomain.Admission.Close()
+				} else {
+					rt.BootstrapDomain.Admission.LatchFatal(tc.cause)
+				}
+				start := time.Now()
+				err := waitV4HistoryFences(t.Context(), rt)
+				require.ErrorIs(t, err, raftadmission.ErrClosed)
+				require.NotErrorIs(t, err, context.DeadlineExceeded)
+				if tc.cause != nil {
+					require.ErrorIs(t, err, tc.cause)
+				}
+				require.Zero(t, time.Since(start))
+			})
+		})
+	}
 }
 
 func TestV4HistoryFencesRequireLiveParent(t *testing.T) {
