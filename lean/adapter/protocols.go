@@ -114,10 +114,22 @@ func dispatchArgument(fn *ast.FuncDecl, dispatch, retry string) ast.Expr {
 		if !direct || call.Fun != sel || source(sel) != dispatch || request != nil || dispatchScope(stack) != retry {
 			panic("unexpected dispatch in " + fn.Name.Name)
 		}
-		request = call.Args[len(call.Args)-1]
+		request = dispatchRequestArgument(call, dispatch)
 		return true
 	})
 	return request
+}
+
+func dispatchRequestArgument(call *ast.CallExpr, dispatch string) ast.Expr {
+	if dispatch == "s.dispatchS3ReferenceMutation" {
+		// The versioned reference request precedes its writer pins and snapshot.
+		const referenceDispatchArgs = 4
+		if len(call.Args) != referenceDispatchArgs {
+			panic("unexpected S3 reference dispatch arguments")
+		}
+		return call.Args[1]
+	}
+	return call.Args[len(call.Args)-1]
 }
 
 func isDispatchSelector(name string) bool {
@@ -175,7 +187,7 @@ func protocolDefinitions() {
 	fmt.Printf("def budget (start now seconds : Int) : Prop := %s\n", guardSource("sqs_messages.go", "visibilityExtensionFits"))
 	fmt.Printf("def luaFields : List String := %s\n", transactionSource("redis_lua_context.go", "commit", "c.readTimestamp.Dispatch", ""))
 	fmt.Printf("def beginFields : List String := %s\n", transactionSource("s3.go", "createMultipartUpload", "s.dispatchS3MetadataMutation", "s.retryS3Mutation"))
-	fmt.Printf("def partFields : List String := %s\n", transactionSource("s3_upload_part.go", "commitS3UploadPart", "s.dispatchS3MetadataMutation", ""))
+	fmt.Printf("def partFields : List String := %s\n", transactionSource("s3_upload_part.go", "commitS3UploadPart", "s.dispatchS3ReferenceMutation", ""))
 	fmt.Printf("def visibilityFields : List String := %s\n", transactionSource("sqs_messages.go", "changeVisibilityWithRetry", "s.dispatchSQSMutation", "range transactRetryMaxAttempts"))
 	fmt.Printf("def abortFields : List String := %s\n", transactionSource("s3.go", "abortMultipartUpload", "s.dispatchS3MetadataMutation", "s.retryS3Mutation"))
 	fmt.Printf("def multipartFields : List String := %s\n", transactionSource("s3_multipart_complete.go", "commitS3MultipartCompletionAttempt", "s.dispatchS3MetadataMutation", ""))
