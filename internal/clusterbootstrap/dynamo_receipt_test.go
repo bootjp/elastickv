@@ -19,7 +19,7 @@ func TestDynamoReceiptBootstrapAdmission(t *testing.T) {
 	require.NoError(t, ValidateBootstrapAdmissionPayload(raftadmission.Maintenance, marker))
 	require.ErrorIs(t, ValidateBootstrapAdmissionPayload(raftadmission.Data, marker), ErrBootstrapAdmissionPayload)
 	require.ErrorIs(t, ValidateBootstrapAdmissionPayload(raftadmission.Maintenance, marker[:len(marker)-1]), ErrBootstrapAdmissionPayload)
-	key := []byte(kv.DynamoItemPrefix + "table|1|a")
+	key := []byte(kv.DynamoItemPrefix + "table|1|a\x00\x01")
 	meta := kv.TxnMeta{PrimaryKey: key, CommitTS: 20, AttemptID: []byte("original-attempt"), DynamoItemReceipt: true}
 	request := &pb.Request{Ts: 10, IsTxn: true, Mutations: []*pb.Mutation{
 		{Key: []byte(kv.TxnKeyPrefix + "meta|"), Op: pb.Op_PUT, Value: kv.EncodeTxnMeta(meta)},

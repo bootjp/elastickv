@@ -24,9 +24,9 @@ func TestDynamoItemReceiptProtectedExportAndVerification(t *testing.T) {
 		v4ExportPlanner
 	})
 	require.True(t, ok)
-	primary := []byte(DynamoItemPrefix + "table|1|item")
+	primary := []byte(DynamoItemPrefix + "table|1|item\x00\x01")
 	receipt := store.DynamoItemReceiptKey(primary)
-	other := store.DynamoItemReceiptKey([]byte(DynamoItemPrefix + "unrelated|1|item"))
+	other := store.DynamoItemReceiptKey([]byte(DynamoItemPrefix + "unrelated|1|item\x00\x01"))
 	route := dynamoRouteKey(primary)
 	end := store.PrefixScanEnd(route)
 	manifest, err := distribution.PlanMigrationV4Manifest(route, end)
@@ -74,8 +74,8 @@ func TestDynamoItemReceiptProtectedExportAndVerification(t *testing.T) {
 // unchanged V4 receipt serializes their commits even on different items.
 func TestDynamoReceiptConflictAtActivation(t *testing.T) {
 	t.Parallel()
-	first := []byte(DynamoItemPrefix + "table|1|item-a")
-	second := []byte(DynamoItemPrefix + "table|1|item-b")
+	first := []byte(DynamoItemPrefix + "table|1|item-a\x00\x01")
+	second := []byte(DynamoItemPrefix + "table|1|item-b\x00\x01")
 	for _, tc := range []struct {
 		name     string
 		item     bool
@@ -147,7 +147,7 @@ func TestDynamoItemReceiptGeneration(t *testing.T) {
 	activateItemTestFSM(t, fsm)
 	reader, ok := st.(store.ExactValueReader)
 	require.True(t, ok)
-	for i, suffix := range []string{"table|1|a", "table|2|a"} {
+	for i, suffix := range []string{"table|1|a\x00\x01", "table|2|a\x00\x01"} {
 		key := []byte(DynamoItemPrefix + suffix)
 		ts := uint64(20 + 10*i)
 		req := onePhaseReq(ts-5, ts, 0, key, []byte("v"))
@@ -166,7 +166,7 @@ func TestDynamoItemReceiptGeneration(t *testing.T) {
 func TestDynamoItemRetryAfterUnappliedAttempt(t *testing.T) {
 	f := dynamoReceiptFixture(t)
 	activateItemTestFSM(t, f)
-	key := []byte(DynamoItemPrefix + "table|1|a")
+	key := []byte(DynamoItemPrefix + "table|1|a\x00\x01")
 	ctx := t.Context()
 	// The first dispatch at 30 never reached apply.
 	for _, cut := range []struct{ commit, previous uint64 }{{50, 30}, {60, 50}} {

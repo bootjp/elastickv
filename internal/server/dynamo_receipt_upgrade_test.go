@@ -19,6 +19,7 @@ import (
 
 	"github.com/bootjp/elastickv/adapter"
 	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/noderuntime"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
@@ -150,7 +151,10 @@ func (c *receiptCluster) start(i int, baseline string, required bool, joining ..
 	if required {
 		mode = "1"
 	}
-	cmd.Env = append(os.Environ(), shutdownProcessTestEnv+"=1", dynamoReceiptEnv+"="+mode)
+	cmd.Env = append(os.Environ(),
+		shutdownProcessTestEnv+"=1", dynamoReceiptEnv+"="+mode, dynamoReceiptGroupsEnv+"=",
+		"ELASTICKV_DYNAMODB_ONEPHASE_DEDUP=1",
+	)
 	log, err := os.CreateTemp(c.dir, n.id+"-*.log")
 	require.NoError(t, err)
 	cmd.Stdout, cmd.Stderr = log, log
@@ -347,7 +351,7 @@ func TestDynamoReceiptLearnerAdvertisesBeforeEnrollment(t *testing.T) {
 	leader := c.waitLeader()
 	learner := c.nodes[1]
 	c.start(1, "", true, c.members+","+learner.id+"="+learner.raftAddr)
-	c.waitReceiptCapability(learner)
+	c.waitReceiptCapability(learner, 1)
 	ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2EWaitTimeout)
 	defer cancel()
 	c.checkV4OnlyLearnerRejected(ctx, leader, learner.id)
@@ -387,7 +391,7 @@ func TestDynamoReceiptRestartRecertifiesWithOptionDisabled(t *testing.T) {
 	require.Equal(t, leader, c.waitLeader())
 	learner := c.nodes[1]
 	c.start(1, "", true, c.members+","+learner.id+"="+learner.raftAddr)
-	c.waitReceiptCapability(learner)
+	c.waitReceiptCapability(learner, 1)
 	ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2EWaitTimeout)
 	defer cancel()
 	priorIndex := c.status(leader).GetConfigurationIndex()
@@ -425,12 +429,12 @@ func (c *receiptCluster) itemReceipts(nodeID string) []*store.KVPair {
 	return c.scan(db, "!txn|meta|ddb-item|")
 }
 
-func (c *receiptCluster) waitReceiptCapability(node receiptProcess) {
+func (c *receiptCluster) waitReceiptCapability(node receiptProcess, group uint64) {
 	c.t.Helper()
 	require.EventuallyWithT(c.t, func(ct *assert.CollectT) {
 		ctx, cancel := context.WithTimeout(c.t.Context(), bootstrapE2ERPCRequestTimeout)
 		defer cancel()
-		require.NoError(ct, adapter.ProbeDynamoReceiptPeer(ctx, node.raftAddr, 1, raftengine.DeriveNodeID(node.id)))
+		require.NoError(ct, adapter.ProbeDynamoReceiptPeer(ctx, node.raftAddr, group, raftengine.DeriveNodeID(node.id)))
 	}, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
 }
 
@@ -570,4 +574,61 @@ func readPhysicalRestoreV4Proof(t *testing.T, c *receiptCluster, id string) rece
 	require.True(t, found)
 	require.Equal(t, receipt.Value, value)
 	return receiptRestoreProof{key: receipt.Key, value: value, commitTS: ts}
+}
+
+func TestDynamoReceiptProductionNondefaultGroup(t *testing.T) {
+	t.Setenv(dynamoReceiptEnv, "1")
+	t.Setenv(dynamoReceiptGroupsEnv, "7")
+	const selected = 7
+	groups := []uint64{1, selected}
+	endpoints, listeners := allocateBootstrapE2EMultiGroupEndpoints(t, 2, groups)
+	closeBootstrapE2EMultiGroupListeners(listeners)
+	cluster := receiptCluster{t: t, dir: t.TempDir()}
+	peers := bootstrapGroupPeersArg(endpoints, groups)
+	for _, endpoint := range endpoints {
+		process, exited, log := startServerTestProcess(t, cluster.dir,
+			"-raftId="+endpoint.id, "-raftDataDir="+cluster.dir,
+			"-address="+endpoint.raftAddrs[1], "-raftGroups="+raftGroupsArg(endpoint, groups),
+			"-raftGroupPeers="+peers, "-redisAddress=", "-dynamoAddress=", "-healthAddress=",
+			"-s3Address=", "-sqsAddress=", "-metricsAddress=", "-pprofAddress=")
+		conn, err := grpc.NewClient(endpoint.raftAddrs[selected], grpc.WithTransportCredentials(insecure.NewCredentials()))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		cluster.nodes = append(cluster.nodes, receiptProcess{
+			bootstrapE2EEndpoint: bootstrapE2EEndpoint{id: endpoint.id, raftAddr: endpoint.raftAddrs[selected]},
+			admin:                pb.NewRaftAdminClient(conn), log: log,
+		})
+		defer func() {
+			require.NoError(t, process.Signal(syscall.SIGTERM))
+			select {
+			case err := <-exited:
+				require.NoError(t, err)
+			case <-time.After(bootstrapE2EWaitTimeout):
+				t.Fatal("production group process did not stop")
+			}
+		}()
+	}
+	for i, endpoint := range endpoints {
+		cluster.waitReceiptCapability(cluster.nodes[i], selected)
+		ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2ERPCRequestTimeout)
+		legacyErr := adapter.ProbeTxnAttemptCapabilityPeerWithDial(ctx, endpoint.raftAddrs[1])
+		receiptErr := adapter.ProbeDynamoReceiptPeer(ctx, endpoint.raftAddrs[1], 1, raftengine.DeriveNodeID(endpoint.id))
+		cancel()
+		require.NoError(t, legacyErr)
+		require.Error(t, receiptErr)
+	}
+	cluster.waitItemReceiptActivation()
+	leader := cluster.waitLeader()
+	index := cluster.status(leader).GetCommitIndex()
+	for i := range cluster.nodes {
+		cluster.waitApplied(i, index)
+	}
+	for _, endpoint := range endpoints {
+		for _, group := range groups {
+			dir := noderuntime.GroupDataDir(cluster.dir, endpoint.id, group, true)
+			required, err := raftbootstrap.DynamoReceiptFence(dir)
+			require.NoError(t, err)
+			require.Equal(t, group == selected, required)
+		}
+	}
 }

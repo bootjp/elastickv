@@ -303,3 +303,19 @@ func TestDynamoReceiptBoundPeerSnapshot(t *testing.T) {
 		}
 	}
 }
+
+func TestDynamoReceiptBoundPeerSnapshotRejectsInlineData(t *testing.T) {
+	t.Parallel()
+	binding := peersession.Binding{Group: 7, Local: peersession.Node{Member: 1}, Remote: peersession.Node{Member: 2}}
+	makeStream := PeerSessionMethods(7, nil)[2].Stream
+	header := &raftpb.Message{Type: raftpb.MsgSnap.Enum(), From: proto.Uint64(2), To: proto.Uint64(1)}
+	header.Snapshot = &raftpb.Snapshot{Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(1)}, Data: []byte("inline payload")}
+	raw, err := proto.Marshal(header)
+	require.NoError(t, err)
+	for _, wire := range [][]byte{raw, receiptWireTest(7, raw)} {
+		stream, err := makeStream(binding)
+		require.NoError(t, err)
+		_, err = stream.Request(&pb.EtcdRaftSnapshotChunk{Metadata: wire, Final: true})
+		require.ErrorIs(t, err, peersession.ErrFormat)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/bootjp/elastickv/distribution"
+	"github.com/bootjp/elastickv/internal/memcomparable"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
@@ -22,7 +23,7 @@ func checkSplitItemSeal(t *testing.T, conflict bool) {
 	t.Helper()
 	seal := []byte(DynamoSealPrefix + "table|1|seal")
 	ctx := t.Context()
-	key := []byte(DynamoItemPrefix + "table|1|item")
+	key := []byte(DynamoItemPrefix + "table|1|item\x00\x01")
 	routes := distribution.NewEngine()
 	routes.UpdateRoute(nil, nil, 1)
 	st := store.NewMVCCStore()
@@ -89,7 +90,7 @@ func checkSplitItemSeal(t *testing.T, conflict bool) {
 }
 
 func TestDynamoItemRejectsCrossShardReadDependency(t *testing.T) {
-	key := []byte(DynamoItemPrefix + "table|1|item")
+	key := []byte(DynamoItemPrefix + "table|1|item\x00\x01")
 	routes := distribution.NewEngine()
 	applyComposed1Snapshot(t, routes, 7, []distribution.RouteDescriptor{
 		{RouteID: 1, End: []byte("m"), GroupID: 1},
@@ -126,7 +127,7 @@ func TestDynamoItemPendingStampRoundTrip(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		id := rapid.SliceOfN(rapid.Byte(), 16, 16).Draw(t, "id")
 		tail := rapid.SliceOfN(rapid.Byte(), 1, 128).Draw(t, "item")
-		m := TxnMeta{AttemptID: id, PrimaryKey: append([]byte(DynamoItemPrefix+"table|1|"), tail...), DynamoItemReceipt: true}
+		m := TxnMeta{AttemptID: id, PrimaryKey: memcomparable.AppendSegment([]byte(DynamoItemPrefix+"table|1|"), tail), DynamoItemReceipt: true}
 		r := pendingItemRequest(m)
 		raw := r.Mutations[0].Value
 		if _, err := DecodeTxnMeta(raw); err == nil {
@@ -149,10 +150,10 @@ func TestDynamoItemPendingStampRoundTrip(t *testing.T) {
 
 func TestDynamoItemPendingStampRejectsInvalidShape(t *testing.T) {
 	t.Parallel()
-	meta := TxnMeta{PrimaryKey: []byte(DynamoItemPrefix + "table|1|a"), AttemptID: []byte("original-attempt"), DynamoItemReceipt: true}
+	meta := TxnMeta{PrimaryKey: []byte(DynamoItemPrefix + "table|1|a\x00\x01"), AttemptID: []byte("original-attempt"), DynamoItemReceipt: true}
 	for name, mutate := range map[string]func(*pb.Request){
 		"not one phase":     func(r *pb.Request) { r.Phase = pb.Phase_PREPARE },
-		"mismatched target": func(r *pb.Request) { r.Mutations[1].Key = []byte(DynamoItemPrefix + "table|1|b") },
+		"mismatched target": func(r *pb.Request) { r.Mutations[1].Key = []byte(DynamoItemPrefix + "table|1|b\x00\x01") },
 		"no timestamp":      func(r *pb.Request) { r.Ts = 0 },
 		"truncation":        func(r *pb.Request) { raw := r.Mutations[0].Value; r.Mutations[0].Value = raw[:len(raw)-1] },
 		"unstamped retry":   func(r *pb.Request) { m := meta; m.PrevCommitTS = 4; r.Mutations[0].Value = encodeDynamoItemMeta(m) },
@@ -169,7 +170,7 @@ func TestDynamoItemPendingStampRejectsInvalidShape(t *testing.T) {
 func TestDynamoItemForwardedLostReplyOnlyAcceptsNewMatchingReceipt(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	key := []byte(DynamoItemPrefix + "table|1|item")
+	key := []byte(DynamoItemPrefix + "table|1|item\x00\x01")
 	for _, active := range []bool{false, true} {
 		st := store.NewMVCCStore()
 		t.Cleanup(func() { require.NoError(t, st.Close()) })
@@ -218,7 +219,7 @@ func TestDynamoItemForwardedLostReplyOnlyAcceptsNewMatchingReceipt(t *testing.T)
 
 func TestDynamoItemForwardedFirstAttemptProof(t *testing.T) {
 	t.Parallel()
-	meta := TxnMeta{PrimaryKey: []byte(DynamoItemPrefix + "table|1|a"), AttemptID: []byte("original-attempt"), DynamoItemReceipt: true}
+	meta := TxnMeta{PrimaryKey: []byte(DynamoItemPrefix + "table|1|a\x00\x01"), AttemptID: []byte("original-attempt"), DynamoItemReceipt: true}
 	req := pendingItemRequest(meta)
 	batch := []*pb.Request{req}
 	for _, tc := range []struct {
