@@ -45,6 +45,7 @@ type MVCCInventoryFiles struct {
 	SenderCutover      bool     `json:"sender_cutover"`
 	RecoveryReceipt    bool     `json:"wal_receipt"`
 	Pending            []string `json:"pending"`
+	boundBaseline      bool
 }
 
 // InspectStoppedMVCC does not run server initialization or restore. Keep
@@ -106,7 +107,7 @@ func (r *MVCCInventory) inspectBeforeWALPublication(dir string) bool {
 		r.block("invalid_group_tree")
 		return true
 	}
-	if !r.inspectInventoryFiles(dir) {
+	if !r.inspectInventoryFiles(dir) && r.Files == nil {
 		return false
 	}
 	pending, err := etcd.HasOfflineMVCCUnpublishedSnapshot(dir)
@@ -214,6 +215,25 @@ func (r *MVCCInventory) snapshotActivationMismatch() bool {
 
 func (r *MVCCInventory) inspectInventoryFiles(dir string) bool {
 	files := &MVCCInventoryFiles{Pending: []string{}}
+	validMarker := r.inspectEngineMarker(dir, files)
+	if !r.inspectKnownPaths(dir, files) {
+		return false
+	}
+	pending, bound, err := etcd.InspectOfflineMVCCBaselineJournals(dir)
+	if err != nil {
+		r.block("directory_unavailable")
+		return false
+	}
+	if pending {
+		files.Pending = append(files.Pending, "baseline")
+	}
+	files.boundBaseline = bound
+	r.Files = files
+	r.checkFiles(files)
+	return validMarker
+}
+
+func (r *MVCCInventory) inspectEngineMarker(dir string, files *MVCCInventoryFiles) bool {
 	engine := filepath.Join(dir, raftbootstrap.MarkerFile)
 	info, err := os.Lstat(engine)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > 128 {
@@ -227,19 +247,6 @@ func (r *MVCCInventory) inspectInventoryFiles(dir string) bool {
 		return false
 	}
 	files.Protected = marker == raftbootstrap.MarkerRequired
-	if !r.inspectKnownPaths(dir, files) {
-		return false
-	}
-	pending, err := etcd.HasOfflineMVCCPendingBaseline(dir)
-	if err != nil {
-		r.block("directory_unavailable")
-		return false
-	}
-	if pending {
-		files.Pending = append(files.Pending, "baseline")
-	}
-	r.Files = files
-	r.checkFiles(files)
 	return true
 }
 
@@ -247,7 +254,7 @@ func (r *MVCCInventory) checkFiles(files *MVCCInventoryFiles) {
 	if !files.Declared {
 		r.block("v1_or_missing_format")
 	}
-	if files.Protected || files.SignedProofFile || files.IntentFile || files.PolicyFile {
+	if files.Protected || files.SignedProofFile || files.IntentFile || files.PolicyFile || files.boundBaseline {
 		r.block("verify_protection")
 	}
 	if files.Sidecar {
@@ -341,6 +348,9 @@ func pendingBootstrapPublication(name string) bool {
 
 func pendingGroupPath(name string) string {
 	switch {
+	case strings.HasPrefix(name, BootstrapOfflineDataPath+"-restore-discard-"):
+		// The old backup has already left the rollback selection.
+		return ""
 	case name == ".mvcc-learner-genesis.json":
 		// The published learner keeps its genesis binding across restarts.
 		return ""

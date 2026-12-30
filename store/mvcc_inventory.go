@@ -402,7 +402,7 @@ func (r *inventorySnapshotRows) verifyAppliedMetadata(index uint64) error {
 	if r.configuration.Index > index {
 		return errors.New("snapshot configuration is ahead of the Raft cut")
 	}
-	if r.activation.Index > index {
+	if r.activation.Index > min(index, r.applied) {
 		return errors.New("snapshot activation is ahead of its applied index")
 	}
 	if r.hold != nil && (r.hold.PrepareIndex > index || (r.hold.Floor != 0 && (r.minRetained != r.hold.Floor || r.pendingRetained != 0))) {

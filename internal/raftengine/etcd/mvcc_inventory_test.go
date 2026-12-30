@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/server/v3/etcdserver/api/snap"
 	"go.etcd.io/etcd/server/v3/storage/wal"
@@ -327,22 +328,37 @@ func TestMVCCInventoryBaselineJournalPublication(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "group")
 	require.NoError(t, os.Mkdir(dir, 0o700))
 	stage := dir + ".baseline-" + strings.Repeat("a", 32)
-	check := func(want bool) {
+	check := func(wantPending, wantBound bool) {
 		t.Helper()
-		pending, err := HasOfflineMVCCPendingBaseline(dir)
+		pending, bound, err := InspectOfflineMVCCBaselineJournals(dir)
 		require.NoError(t, err)
-		require.Equal(t, want, pending)
+		require.Equal(t, wantPending, pending)
+		require.Equal(t, wantBound, bound)
 	}
 	require.NoError(t, os.Mkdir(dir+".baseline-not-an-operation", 0o700))
-	check(false)
+	check(false, false)
 	require.NoError(t, os.Mkdir(stage, 0o700))
-	check(true)
+	check(true, false)
 	require.NoError(t, writeBaselineJournal(stage, baselineMigrationJournal{phase: baselinePrepared}))
-	check(true)
+	check(true, false)
 	require.NoError(t, writeBaselineJournal(stage, baselineMigrationJournal{phase: baselineBound}))
-	check(false)
-	require.NoError(t, os.WriteFile(filepath.Join(stage, "journal"), make([]byte, baselineJournalSize+1), 0o600))
-	check(true)
+	check(true, false)
+
+	record := baselineMigrationJournal{
+		phase: baselineBound, manifest: raftbootstrap.Digest{1}, source: raftbootstrap.Digest{2},
+		backup: raftbootstrap.Digest{3}, newWAL: raftbootstrap.Digest{4}, preparedAux: raftbootstrap.Digest{5},
+		preparedData: raftbootstrap.Digest{6}, transformation: raftbootstrap.Digest{7},
+	}
+	require.NoError(t, writeBaselineJournal(stage, record))
+	check(false, true)
+	path := filepath.Join(stage, "journal")
+	alias := filepath.Join(filepath.Dir(dir), "alias")
+	require.NoError(t, os.Link(path, alias))
+	check(true, false)
+	require.NoError(t, os.Remove(alias))
+	check(false, true)
+	require.NoError(t, os.WriteFile(path, make([]byte, baselineJournalSize+1), 0o600))
+	check(true, false)
 }
 
 func TestMVCCInventoryRejectsDuplicatePeerCache(t *testing.T) {

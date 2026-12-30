@@ -474,11 +474,15 @@ func writeBaselineJournal(dir string, journal baselineMigrationJournal) error {
 }
 
 func readBaselineJournal(dir string) (baselineMigrationJournal, error) {
-	var journal baselineMigrationJournal
-	data, err := readBaselineJournalFile(dir)
+	data, err := readBaselineJournalFile(dir, false)
 	if err != nil {
-		return journal, err
+		return baselineMigrationJournal{}, err
 	}
+	return decodeBaselineJournal(data)
+}
+
+func decodeBaselineJournal(data []byte) (baselineMigrationJournal, error) {
+	var journal baselineMigrationJournal
 	if len(data) != baselineJournalSize || string(data[:8]) != "EKVBLJ02" {
 		return journal, errors.Wrap(ErrOfflineBaseline, "invalid migration journal")
 	}
@@ -493,7 +497,7 @@ func readBaselineJournal(dir string) (baselineMigrationJournal, error) {
 	return journal, nil
 }
 
-func readBaselineJournalFile(dir string) ([]byte, error) {
+func readBaselineJournalFile(dir string, requireSingleLink bool) ([]byte, error) {
 	if err := baselineRegularDirectory(dir); err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -512,6 +516,9 @@ func readBaselineJournalFile(dir string) ([]byte, error) {
 	opened, err := file.Stat()
 	if err != nil || !os.SameFile(info, opened) {
 		return nil, errors.Join(err, file.Close(), errors.New("migration journal changed"))
+	}
+	if requireSingleLink && !nativeFileHasSingleLink(opened) {
+		return nil, errors.Join(file.Close(), errors.Wrap(ErrOfflineBaseline, "migration journal must have exactly one link"))
 	}
 	data, err := io.ReadAll(io.LimitReader(file, baselineJournalSize+1))
 	return data, errors.Join(err, file.Close())

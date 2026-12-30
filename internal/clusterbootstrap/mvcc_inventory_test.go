@@ -381,6 +381,12 @@ func TestMVCCInventoryPendingBaselinePublication(t *testing.T) {
 	require.Contains(t, report.Files.Pending, "baseline")
 }
 
+func TestMVCCInventoryRequiresProtectionVerificationForBoundBaseline(t *testing.T) {
+	report := MVCCInventory{}
+	report.checkFiles(&MVCCInventoryFiles{Declared: true, boundBaseline: true})
+	require.Equal(t, []string{"verify_protection"}, report.Blockers)
+}
+
 func TestMVCCInventoryPendingSnapshotPublication(t *testing.T) {
 	for _, mode := range []string{"backup alone", "backup beside replacement", "temporary payload", "broken snapshot", "staged snapshot", "spool", "corrupt backup"} {
 		t.Run(mode, func(t *testing.T) {
@@ -842,6 +848,28 @@ func TestMVCCInventoryRestoreDirectory(t *testing.T) {
 	r := inspectInventoryCopy(t, dir)
 	require.Contains(t, r.Blockers, "pending_publication")
 	require.Contains(t, r.Files.Pending, "restore")
+}
+
+func TestMVCCInventoryReportsPendingInitialBootstrap(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	require.NoError(t, os.Remove(filepath.Join(dir, raftbootstrap.MarkerFile)))
+	staged := filepath.Join(dir, "."+raftbootstrap.MarkerFile+"-initial.tmp")
+	require.NoError(t, os.WriteFile(staged, []byte(raftbootstrap.MarkerLegacyFenced), 0o600))
+	report := inspectInventoryCopy(t, dir)
+	require.Contains(t, report.Blockers, "invalid_engine_marker")
+	require.Contains(t, report.Blockers, "pending_publication")
+	require.NotNil(t, report.Files)
+	require.Contains(t, report.Files.Pending, "bootstrap")
+	require.Nil(t, report.FSM)
+}
+
+func TestMVCCInventoryIgnoresRetiredSnapshotBackup(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	require.NoError(t, os.Mkdir(filepath.Join(dir, BootstrapOfflineDataPath+"-restore-discard-tail"), 0o700))
+	report := inspectInventoryCopy(t, dir)
+	require.NotContains(t, report.Blockers, "pending_publication")
+	require.NotNil(t, report.WAL)
+	require.NotNil(t, report.FSM)
 }
 
 func TestMVCCInventoryProtectedMarkerOnly(t *testing.T) {

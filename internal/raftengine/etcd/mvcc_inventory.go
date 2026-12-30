@@ -53,14 +53,14 @@ type OfflineMVCCWAL struct {
 	BoundIdentity      bool     `json:"bound_identity"`
 }
 
-// HasOfflineMVCCPendingBaseline checks native operation directories beside
-// the group. A bound operation can retain its backup without being pending.
-func HasOfflineMVCCPendingBaseline(dir string) (bool, error) {
+// InspectOfflineMVCCBaselineJournals observes operations beside the group.
+// A retained bound journal requires verification of protected evidence.
+func InspectOfflineMVCCBaselineJournals(dir string) (pending, bound bool, err error) {
 	parent := filepath.Dir(dir)
 	prefix := filepath.Base(dir) + ".baseline-"
 	entries, err := os.ReadDir(parent)
 	if err != nil {
-		return false, errors.WithStack(err)
+		return false, false, errors.WithStack(err)
 	}
 	for _, entry := range entries {
 		suffix, match := strings.CutPrefix(entry.Name(), prefix)
@@ -70,16 +70,33 @@ func HasOfflineMVCCPendingBaseline(dir string) (bool, error) {
 		if _, err := hex.DecodeString(suffix); err != nil {
 			continue
 		}
-		if pendingBaselineJournal(filepath.Join(parent, entry.Name())) {
-			return true, nil
+		if boundInventoryBaselineJournal(filepath.Join(parent, entry.Name())) {
+			bound = true
+		} else {
+			pending = true
 		}
 	}
-	return false, nil
+	return pending, bound, nil
 }
 
-func pendingBaselineJournal(dir string) bool {
-	journal, err := readBaselineJournal(dir)
-	return err != nil || journal.phase != baselineBound
+func boundInventoryBaselineJournal(dir string) bool {
+	data, err := readBaselineJournalFile(dir, true)
+	if err != nil {
+		return false
+	}
+	journal, err := decodeBaselineJournal(data)
+	if err != nil || journal.phase != baselineBound {
+		return false
+	}
+	for _, digest := range [...]raftbootstrap.Digest{
+		journal.manifest, journal.source, journal.backup, journal.newWAL,
+		journal.preparedAux, journal.preparedData, journal.transformation,
+	} {
+		if digest == (raftbootstrap.Digest{}) {
+			return false
+		}
+	}
+	return true
 }
 
 // HasOfflineMVCCUnpublishedSnapshot observes native snapshot artifacts

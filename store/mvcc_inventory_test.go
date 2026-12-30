@@ -814,9 +814,9 @@ func TestMVCCInventorySnapshotChecksConfirmedHistoryFloor(t *testing.T) {
 
 func TestMVCCInventorySnapshotActivation(t *testing.T) {
 	for _, tc := range []struct {
-		index uint64
-		bad   bool
-	}{{8, false}, {9, false}, {8, true}} {
+		index, raftIndex uint64
+		bad              bool
+	}{{8, 8, false}, {8, 10, false}, {9, 8, false}, {9, 10, false}, {8, 8, true}} {
 		s := openTestMemComparableStore(t, pebbleMemComparableKeys)
 		require.NoError(t, s.SetDurableAppliedIndex(8))
 		a := MVCCActivation{Group: 1, Index: tc.index, Term: 2, ConfigurationIndex: 1, Lineage: [16]byte{1}, EntryDigest: [32]byte{2}}
@@ -833,7 +833,7 @@ func TestMVCCInventorySnapshotActivation(t *testing.T) {
 		_, err = snap.WriteTo(&body)
 		require.NoError(t, err)
 		require.NoError(t, snap.Close())
-		format, err := InspectMVCCSnapshot(t.Context(), &body, 8)
+		format, err := InspectMVCCSnapshotRange(t.Context(), &body, 8, tc.raftIndex)
 		if tc.bad || tc.index > 8 {
 			require.Error(t, err)
 		} else {
