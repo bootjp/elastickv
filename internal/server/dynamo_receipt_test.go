@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/bootjp/elastickv/internal/raftengine"
 	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/internal/raftmembership"
+	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
@@ -227,4 +229,42 @@ func TestDynamoReceiptStartupHonorsGroupSelection(t *testing.T) {
 		require.Equal(t, group == 7, required, "group %d after restart", group)
 		t.Setenv(dynamoReceiptEnv, "1")
 	}
+}
+
+func TestDynamoReceiptWorkerActivatesSelectedNondefaultGroup(t *testing.T) {
+	t.Setenv(dynamoReceiptEnv, "1")
+	t.Setenv(dynamoReceiptGroupsEnv, "7")
+	ids := []uint64{1, 7}
+	endpoints, listeners := allocateBootstrapE2EMultiGroupEndpoints(t, 2, ids)
+	peers := bootstrapGroupPeersArg(endpoints, ids)
+	ctx, cancel := context.WithCancel(t.Context())
+	var nodes []*bootstrapE2ENode
+	t.Cleanup(func() {
+		cancel()
+		closeBootstrapE2ENodes(t, nodes)
+	})
+	var groups map[uint64]*kv.ShardGroup
+	for i, endpoint := range endpoints {
+		node, err := startBootstrapE2EMultiGroupNode(t.TempDir(), endpoint, listeners[i], true, ids, peers, noderuntime.RaftEngineEtcd)
+		require.NoError(t, err)
+		nodes = append(nodes, node)
+		groups = make(map[uint64]*kv.ShardGroup, len(node.runtimes))
+		for _, runtime := range node.runtimes {
+			groups[runtime.Spec.ID] = &kv.ShardGroup{Engine: runtime.Engine, Store: runtime.Store}
+		}
+		runner := runtimeServerRunner{ctx: ctx, eg: node.eg, runtimes: node.runtimes, shardGroups: groups}
+		runner.startTxnAttemptActivationWorkers()
+	}
+	require.Eventually(t, func() bool {
+		return groups[1].CheckTxnAttempt(ctx) == nil && groups[7].CheckTxnAttempt(ctx) == nil
+	}, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
+	key := []byte(store.ReplicatedControlPrefix + "dynamodb-item-receipt-v1")
+	readControl := store.WithInternalControlRead(ctx, key)
+	require.Eventually(t, func() bool {
+		value, err := groups[7].Store.GetAt(readControl, key, math.MaxUint64)
+		group, valid := raftengine.DynamoReceiptActivationGroup(value)
+		return err == nil && valid && group == 7
+	}, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
+	_, err := groups[1].Store.GetAt(readControl, key, math.MaxUint64)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
 }

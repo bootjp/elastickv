@@ -46,7 +46,7 @@ func TestDynamoReceiptQuorumAndChange(t *testing.T) {
 	require.NoError(t, g.activateAttempts(ctx, ready))
 	require.ErrorIs(t, g.activateDynamoReceipts(ctx, missing), context.DeadlineExceeded)
 	assertInactive()
-	checkV4WhileItemReceiptsPending(t, ctx, g)
+	checkV4WhileItemReceiptsPending(t, ctx, g, "other", 1, 2)
 
 	n, _, ok := g.attemptCut()
 	require.True(t, ok)
@@ -88,10 +88,10 @@ func TestDynamoReceiptQuorumAndChange(t *testing.T) {
 	checkDynamoLearnerFences(t, ctx, g, n, data)
 }
 
-func checkV4WhileItemReceiptsPending(t *testing.T, ctx context.Context, g *ShardGroup) {
+func checkV4WhileItemReceiptsPending(t *testing.T, ctx context.Context, g *ShardGroup, table string, start, commit uint64) {
 	t.Helper()
-	key := []byte(DynamoItemPrefix + "other|1|a")
-	req := onePhaseReq(1, 2, 0, key, []byte("v4"))
+	key := []byte(DynamoItemPrefix + table + "|1|a")
+	req := onePhaseReq(start, commit, 0, key, []byte("v4"))
 	payload, err := marshalAdmittedRaftCommand(ctx, []*pb.Request{req}, false)
 	require.NoError(t, err)
 	result, err := g.Engine.Propose(ctx, payload)
@@ -99,7 +99,10 @@ func checkV4WhileItemReceiptsPending(t *testing.T, ctx context.Context, g *Shard
 	require.Nil(t, result.Response)
 	meta, err := DecodeTxnMeta(req.Mutations[0].Value)
 	require.NoError(t, err)
-	found, err := txnReceiptAtKey(ctx, g.Store, meta.AttemptID, 2, meta.attemptReceiptKey())
+	value, err := g.Store.GetAt(ctx, key, commit)
+	require.NoError(t, err)
+	require.Equal(t, []byte("v4"), value)
+	found, err := txnReceiptAtKey(ctx, g.Store, meta.AttemptID, commit, meta.attemptReceiptKey())
 	require.NoError(t, err)
 	require.True(t, found)
 }
@@ -123,6 +126,7 @@ func checkDynamoLearnerFences(t *testing.T, ctx context.Context, g *ShardGroup, 
 	require.False(t, active)
 	require.ErrorIs(t, err, ErrDynamoReceiptInactive, "a stale certificate does not reopen the table format")
 	require.NoError(t, g.activateAttempts(ctx, func(context.Context, string) error { return nil }))
+	checkV4WhileItemReceiptsPending(t, ctx, g, "recertification", 21, 22)
 	n, _, ok := g.attemptCut()
 	require.True(t, ok)
 	require.NotEqual(t, n.Index, old.Index)
@@ -212,6 +216,16 @@ func checkDynamoReceiptRoute(t *testing.T, st store.MVCCStore, conf raftengine.N
 		} else {
 			require.NoError(t, err)
 		}
+		follower := &receiptRouteEngine{role: raftengine.StateFollower, conf: prior}
+		g.Engine = follower
+		g.leaderRead = func(context.Context) (leaseReadResult, error) {
+			return leaseReadResult{appliedIndex: 20}, nil
+		}
+		wrapped.marker = dynamoActivationMarker(7, conf)
+		forward, err := shards.CanForwardDynamoItemReceipt(t.Context(), key)
+		require.NoError(t, err)
+		require.Equal(t, floor == 0, forward, "recovered follower with write floor %d", floor)
+		g.Engine = &receiptRouteEngine{role: raftengine.StateLeader, conf: conf}
 	}
 }
 
