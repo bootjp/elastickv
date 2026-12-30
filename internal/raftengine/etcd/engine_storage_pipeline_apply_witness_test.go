@@ -3,6 +3,7 @@ package etcd
 import (
 	"context"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -97,6 +98,8 @@ func runOwnedPipelineApplyFailureWitness(t *testing.T, panicApply bool) {
 	fsm.failPayload, fsm.failError, fsm.panicApply = []byte("bad"), failure, panicApply
 	e := newOwnedPipelineApplyWitness(t, fsm)
 	p := e.storagePipeline
+	var observations atomic.Int32
+	p.observeApply = func(float64) { observations.Add(1) }
 	done := make([]chan proposalResult, 3)
 	entries := make([]*raftpb.Entry, 3)
 	for i, payload := range []string{"good", "bad", "never"} {
@@ -144,6 +147,7 @@ func runOwnedPipelineApplyFailureWitness(t *testing.T, panicApply bool) {
 	requireAsyncStorageProposalPending(t, done[1])
 	requireAsyncStorageProposalPending(t, done[2])
 	require.Equal(t, []string{"good", "bad"}, fsm.attempted())
+	require.Equal(t, int32(2), observations.Load())
 	require.Equal(t, uint64(2), e.AppliedIndex())
 	require.Equal(t, uint64(1), e.rawNode.BasicStatus().Applied, "failed whole-task response must not reach RawNode")
 	requireStorageWorkUsage(t, p.applyBudget, 0, 0)

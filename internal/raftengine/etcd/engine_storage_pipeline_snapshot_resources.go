@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/cockroachdb/errors"
+	etcdstorage "go.etcd.io/etcd/server/v3/storage"
 	raftpb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -169,7 +170,7 @@ func (f *pipelineSnapshotFiles) removeUnreferenced(fsmSnapDir, snapDir string, i
 	return nil
 }
 
-func (f *pipelineSnapshotFiles) purge(env pipelineConfigurationEnvironment, persist any) error {
+func (f *pipelineSnapshotFiles) purge(env pipelineConfigurationEnvironment, persist etcdstorage.Storage) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return errors.WithStack(errors.CombineErrors(purgeOldSnapshotFilesProtected(filepath.Join(env.dataDir, snapDirName), env.fsmSnapDir, f.protectedIndexes()),

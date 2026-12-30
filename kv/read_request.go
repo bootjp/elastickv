@@ -45,8 +45,10 @@ type ReadRequest struct {
 	cancel       context.CancelFunc
 	coord        Coordinator
 	st           store.MVCCStore
+	shards       *ShardStore
 	tracker      *ActiveTimestampTracker
 	closed       bool
+	sharded      bool // Preserve a type match even for a typed nil *ShardStore.
 	issued       map[uint64]ReadSnapshot
 	prepareProof map[uint64]snapshotPrepareBoundary
 	pins         []*ActiveTimestampToken
@@ -55,6 +57,7 @@ type ReadRequest struct {
 func NewReadRequest(ctx context.Context, coord Coordinator, st store.MVCCStore, tracker *ActiveTimestampTracker) *ReadRequest {
 	parent, cancel := context.WithCancel(ctx)
 	r := &ReadRequest{cancel: cancel, coord: coord, st: st, tracker: tracker, issued: make(map[uint64]ReadSnapshot), children: make(map[*ReadRequest]struct{}), closeDone: make(chan struct{})}
+	r.shards, r.sharded = st.(*ShardStore)
 	r.ctx = context.WithValue(parent, readRequestKey{}, r)
 	if enclosing, ok := ReadRequestFromContext(ctx); ok {
 		enclosing.childrenMu.Lock()
@@ -137,8 +140,8 @@ func (r *ReadRequest) validate(ctx context.Context) error {
 	if err := r.ctx.Err(); err != nil {
 		return errors.WithStack(err)
 	}
-	if shards, ok := r.st.(*ShardStore); ok && r.prepareProof != nil {
-		return shards.validateSnapshotPrepareProof(r.prepareProof)
+	if r.sharded && r.prepareProof != nil {
+		return r.shards.validateSnapshotPrepareProof(r.prepareProof)
 	}
 	return nil
 }
@@ -429,7 +432,7 @@ func (r *ReadRequest) LatestStableTargets(ctx context.Context, label string, tar
 
 func (r *ReadRequest) latestTargets(ctx context.Context, label string, targets []ReadFenceTarget, stable bool) (ReadSnapshot, error) {
 	if len(targets) == 0 {
-		if shards, ok := r.st.(*ShardStore); stable && ok && shards.snapshotPrepareDrain != nil {
+		if stable && r.sharded && (r.shards == nil || r.shards.snapshotPrepareDrain != nil) {
 			return ReadSnapshot{}, errors.WithStack(ErrReadSnapshotUnissued)
 		}
 		return r.Latest(ctx, label)
@@ -491,17 +494,16 @@ func (r *ReadRequest) latestTargetsLocked(ctx context.Context, label string, tar
 func (r *ReadRequest) bindTargetSnapshot(ctx context.Context, label string, ts uint64,
 	scopeKeys [][]byte, groups map[uint64]struct{}, global, stable bool,
 ) (ReadSnapshot, error) {
-	shards, sharded := r.st.(*ShardStore)
-	stableTargets := stable && sharded
+	stableTargets := stable && r.sharded
 	if stableTargets {
 		if global || len(groups) == 0 {
 			return ReadSnapshot{}, errors.WithStack(ErrReadSnapshotUnissued)
 		}
 		scopeKeys, groups = r.stableSnapshotScope(ts, scopeKeys, groups)
-		if err := r.trackSnapshotPrepareProof(ctx, shards, groups); err != nil {
+		if err := r.trackSnapshotPrepareProof(ctx, groups); err != nil {
 			return ReadSnapshot{}, err
 		}
-		if err := shards.fenceReadSnapshotGroups(ctx, groups, ts); err != nil {
+		if err := r.shards.fenceReadSnapshotGroups(ctx, groups, ts); err != nil {
 			return ReadSnapshot{}, err
 		}
 	}
@@ -535,8 +537,8 @@ func (r *ReadRequest) stableSnapshotScope(ts uint64, keys [][]byte, groups map[u
 
 // Track the precise generation before advancing watermarks. A request that
 // has read one generation cannot replace it with another under the same pin.
-func (r *ReadRequest) trackSnapshotPrepareProof(ctx context.Context, shards *ShardStore, groups map[uint64]struct{}) error {
-	proof, err := shards.snapshotPrepareProof(ctx, groups)
+func (r *ReadRequest) trackSnapshotPrepareProof(ctx context.Context, groups map[uint64]struct{}) error {
+	proof, err := r.shards.snapshotPrepareProof(ctx, groups)
 	if err != nil {
 		return err
 	}
@@ -623,8 +625,8 @@ func (r *ReadRequest) bindAppliedBoundary(ctx context.Context, label string, ts 
 }
 
 func (r *ReadRequest) bindAdmittedReadTimestamp(ctx context.Context, ts uint64, label string) (ReadTimestamp, error) {
-	if shards, ok := r.st.(*ShardStore); ok && engineForGroup(shards.groups[0]) != nil {
-		return beginReadTimestampThrough(ctx, r.coord, ts, label, shards.operationAdmission)
+	if r.sharded && engineForGroup(r.shards.groups[0]) != nil {
+		return beginReadTimestampThrough(ctx, r.coord, ts, label, r.shards.operationAdmission)
 	}
 	return BeginReadTimestampThrough(ctx, r.coord, ts, label)
 }

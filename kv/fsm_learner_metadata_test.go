@@ -31,7 +31,7 @@ func TestLearnerMetadataCapabilities(t *testing.T) {
 	_, found, err = f.MVCCLearnerPromotionReceipt(ctx, 1)
 	require.NoError(t, err)
 	require.False(t, found)
-	metadata, ok := f.learnerMetadata()
+	metadata, ok := f.raftControlMetadata()
 	require.True(t, ok)
 	f.store = struct {
 		store.MVCCStore

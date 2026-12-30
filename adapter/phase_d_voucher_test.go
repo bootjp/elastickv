@@ -22,7 +22,9 @@ func TestSQSPhaseDQueueAndSendPathsBindReadVoucher(t *testing.T) {
 	ctx := context.Background()
 	st := store.NewMVCCStore()
 	coord := newPhaseDVoucherCoordinator(st)
-	server := NewSQSServer(nil, st, coord)
+	// Exercise a sequence of pre-D reads. An explicit batch commit
+	// would advance the watermark past the floor (see TestSQSBatchReceiptPhaseD).
+	server := NewSQSServer(nil, st, coord, WithSQSOnePhaseTxnDedup(false))
 
 	_, err := server.createQueueCore(ctx, &sqsCreateQueueInput{QueueName: "phase-d-voucher"})
 	require.NoError(t, err)

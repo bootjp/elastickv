@@ -41,7 +41,7 @@ func v4GenerationKey(kind byte, header [sha256.Size]byte) []byte {
 }
 
 func (t *MigrationV4Transfer) generationScope() error {
-	if _, ok := t.st.(*pebbleStore); !ok || v4IndexedScope(t.ctx, t.st) == nil {
+	if v4IndexedScope(t.ctx, t.st).pebble == nil {
 		return ErrRaftControlScopeRequired
 	}
 	h, err := readV4Metadata(t.ctx, t.st, t.job.key('h', 0))

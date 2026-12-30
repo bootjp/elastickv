@@ -510,6 +510,7 @@ type tsoRemoteValidation func(context.Context, string, uint64) error
 type LeaderRoutedTSOAllocator struct {
 	startupControlRPC StartupControlRPC
 	local             TSOAllocator
+	localAfter        tsoBatchAfterAllocator
 	leader            raftengine.LeaderView
 	connCache         GRPCConnCache
 	remoteRequest     tsoRemoteRequest
@@ -567,6 +568,7 @@ func NewLeaderRoutedTSOAllocator(
 			opt(a)
 		}
 	}
+	a.localAfter = bindBatchAfter(a.local)
 	a.remoteRequest = a.requestRemoteBatch
 	a.remoteValidate = a.requestRemoteValidation
 	return a, nil
@@ -697,7 +699,7 @@ func (a *LeaderRoutedTSOAllocator) tryLocalBatch(
 		if requireReservation {
 			return empty, errors.WithStack(ErrTSOProtocolUnsupported)
 		}
-		base, err := nextTSOBatchAfter(ctx, a.local, n, min)
+		base, err := a.nextLocalBatchAfter(ctx, n, min)
 		if err != nil {
 			return empty, err
 		}
@@ -949,12 +951,12 @@ func (a *LeaderRoutedTSOAllocator) Close() error {
 	return a.connCache.Close()
 }
 
-func nextTSOBatchAfter(ctx context.Context, alloc TSOAllocator, n int, min uint64) (uint64, error) {
-	if after, ok := alloc.(tsoBatchAfterAllocator); ok && min > 0 {
+func (a *LeaderRoutedTSOAllocator) nextLocalBatchAfter(ctx context.Context, n int, min uint64) (uint64, error) {
+	if after := a.localAfter; after != nil && min > 0 {
 		base, err := after.NextBatchAfter(ctx, n, min)
 		return base, errors.Wrap(err, "tso allocate batch after minimum")
 	}
-	base, err := alloc.NextBatch(ctx, n)
+	base, err := a.local.NextBatch(ctx, n)
 	if err != nil {
 		return 0, errors.Wrap(err, "tso allocate batch")
 	}

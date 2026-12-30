@@ -5,6 +5,7 @@ import (
 	"github.com/bootjp/elastickv/internal/peersession"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
+	"google.golang.org/protobuf/proto"
 )
 
 // TimestampAdmissionPeerMethods reserves the native peer-session lane. Handler
@@ -17,86 +18,68 @@ func TimestampAdmissionPeerMethods(group uint64) []peersession.Method {
 		verifyTwoGroupPrepareMethod(group), proposeTwoGroupTerminalMethod(group), probeTwoGroupPrepareEvidenceMethod(group)}
 }
 
-func probeTwoGroupPrepareEvidenceMethod(group uint64) peersession.Method {
-	return peersession.Method{
-		Name: pb.Internal_ProbeTwoGroupPrepareEvidence_FullMethodName,
-		BoundRequest: func(binding peersession.RequestBinding, value any) (peersession.Message, error) {
-			return boundTwoGroupEvidenceProbe(binding, value, group)
-		},
-		Reply: twoGroupEvidenceProbeReply,
-	}
-}
-
-func boundTwoGroupEvidenceProbe(binding peersession.RequestBinding, value any, group uint64) (peersession.Message, error) {
-	request, ok := value.(*pb.ProbeTwoGroupPrepareEvidenceRequest)
-	if !ok || !bootstrapExactProto(request) || binding.Group != group || request.GetVersion() != kv.TwoGroupPrepareEvidenceProbeVersion {
-		return peersession.Message{}, peersession.ErrFormat
-	}
-	return bootstrapControlMessage(binding), nil
-}
-
-func twoGroupEvidenceProbeReply(request peersession.Message, value any) (peersession.Message, error) {
-	response, ok := value.(*pb.ProbeTwoGroupPrepareEvidenceResponse)
-	if !ok || !bootstrapExactProto(response) || response.GetVersion() != kv.TwoGroupPrepareEvidenceProbeVersion ||
-		response.GetGroupId() != request.Group || response.GetAppliedIndex() == 0 || response.GetLeaderTerm() == 0 {
-		return peersession.Message{}, peersession.ErrFormat
-	}
-	return bootstrapControlReply(request), nil
-}
-
-func verifyTwoGroupPrepareMethod(group uint64) peersession.Method {
-	return twoGroupControlMethod(group, pb.Internal_VerifyTwoGroupPrepare_FullMethodName,
-		func(value any) (*pb.TwoGroupPrepareManifest, bool) {
-			request, ok := value.(*pb.VerifyTwoGroupPrepareRequest)
-			return request.GetManifest(), ok && bootstrapExactProto(request)
-		}, func(value any) bool {
-			response, ok := value.(*pb.VerifyTwoGroupPrepareResponse)
-			return ok && bootstrapExactProto(response) && response.GetAppliedIndex() != 0 && response.GetLeaderTerm() != 0
-		})
-}
-
-func proposeTwoGroupTerminalMethod(group uint64) peersession.Method {
-	return twoGroupControlMethod(group, pb.Internal_ProposeTwoGroupTerminal_FullMethodName,
-		func(value any) (*pb.TwoGroupPrepareManifest, bool) {
-			request, ok := value.(*pb.ProposeTwoGroupTerminalRequest)
-			return request.GetManifest(), ok && bootstrapExactProto(request) &&
-				(request.GetDecision() == pb.Phase_COMMIT || request.GetDecision() == pb.Phase_ABORT)
-		}, func(value any) bool {
-			response, ok := value.(*pb.ProposeTwoGroupTerminalResponse)
-			return ok && bootstrapExactProto(response) && response.GetCommitIndex() != 0 && response.GetLeaderTerm() != 0
-		})
-}
-
-func proposeTwoGroupPrepareMethod(group uint64) peersession.Method {
-	return twoGroupControlMethod(group, pb.Internal_ProposeTwoGroupPrepare_FullMethodName,
-		func(value any) (*pb.TwoGroupPrepareManifest, bool) {
-			request, ok := value.(*pb.ProposeTwoGroupPrepareRequest)
-			return request.GetManifest(), ok && bootstrapExactProto(request)
-		}, func(value any) bool {
-			response, ok := value.(*pb.ProposeTwoGroupPrepareResponse)
-			return ok && bootstrapExactProto(response) && response.GetCommitIndex() != 0 && response.GetLeaderTerm() != 0
-		})
-}
-
-func twoGroupControlMethod(group uint64, name string,
-	requestManifest func(any) (*pb.TwoGroupPrepareManifest, bool), validReply func(any) bool) peersession.Method {
+// Check the session payload before the method-specific fields. Keep the
+// original request available to replies that must match its group.
+func timestampPeerMethod[Request, Reply proto.Message](group uint64, name string,
+	validRequest func(Request) bool, validReply func(peersession.Message, Reply) bool,
+) peersession.Method {
 	return peersession.Method{
 		Name: name,
 		BoundRequest: func(binding peersession.RequestBinding, value any) (peersession.Message, error) {
-			manifest, ok := requestManifest(value)
-			if !ok || binding.Group != group || !kv.ValidTwoGroupPrepareManifest(manifest) ||
-				!twoGroupManifestContainsGroup(manifest, group) {
+			req, ok := value.(Request)
+			if !ok || !bootstrapExactProto(req) || binding.Group != group || !validRequest(req) {
 				return peersession.Message{}, peersession.ErrFormat
 			}
 			return bootstrapControlMessage(binding), nil
 		},
 		Reply: func(request peersession.Message, value any) (peersession.Message, error) {
-			if !validReply(value) {
+			reply, ok := value.(Reply)
+			if !ok || !bootstrapExactProto(reply) || !validReply(request, reply) {
 				return peersession.Message{}, peersession.ErrFormat
 			}
 			return bootstrapControlReply(request), nil
 		},
 	}
+}
+
+func probeTwoGroupPrepareEvidenceMethod(group uint64) peersession.Method {
+	return timestampPeerMethod(group, pb.Internal_ProbeTwoGroupPrepareEvidence_FullMethodName,
+		func(req *pb.ProbeTwoGroupPrepareEvidenceRequest) bool {
+			return req.GetVersion() == kv.TwoGroupPrepareEvidenceProbeVersion
+		}, func(request peersession.Message, r *pb.ProbeTwoGroupPrepareEvidenceResponse) bool {
+			return r.GetVersion() == kv.TwoGroupPrepareEvidenceProbeVersion &&
+				r.GetGroupId() == request.Group && r.GetAppliedIndex() != 0 && r.GetLeaderTerm() != 0
+		})
+}
+
+func verifyTwoGroupPrepareMethod(group uint64) peersession.Method {
+	return timestampPeerMethod(group, pb.Internal_VerifyTwoGroupPrepare_FullMethodName,
+		func(req *pb.VerifyTwoGroupPrepareRequest) bool { return validPeerManifest(req.GetManifest(), group) },
+		func(_ peersession.Message, r *pb.VerifyTwoGroupPrepareResponse) bool {
+			return r.GetAppliedIndex() != 0 && r.GetLeaderTerm() != 0
+		})
+}
+
+func proposeTwoGroupTerminalMethod(group uint64) peersession.Method {
+	return timestampPeerMethod(group, pb.Internal_ProposeTwoGroupTerminal_FullMethodName,
+		func(req *pb.ProposeTwoGroupTerminalRequest) bool {
+			return (req.GetDecision() == pb.Phase_COMMIT || req.GetDecision() == pb.Phase_ABORT) &&
+				validPeerManifest(req.GetManifest(), group)
+		}, func(_ peersession.Message, r *pb.ProposeTwoGroupTerminalResponse) bool {
+			return r.GetCommitIndex() != 0 && r.GetLeaderTerm() != 0
+		})
+}
+
+func proposeTwoGroupPrepareMethod(group uint64) peersession.Method {
+	return timestampPeerMethod(group, pb.Internal_ProposeTwoGroupPrepare_FullMethodName,
+		func(req *pb.ProposeTwoGroupPrepareRequest) bool { return validPeerManifest(req.GetManifest(), group) },
+		func(_ peersession.Message, r *pb.ProposeTwoGroupPrepareResponse) bool {
+			return r.GetCommitIndex() != 0 && r.GetLeaderTerm() != 0
+		})
+}
+
+func validPeerManifest(manifest *pb.TwoGroupPrepareManifest, group uint64) bool {
+	return kv.ValidTwoGroupPrepareManifest(manifest) && twoGroupManifestContainsGroup(manifest, group)
 }
 
 func twoGroupManifestContainsGroup(manifest *pb.TwoGroupPrepareManifest, group uint64) bool {
@@ -109,30 +92,14 @@ func twoGroupManifestContainsGroup(manifest *pb.TwoGroupPrepareManifest, group u
 }
 
 func issueBoundTimestampMethod(group uint64) peersession.Method {
-	return peersession.Method{
-		Name: pb.Internal_IssueBoundTimestamp_FullMethodName,
-		BoundRequest: func(binding peersession.RequestBinding, value any) (peersession.Message, error) {
-			request, ok := value.(*pb.IssueBoundTimestampRequest)
-			if !ok || !bootstrapExactProto(request) || binding.Group != group ||
-				request.GetPhysicalBandProtocolVersion() != kv.TSOPhysicalBandProtocolVersion {
-				return peersession.Message{}, peersession.ErrFormat
-			}
-			return bootstrapControlMessage(binding), nil
-		},
-		Reply: issueBoundTimestampReply,
-	}
+	return timestampPeerMethod(group, pb.Internal_IssueBoundTimestamp_FullMethodName,
+		func(req *pb.IssueBoundTimestampRequest) bool {
+			return req.GetPhysicalBandProtocolVersion() == kv.TSOPhysicalBandProtocolVersion
+		}, validIssueBoundTimestampResponse)
 }
 
-func issueBoundTimestampReply(request peersession.Message, value any) (peersession.Message, error) {
-	response, ok := value.(*pb.IssueBoundTimestampResponse)
-	if !ok || !validIssueBoundTimestampResponse(response) {
-		return peersession.Message{}, peersession.ErrFormat
-	}
-	return bootstrapControlReply(request), nil
-}
-
-func validIssueBoundTimestampResponse(response *pb.IssueBoundTimestampResponse) bool {
-	if !bootstrapExactProto(response) || response.GetTimestamp() == 0 ||
+func validIssueBoundTimestampResponse(_ peersession.Message, response *pb.IssueBoundTimestampResponse) bool {
+	if response.GetTimestamp() == 0 ||
 		response.GetPhysicalBandProtocolVersion() != kv.TSOPhysicalBandProtocolVersion ||
 		response.GetCommittedBandEnd() < response.GetTimestamp() ||
 		response.GetCommittedBandEnd()>>16 != response.GetTimestamp()>>16 {
@@ -144,30 +111,14 @@ func validIssueBoundTimestampResponse(response *pb.IssueBoundTimestampResponse) 
 }
 
 func lookupTimestampBindingMethod(group uint64) peersession.Method {
-	return peersession.Method{
-		Name: pb.Internal_LookupTimestampBinding_FullMethodName,
-		BoundRequest: func(binding peersession.RequestBinding, value any) (peersession.Message, error) {
-			request, ok := value.(*pb.LookupTimestampBindingRequest)
-			if !ok || !bootstrapExactProto(request) || binding.Group != group || len(request.GetOperationId()) != 16 ||
-				request.GetHomeAdmissionVersion() > kv.TwoGroupHomeDecisionLookupVersion {
-				return peersession.Message{}, peersession.ErrFormat
-			}
-			return bootstrapControlMessage(binding), nil
-		},
-		Reply: lookupTimestampBindingReply,
-	}
+	return timestampPeerMethod(group, pb.Internal_LookupTimestampBinding_FullMethodName,
+		func(req *pb.LookupTimestampBindingRequest) bool {
+			return len(req.GetOperationId()) == 16 && req.GetHomeAdmissionVersion() <= kv.TwoGroupHomeDecisionLookupVersion
+		}, validLookupTimestampBindingResponse)
 }
 
-func lookupTimestampBindingReply(request peersession.Message, value any) (peersession.Message, error) {
-	response, ok := value.(*pb.LookupTimestampBindingResponse)
-	if !ok || !validLookupTimestampBindingResponse(response) {
-		return peersession.Message{}, peersession.ErrFormat
-	}
-	return bootstrapControlReply(request), nil
-}
-
-func validLookupTimestampBindingResponse(response *pb.LookupTimestampBindingResponse) bool {
-	if !bootstrapExactProto(response) || !validLookupTimestampBindingVersion(response) {
+func validLookupTimestampBindingResponse(_ peersession.Message, response *pb.LookupTimestampBindingResponse) bool {
+	if !validLookupTimestampBindingVersion(response) {
 		return false
 	}
 	if response.GetFound() {

@@ -16,12 +16,13 @@ import (
 	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/kv/migrationwire"
+	"github.com/bootjp/elastickv/monitoring"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 	"golang.org/x/sync/errgroup"
 )
 
-func newRaftFactory(engineType noderuntime.RaftEngineType, coldStartObs raftengine.ColdStartObserver) (raftengine.Factory, error) {
+func newRaftFactory(engineType noderuntime.RaftEngineType, registry *monitoring.Registry) (raftengine.Factory, error) {
 	switch engineType {
 	case noderuntime.RaftEngineEtcd:
 		return etcdraftengine.NewFactory(etcdraftengine.FactoryConfig{
@@ -34,7 +35,8 @@ func newRaftFactory(engineType noderuntime.RaftEngineType, coldStartObs raftengi
 			ElectionTick:      durationToTicks(electionTimeout, etcdTickInterval, etcdElectionMinTicks),
 			MaxSizePerMsg:     etcdMaxSizePerMsg,
 			MaxInflightMsg:    etcdMaxInflightMsg,
-			ColdStartObserver: coldStartObs,
+			ColdStartObserver: registry.ColdStartObserver(),
+			PhaseObservers:    registry.RaftPhases(),
 		}), nil
 	default:
 		return nil, errors.Wrapf(noderuntime.ErrUnsupportedRaftEngine, "%q", engineType)

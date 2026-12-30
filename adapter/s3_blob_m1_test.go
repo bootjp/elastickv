@@ -110,6 +110,10 @@ func TestS3BlobOffloadFailsPutWithoutTwoDurableCopies(t *testing.T) {
 	refs, err := st.ScanAt(context.Background(), []byte(s3keys.ChunkRefPrefix), prefixScanEnd([]byte(s3keys.ChunkRefPrefix)), 10, ^uint64(0))
 	require.NoError(t, err)
 	require.Empty(t, refs)
+	prefix := s3keys.ChunkBlobPinScanPrefix(sha256.Sum256([]byte("payload")))
+	pins, err := st.ScanAt(t.Context(), prefix, prefixScanEnd(prefix), 2, ^uint64(0))
+	require.NoError(t, err)
+	require.Len(t, pins, 1, "failed replication must leave protection for the reaper")
 }
 
 func TestS3BlobOffloadStartsLocalAndRemoteWritesConcurrently(t *testing.T) {
@@ -574,12 +578,29 @@ func TestGRPCS3BlobClusterAuthenticatedCapabilityPushAndFetch(t *testing.T) {
 	require.True(t, ok)
 	require.False(t, gcChecker.AllPeersSupportS3BlobGC(context.Background()),
 		"an M1-only peer must not satisfy the M3 GC guard")
+	admin.SetCapability("feature_s3_blob_gc", true)
+	legacyGC := NewGRPCS3BlobCluster("n1", members, "read-only-admin", "peer-secret")
+	t.Cleanup(func() { require.NoError(t, legacyGC.Close()) })
+	oldChecker, ok := legacyGC.(S3BlobGCCapabilityChecker)
+	require.True(t, ok)
+	require.False(t, oldChecker.AllPeersSupportS3BlobGC(t.Context()), "count-only GC cannot protect writes")
 	admin.SetCapability(S3BlobGCCapabilityName, true)
 	gcCluster := NewGRPCS3BlobCluster("n1", members, "read-only-admin", "peer-secret")
 	t.Cleanup(func() { require.NoError(t, gcCluster.Close()) })
 	gcChecker, ok = gcCluster.(S3BlobGCCapabilityChecker)
 	require.True(t, ok)
+	checked, ok := gcCluster.(*grpcS3BlobCluster)
+	require.True(t, ok)
+	now := time.Now()
+	checked.now = func() time.Time { return now }
 	require.True(t, gcChecker.AllPeersSupportS3BlobGC(context.Background()))
+
+	// A cached positive must be rechecked after a peer downgrade.
+	admin.SetCapability(S3BlobGCCapabilityName, false)
+	require.True(t, gcChecker.AllPeersSupportS3BlobGC(t.Context()))
+	now = now.Add(2 * s3BlobCapabilityRefreshInterval)
+	require.False(t, gcChecker.AllPeersSupportS3BlobGC(t.Context()))
+	admin.SetCapability(S3BlobGCCapabilityName, true)
 
 	mixedGroups := staticS3BlobMembership{
 		members: members.members,

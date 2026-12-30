@@ -239,7 +239,7 @@ func ReadPreparedBootstrapActivation(ctx context.Context, metadata store.RaftCon
 }
 
 func (f *kvFSM) readBootstrapReceiptVariant(ctx context.Context, identity raftbootstrap.EntryIdentity, payload []byte) (any, bool, error) {
-	metadata, ok := f.store.(store.RaftControlMetadataStore)
+	metadata, ok := f.raftControlMetadata()
 	if !ok {
 		return nil, false, errors.WithStack(ErrGuardedBootstrapApply)
 	}
@@ -312,7 +312,7 @@ func (f *kvFSM) applyBootstrapActivation(ctx context.Context, identity raftboots
 }
 
 func (f *kvFSM) stageBootstrapActivation(ctx context.Context, identity raftbootstrap.EntryIdentity, command raftbootstrap.ActivationCommand) (raftbootstrap.ActivationReceipt, error) {
-	metadata, ok := f.store.(store.RaftControlMetadataStore)
+	metadata, ok := f.raftControlMetadata()
 	if !ok {
 		return raftbootstrap.ActivationReceipt{}, errors.WithStack(ErrGuardedBootstrapApply)
 	}

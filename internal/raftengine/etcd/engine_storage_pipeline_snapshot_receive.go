@@ -20,6 +20,7 @@ func (e *Engine) attachAuthenticatedStoragePipeline(cfg OpenConfig, snapshot *ra
 	if err != nil {
 		return err
 	}
+	p.observeApply = e.phases.PipelineApply
 	e.storagePipeline = p
 	p.applyCursor = e.applied
 	e.initPipelineSnapshotFiles()

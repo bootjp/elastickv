@@ -331,9 +331,11 @@ type OpenConfig struct {
 	// docs/design/2026_06_02_implemented_idempotent_snapshot_restore.md §9 and
 	// internal/raftengine/cold_start.go for the contract.
 	ColdStartObserver raftengine.ColdStartObserver
+	PhaseObservers    raftengine.PhaseObservers
 }
 
 type Engine struct {
+	phases                    raftengine.PhaseObservers
 	protectedLearnerCandidate ProtectedLearnerCandidate
 
 	baselineStartupGuard     io.Closer
@@ -664,6 +666,7 @@ type proposalResult struct {
 }
 
 type readRequest struct {
+	phaseStart  monoclock.Instant
 	recovery    bool
 	ctx         context.Context
 	id          uint64
@@ -793,6 +796,7 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 		},
 		electionTick:            prepared.cfg.ElectionTick,
 		joinAsLearner:           prepared.cfg.JoinAsLearner,
+		phases:                  prepared.cfg.PhaseObservers,
 		storage:                 prepared.disk.Storage,
 		rawNode:                 rawNode,
 		persist:                 prepared.disk.Persist,
@@ -989,7 +993,7 @@ func (e *Engine) recoverOpenNamespaceConfiguration(prepared preparedOpenState, s
 }
 
 func (e *Engine) hasPostSnapshotProtectedAdd(prepared preparedOpenState) bool {
-	aware, ok := e.fsm.(raftengine.AppliedConfigurationAware)
+	aware, ok := appliedConfigurationObserver(e.fsm)
 	if prepared.cfg.RecoveredAdmission == nil || !ok {
 		return false
 	}
@@ -1125,7 +1129,7 @@ func selectAuthenticatedSnapshotPeers(cfg *OpenConfig, disk *diskState, peers []
 func recoverProtectedOpenSnapshotPeers(cfg *OpenConfig, disk *diskState, peers []Peer,
 	persistedPeers *persistedPeers, persistedPeersOK *bool,
 ) ([]Peer, error) {
-	aware, ok := cfg.StateMachine.(raftengine.AppliedConfigurationAware)
+	aware, ok := appliedConfigurationObserver(cfg.StateMachine)
 	if !ok {
 		return nil, errors.New("protected received configuration lacks an FSM index")
 	}
@@ -1164,6 +1168,9 @@ func configureLearnerWALIdentity(cfg *OpenConfig, receipt mvccWALRecoveryReceipt
 }
 
 func finishOpenPeerState(cfg OpenConfig, disk *diskState, peers []Peer, persistedPeers persistedPeers, persistedPeersOK bool) (uint64, error) {
+	if j := cfg.mvccWALJournal; j != nil {
+		j.observeReadback = cfg.PhaseObservers.WALReadback
+	}
 	if err := bindMVCCWALJournal(disk, cfg.mvccWALJournal); err != nil {
 		return 0, err
 	}
@@ -2103,6 +2110,7 @@ func (e *Engine) submitReadRequest(ctx context.Context, waitApplied, recovery bo
 		return 0, errors.WithStack(errNilEngine)
 	}
 	req := readRequest{
+		phaseStart:  monoclock.Now(),
 		recovery:    recovery,
 		ctx:         ctx,
 		id:          e.nextID(),
@@ -4218,7 +4226,7 @@ func (e *Engine) recordFSMConfiguration(index uint64, state raftpb.ConfState) er
 }
 
 func (e *Engine) AppliedConfigurationIndex() (uint64, bool) {
-	aware, ok := e.fsm.(raftengine.AppliedConfigurationAware)
+	aware, ok := appliedConfigurationObserver(e.fsm)
 	if !ok {
 		return 0, false
 	}
@@ -4860,7 +4868,7 @@ func completeStartupRecovery(persist etcdstorage.Storage, fsm StateMachine, dir 
 	if err := syncStartupRecovery(persist, fsm, dir); err != nil {
 		return err
 	}
-	if native, ok := persist.(*nativeRaftStorage); ok && native.mvccJournal != nil && native.mvccJournal.current.waitingLearner() {
+	if native, ok := nativeStorageFor(persist); ok && native.mvccJournal != nil && native.mvccJournal.current.waitingLearner() {
 		if index != 0 {
 			return errors.New("waiting learner has no verified empty FSM")
 		}
@@ -4935,6 +4943,9 @@ func (e *Engine) resolveReadyReads() {
 		return
 	}
 	for _, req := range e.readyReads(e.applied) {
+		if e.phases.AppliedWait != nil && (req.ctx == nil || req.ctx.Err() == nil) {
+			observeReadPhase(e.phases.AppliedWait, req.phaseStart, monoclock.Now())
+		}
 		if e.storagePipeline != nil {
 			e.storagePipeline.publishVerifiedRead(req)
 			continue
@@ -6675,7 +6686,7 @@ func (e *Engine) persistLocalSnapshotWithContext(ctx context.Context, req snapsh
 		}
 		e.snapshotMu.Lock()
 		defer e.snapshotMu.Unlock()
-		return e.persistLocalSnapshotPayloadLocked(req, payload)
+		return e.persistLocalSnapshotPayloadLocked(req, payload, nil)
 	}
 	e.snapshotMu.Lock()
 	defer e.snapshotMu.Unlock()
@@ -6705,7 +6716,8 @@ func (e *Engine) writeAndPublishLocalSnapshot(ctx context.Context, req snapshotR
 		snapshot = limited
 		slog.Info("etcd raft catch-up snapshot started", "group_id", e.groupID, "node_id", e.nodeID, "index", req.index)
 	}
-	crc32c, writeErr := writeFSMSnapshotFile(snapshot, e.fsmSnapDir, req.index)
+	capture := restartCapture{Snapshot: snapshot}
+	crc32c, writeErr := writeFSMSnapshotFile(&capture, e.fsmSnapDir, req.index)
 	if closeErr := snapshot.Close(); closeErr != nil {
 		return errors.Join(writeErr, errors.WithStack(closeErr))
 	}
@@ -6716,7 +6728,7 @@ func (e *Engine) writeAndPublishLocalSnapshot(ctx context.Context, req snapshotR
 		return writeErr
 	}
 	token := encodeSnapshotToken(req.index, crc32c)
-	if err := e.persistLocalSnapshotPayloadLocked(req, token); err != nil {
+	if err := e.persistLocalSnapshotPayloadLocked(req, token, &capture); err != nil {
 		return err
 	}
 	if limited != nil {
@@ -6733,10 +6745,10 @@ func (e *Engine) persistLocalSnapshotPayload(index uint64, payload []byte) error
 	e.snapshotMu.Lock()
 	defer e.snapshotMu.Unlock()
 
-	return e.persistLocalSnapshotPayloadLocked(snapshotRequest{index: index}, payload)
+	return e.persistLocalSnapshotPayloadLocked(snapshotRequest{index: index}, payload, nil)
 }
 
-func (e *Engine) persistLocalSnapshotPayloadLocked(req snapshotRequest, payload []byte) error {
+func (e *Engine) persistLocalSnapshotPayloadLocked(req snapshotRequest, payload []byte, capture *restartCapture) error {
 	index := req.index
 	current, err := e.storage.Snapshot()
 	if err != nil {
@@ -6758,6 +6770,9 @@ func (e *Engine) persistLocalSnapshotPayloadLocked(req snapshotRequest, payload 
 		snapshot.Metadata.ConfState = req.confState
 	}
 	snapshot.Metadata.ProtoReflect().SetUnknown(req.addressUpdates)
+	if capture != nil {
+		capture.publish(e.fsmSnapDir, e.groupID, &snapshot)
+	}
 	_, err = persistCapturedLocalSnapshot(e.persist, snapshot, func(snapshot *raftpb.Snapshot) error {
 		e.snapshotRosterMu.Lock()
 		defer e.snapshotRosterMu.Unlock()

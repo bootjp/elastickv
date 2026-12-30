@@ -77,7 +77,7 @@ func (f *kvFSM) PreflightMVCCLearnerCompletion(ctx context.Context, proof raften
 	if err := f.VerifyMVCCLearnerCompletion(ctx, proof); err != nil {
 		return err
 	}
-	metadata, ok := f.learnerMetadata()
+	metadata, ok := f.raftControlMetadata()
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}

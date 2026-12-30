@@ -28,8 +28,8 @@ func StageV4TargetMigrationDecision(ctx context.Context, st RaftControlMetadataS
 func stageV4ParticipantMigrationDecision(ctx context.Context, st RaftControlMetadataStore, raw []byte,
 	state MigrationOwnershipState, role MigrationOwnershipRole,
 ) error {
-	scope, ok := v4IndexedScope(ctx, st).(*raftEntryScope)
-	if !ok {
+	scope := v4IndexedScope(ctx, st).pebble
+	if scope == nil {
 		return ErrRaftControlScopeRequired
 	}
 	state.AppliedIndex = scope.appliedIndex

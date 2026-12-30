@@ -154,3 +154,32 @@ func TestRecordMigrationWriteTracksEmptyDelPrefix(t *testing.T) {
 	require.Len(t, states, 1)
 	require.Equal(t, uint64(50), states[0].MinAdmittedTS)
 }
+
+func TestMigrationReadinessUsesCurrentStore(t *testing.T) {
+	t.Parallel()
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	ctx := t.Context()
+	f := &kvFSM{store: struct{ store.MVCCStore }{st}}
+	require.NoError(t, f.verifySourceWriteFenceForRouteRange(ctx, nil, nil))
+	require.ErrorIs(t, f.requireOnlineSourceWriteFence(ctx, 7), store.ErrNotSupported)
+	require.ErrorIs(t, f.verifyLegacyMigrationMetadataClear(ctx, 7), store.ErrNotSupported)
+
+	// A readable store may still lack both control metadata and a writer.
+	f.store = &readinessReadFailureStore{MVCCStore: st, err: context.Canceled}
+	require.ErrorIs(t, f.verifySourceWriteFenceForRouteRange(ctx, nil, nil), context.Canceled)
+	require.ErrorIs(t, f.requireOnlineSourceWriteFence(ctx, 7), context.Canceled)
+	active, err := f.hasActiveOnlineMigration(ctx)
+	require.NoError(t, err)
+	require.False(t, active)
+	_, _, ok := f.migrationReadinessStore()
+	require.False(t, ok)
+
+	f.store = st
+	reader, writer, ok := f.migrationReadinessStore()
+	require.True(t, ok)
+	require.Same(t, st, reader)
+	require.Same(t, st, writer)
+	require.NoError(t, f.verifySourceWriteFenceForRouteRange(ctx, nil, nil))
+	require.ErrorIs(t, f.requireOnlineSourceWriteFence(ctx, 7), store.ErrOnlineMigrationIdentity)
+}

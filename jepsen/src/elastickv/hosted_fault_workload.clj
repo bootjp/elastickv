@@ -7,6 +7,7 @@
             [elastickv.dynamodb-workload :as dynamodb]
             [elastickv.filesystem-workload :as filesystem]
             [elastickv.grpc-workload :as grpc]
+            [elastickv.recovery-witness :as recovery]
             [elastickv.redis-workload :as redis]
             [elastickv.s3-workload :as s3]
             [elastickv.sqs-workload :as sqs]
@@ -126,7 +127,7 @@
     (if repeat? (cycle round) round)))
 
 (defn evidence-checker
-  "Reject missing injections, failed healing, or unobserved recovery reads."
+  "Require completed faults, healing and recovery reads consistent with acknowledgements."
   ([nodes fault key-count] (evidence-checker nodes fault key-count 1))
   ([nodes fault key-count min-cycles] (evidence-checker nodes fault key-count min-cycles :redis))
   ([nodes fault key-count min-cycles adapter]
@@ -169,11 +170,14 @@
             observed (set (for [op finals
                                 k (recovery-keys adapter op)]
                             [(:node op) k]))
+            ;; Even a completion without its invocation can establish
+            ;; that an acknowledged key needs a recovery observation.
+            key-events (if (#{:redis :grpc-raw} adapter) #{:invoke :ok} #{:invoke})
             keys (if (queue-adapter? adapter)
                    #{:queue}
                    (into (set (range key-count))
                          (mapcat #(operation-keys adapter %)
-                                 (filter #(and (= :invoke (:type %)) (not (:final %))
+                                 (filter #(and (key-events (:type %)) (not (:final %))
                                                (not= :nemesis (:process %))) history))))
             missing-reads (for [node nodes k (sort keys)
                                 :when (not (observed [node k]))] [node k])
@@ -184,16 +188,22 @@
                                    (= :write (:f %))
                                    (and (= :txn (:f %))
                                         (some (fn [[f]] (= :append f)) (:value %)))))
-                           (remove #(= :nemesis (:process %)) history))]
-        {:valid? (boolean (and healed-at (empty? missing-faults)
-                              (empty? missing-reads) (seq writes)))
-         :missing-faults (vec missing-faults)
-         :missing-final-reads (vec missing-reads)
-         :recovery-completed? (some? healed-at)
-         :completed-fault-cycles cycles
-         :minimum-fault-cycles min-cycles
-         :adapter adapter
-         :successful-writes (count writes)})))))
+                           (remove #(= :nemesis (:process %)) history))
+            witness (case adapter
+                      :redis (recovery/check-appends writes finals)
+                      :grpc-raw (recovery/check-registers history finals)
+                      nil)]
+        (cond-> {:valid? (boolean (and healed-at (empty? missing-faults)
+                                       (empty? missing-reads) (seq writes)
+                                       (zero? (:disagreements witness 0))))
+                 :missing-faults (vec missing-faults)
+                 :missing-final-reads (vec missing-reads)
+                 :recovery-completed? (some? healed-at)
+                 :completed-fault-cycles cycles
+                 :minimum-fault-cycles min-cycles
+                 :adapter adapter
+                 :successful-writes (count writes)}
+          witness (assoc :recovery-witness witness)))))))
 
 (defn hosted-fault-test [opts]
   (when (contains? opts :filesystem-strict)
@@ -236,7 +246,9 @@
                              db-port (assoc db-port port)
                              (:s3-offload opts) (assoc :s3-offload true
                                                        :server-env {"ELASTICKV_S3_BLOB_OFFLOAD" "true"})
-                             (= adapter :redis) (update :server-env assoc "ELASTICKV_LIST_TRACE" "1")
+                             (= adapter :redis) (update :server-env assoc
+                                                        "ELASTICKV_LIST_TRACE" "1"
+                                                        "ELASTICKV_JEPSEN_LIST_FINGERPRINTS" "1")
                              (= adapter :grpc-raw) (update :server-env assoc "ELASTICKV_RAW_TRACE" "1")
                              mount-dir (assoc :filesystem-mount mount-dir)))
           workload (workload (assoc opts :key-count key-count :sqs-region "us-east-1"
