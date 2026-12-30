@@ -101,3 +101,29 @@ func TestDynamoItemReceiptGeneration(t *testing.T) {
 		require.Equal(t, append(id[:16:16], digest[:]...), raw)
 	}
 }
+
+func TestDynamoItemRetryAfterUnappliedAttempt(t *testing.T) {
+	f := dynamoReceiptFixture(t)
+	activateItemTestFSM(t, f)
+	key := []byte(DynamoItemPrefix + "table|1|a")
+	ctx := t.Context()
+	// The first dispatch at 30 never reached apply.
+	for _, cut := range []struct{ commit, previous uint64 }{{50, 30}, {60, 50}} {
+		req := itemReceiptRequest(key, 21, cut.commit, cut.previous, "after")
+		require.NoError(t, applyItemAttempt(t, f, req))
+		meta, err := DecodeTxnMeta(req.Mutations[0].Value)
+		require.NoError(t, err)
+		v, err := f.store.GetAt(ctx, key, 50)
+		require.NoError(t, err)
+		require.Equal(t, "after", string(v))
+		match, err := txnReceiptAtKey(ctx, f.store, meta.AttemptID, 50, meta.attemptReceiptKey())
+		require.NoError(t, err)
+		require.True(t, match)
+		for _, k := range [][]byte{key, meta.attemptReceiptKey()} {
+			ts, ok, err := f.store.LatestCommitTS(ctx, k)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, uint64(50), ts)
+		}
+	}
+}
