@@ -126,10 +126,9 @@ func (s *SQSServer) sendMessageBatchCore(ctx context.Context, queueName string, 
 
 // sendMessageBatchWithRetry pre-validates every entry, splits them into
 // "will-attempt" and "rejected before storage", and runs one OCC
-// transaction over the will-attempt set. On ErrWriteConflict the whole
-// transaction (and the validation pass that fed it, since the OCC
-// snapshot is shared) is retried — that way a concurrent DeleteQueue
-// or PurgeQueue is observed before we re-commit.
+// transaction over the accepted entries. With receipts enabled only a
+// definitive rejection allows another validation pass. An ambiguous
+// conflict must keep the results of the original snapshot.
 func (s *SQSServer) sendMessageBatchWithRetry(
 	ctx context.Context,
 	queueName string,
@@ -166,7 +165,8 @@ func (s *SQSServer) sendMessageBatchWithRetry(
 
 // trySendMessageBatchOnce runs one snapshot read + per-entry validate +
 // dispatch pass. retry=true means OCC saw a write conflict and the
-// caller should re-run; retry=false means we have a final response.
+// caller should re-run. A confirmed prior apply returns its original
+// per-entry results here, without another write.
 //
 // FIFO queues take a slow per-entry path because the dedup record and
 // per-queue sequence counter both have to be inspected and mutated
@@ -181,6 +181,7 @@ func (s *SQSServer) trySendMessageBatchOnce(
 	entries []sqsSendMessageBatchEntryInput,
 	identities []sqsSendIdentity,
 ) ([]sqsSendMessageBatchResultEntry, []sqsBatchResultErrorEntry, bool, error) {
+	route := s.batchRouteVersion()
 	readTimestamp, err := s.beginTxnReadTimestamp(ctx, "sqs send message batch: begin read timestamp")
 	if err != nil {
 		return nil, nil, false, errors.WithStack(err)
@@ -196,7 +197,7 @@ func (s *SQSServer) trySendMessageBatchOnce(
 	if meta.IsFIFO {
 		return s.sendBatchFifoEntries(ctx, queueName, meta, entries)
 	}
-	return s.sendBatchStandardOnce(ctx, queueName, meta, entries, identities, readTimestamp)
+	return s.sendBatchStandardOnce(ctx, queueName, meta, entries, identities, readTimestamp, route)
 }
 
 // sendBatchStandardOnce is the original single-OCC fast path for
@@ -209,8 +210,10 @@ func (s *SQSServer) sendBatchStandardOnce(
 	entries []sqsSendMessageBatchEntryInput,
 	identities []sqsSendIdentity,
 	readTimestamp kv.ReadTimestamp,
+	route uint64,
 ) ([]sqsSendMessageBatchResultEntry, []sqsBatchResultErrorEntry, bool, error) {
 	readTS := readTimestamp.Timestamp()
+	readKeys := [][]byte{sqsQueueMetaKey(queueName), sqsQueueGenKey(queueName)}
 	successful := make([]sqsSendMessageBatchResultEntry, 0, len(entries))
 	failed := make([]sqsBatchResultErrorEntry, 0)
 	// Each entry produces three OCC ops: data, vis, byage. Pre-sizing
@@ -235,6 +238,9 @@ func (s *SQSServer) sendBatchStandardOnce(
 		// keys — byte-identical to the pre-PR-5b output.
 		const partition uint32 = 0
 		dataKey := sqsMsgDataKeyDispatch(meta, queueName, partition, meta.Generation, rec.MessageID)
+		if s.onePhaseTxnDedup {
+			readKeys = append(readKeys, dataKey)
+		}
 		visKey := sqsMsgVisKeyDispatch(meta, queueName, partition, meta.Generation, rec.AvailableAtMillis, rec.MessageID)
 		byAgeKey := sqsMsgByAgeKeyDispatch(meta, queueName, partition, meta.Generation, rec.SendTimestampMillis, rec.MessageID)
 		elems = append(elems,
@@ -256,15 +262,12 @@ func (s *SQSServer) sendBatchStandardOnce(
 	req := &kv.OperationGroup[kv.OP]{
 		IsTxn:    true,
 		StartTS:  readTS,
-		ReadKeys: [][]byte{sqsQueueMetaKey(queueName), sqsQueueGenKey(queueName)},
+		ReadKeys: readKeys,
 		Elems:    elems,
 	}
-	dispatchCtx := readTimestamp.WithDispatchVoucher(ctx)
-	if err := s.dispatchSQSMutation(dispatchCtx, req); err != nil {
-		if isRetryableTransactWriteError(err) {
-			return nil, nil, true, nil
-		}
-		return nil, nil, false, errors.WithStack(err)
+	retry, err := s.dispatchStandardBatch(readTimestamp.WithDispatchVoucher(ctx), req, route)
+	if retry || err != nil {
+		return nil, nil, retry, errors.WithStack(err)
 	}
 	return successful, failed, false, nil
 }
