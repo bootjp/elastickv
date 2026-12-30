@@ -1015,10 +1015,49 @@ func validateItemMigrationLocations(
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(canonicalTarget, targetKey) || !bytes.Equal(canonicalSource, source.key) {
+	sourceMatches := bytes.Equal(canonicalSource, source.key)
+	if !sourceMatches && !source.schema.usesOrderedKeyEncoding() {
+		sourceMatches = matchesLegacyMigrationKey(source.schema, source.key, item)
+	}
+	if !bytes.Equal(canonicalTarget, targetKey) || !sourceMatches {
 		return errors.New("DynamoDB migration locations must refer to the same item")
 	}
 	return nil
+}
+
+// Legacy keys preserve numeric spelling even when the item payload is
+// updated with an equivalent number. Check both typed key components.
+func matchesLegacyMigrationKey(schema *dynamoTableSchema, key []byte, item map[string]attributeValue) bool {
+	prefix := dynamoItemPrefixForTable(schema.TableName, schema.Generation)
+	suffix, ok := bytes.CutPrefix(key, prefix)
+	if !ok {
+		return false
+	}
+	hash, sortKey, ok := strings.Cut(string(suffix), "|")
+	if !ok || !matchesLegacyMigrationSegment(hash, item[schema.PrimaryKey.HashKey]) {
+		return false
+	}
+	if schema.PrimaryKey.RangeKey == "" {
+		return sortKey == ""
+	}
+	return matchesLegacyMigrationSegment(sortKey, item[schema.PrimaryKey.RangeKey])
+}
+
+func matchesLegacyMigrationSegment(segment string, expected attributeValue) bool {
+	raw, err := decodeDynamoSegment(segment)
+	if err != nil || encodeDynamoSegment(raw) != segment {
+		return false
+	}
+	if expected.N == nil {
+		text, err := attributeValueAsKey(expected)
+		return err == nil && raw == text
+	}
+	got, err := encodeNumericKeyBytes(raw)
+	if err != nil {
+		return false
+	}
+	want, err := encodeNumericKeyBytes(expected.numberValue())
+	return err == nil && bytes.Equal(got, want)
 }
 
 func itemStorageKeys(current *dynamoItemLocation) ([][]byte, error) {

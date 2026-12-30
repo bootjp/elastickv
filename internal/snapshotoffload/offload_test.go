@@ -104,6 +104,12 @@ func TestPhysicalSnapshotPreservesDynamoReceiptFence(t *testing.T) {
 	require.Equal(t, first.ManifestKey, enrolled.ManifestKey)
 	require.Equal(t, first.Payload, enrolled.Payload)
 
+	tso := *enrolled
+	tso.GroupID = 0
+	require.ErrorIs(t, validateManifest(tso), ErrInvalidOptions)
+	tso.DynamoReceipts = false
+	require.NoError(t, validateManifest(tso))
+
 	unfenced := seedPhysicalSnapshot(t, t.TempDir(), []byte("EKVTHLC1receipt-fence-fixture"), 17, 4, singlePeer())
 	opts.DataDir = unfenced
 	reused, err := PublishPersistedSnapshot(ctx, opts)
