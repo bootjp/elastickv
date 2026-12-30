@@ -1061,10 +1061,14 @@ func waitV4HistoryFences(parent context.Context, rt *clusterbootstrap.GroupRunti
 	deadline, _ := ctx.Deadline()
 	var last error
 	for ctx.Err() == nil && time.Now().Before(deadline) {
+		// A fatal error can close the arbiter during backoff without
+		// canceling the parent. Do not replace the last failed proposal
+		// with a new admission error when no retry can run.
+		if _, closed := rt.BootstrapDomain.Admission.RotationStatus(); closed != nil {
+			break
+		}
 		last = enableV4HistoryFences(ctx, rt)
-		if last == nil || !errors.IsAny(last, raftadmission.ErrClosed, raftadmission.ErrStale, raftengine.ErrStaleAdmissionTerm,
-			raftengine.ErrLeadershipLost, raftengine.ErrNotLeader, raftengine.ErrLeadershipTransferInProgress,
-			raftengine.ErrVersionCASUnavailable) {
+		if !retryableV4HistoryFailure(last) {
 			break
 		}
 		// Begin also reports ErrClosed while a catalog is still loading.
@@ -1087,6 +1091,12 @@ func waitV4HistoryFences(parent context.Context, rt *clusterbootstrap.GroupRunti
 	// during backoff or alongside a non-retryable cancellation.
 	_, closed := rt.BootstrapDomain.Admission.RotationStatus()
 	return errors.Join(ended, last, closed)
+}
+
+func retryableV4HistoryFailure(err error) bool {
+	return errors.IsAny(err, raftadmission.ErrClosed, raftadmission.ErrStale, raftengine.ErrStaleAdmissionTerm,
+		raftengine.ErrLeadershipLost, raftengine.ErrNotLeader, raftengine.ErrLeadershipTransferInProgress,
+		raftengine.ErrVersionCASUnavailable)
 }
 
 func enableV4HistoryFences(ctx context.Context, rt *clusterbootstrap.GroupRuntime) error {
