@@ -58,7 +58,7 @@ func InspectOfflineMVCCWAL(ctx context.Context, dir string, owner io.Closer, cla
 	if err := checkInventorySnapshotFiles(dir); err != nil {
 		return nil, err
 	}
-	image, err := readActiveMVCCWAL(filepath.Join(dir, walDirName), "")
+	image, err := readInventoryWAL(filepath.Join(dir, walDirName))
 	if err != nil {
 		return nil, err
 	}
@@ -73,6 +73,9 @@ func InspectOfflineMVCCWAL(ctx context.Context, dir string, owner io.Closer, cla
 func inspectInventoryGeneration(ctx context.Context, dir string, image *baselineWALImage, classify func(io.Reader, uint64) (string, error)) (*OfflineMVCCWAL, error) {
 	snapshot, err := selectInventorySnapshot(dir, image)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateInventorySegmentStart(image, snapshot); err != nil {
 		return nil, err
 	}
 	format := "none"
@@ -170,6 +173,11 @@ func checkInventorySnapshotFiles(dir string) error {
 			return errors.WithStack(err)
 		}
 		for _, entry := range entries {
+			// A completed restart cache is optional. Inventory still reads
+			// the full snapshot and never relies on this digest.
+			if folder == fsmSnapDirName && entry.Name() == restartHeaderFile && entry.Type().IsRegular() {
+				continue
+			}
 			if pendingInventorySnapshot(folder, entry.Name()) {
 				return ErrOfflineMVCCSnapshotPending
 			}

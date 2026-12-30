@@ -236,3 +236,45 @@ func TestMVCCInventoryPendingReclamations(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 2, result.History.PendingReclamations)
 }
+
+func TestMVCCInventoryConfiguration(t *testing.T) {
+	legacy, err := EncodeMigrationNamespaceConfiguration(MigrationNamespaceConfiguration{Index: 2})
+	require.NoError(t, err)
+	current, err := EncodeMigrationNamespaceConfiguration(MigrationNamespaceConfiguration{
+		Index: 4, Version: MigrationNamespaceVersion, ActivatedAt: 3, Members: []uint64{7},
+	})
+	require.NoError(t, err)
+	row := func(value []byte) []byte { return encodeValue(value, false, 0, encStateCleartext) }
+	for _, tc := range []struct {
+		name          string
+		versions      [][]byte
+		applied, want uint64
+		invalid       bool
+	}{
+		{"absent", nil, 4, 0, false},
+		{"legacy", [][]byte{row(legacy)}, 4, 2, false},
+		{"namespace", [][]byte{row(legacy), row(current)}, 4, 4, false},
+		{"malformed head", [][]byte{row(legacy), row([]byte{1})}, 4, 0, true},
+		{"malformed namespace", [][]byte{row(current[:len(current)-1])}, 4, 0, true},
+		{"ahead of applied", [][]byte{row(current)}, 3, 0, true},
+		{"deleted", [][]byte{row(legacy), encodeValue(nil, true, 0, encStateCleartext)}, 4, 0, true},
+		{"expiring", [][]byte{encodeValue(legacy, false, 10, encStateCleartext)}, 4, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+			for i, v := range tc.versions {
+				key := st.keys.point(MigrationConfigurationIndexKey(), uint64(i+1))
+				require.NoError(t, st.db.Set(key, v, pebble.Sync))
+			}
+			require.NoError(t, st.SetDurableAppliedIndex(tc.applied))
+			got, err := InspectOfflineMVCC(t.Context(), st.dir, st.db, 4)
+			if tc.invalid {
+				require.Error(t, err)
+				require.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got.ConfigurationIndex)
+		})
+	}
+}

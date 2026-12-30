@@ -77,13 +77,25 @@ func readBaselineWALPayloads(dir string, keep bool) (*baselineWALImage, error) {
 }
 
 func readBaselineWALInspected(dir string, keep bool, inspect func(*raftpb.Entry) error) (*baselineWALImage, error) {
-	names, err := baselineWALNames(dir)
-	if err != nil {
-		return nil, err
-	}
 	image := newBaselineWALImage()
 	image.keepPayloads = keep
 	image.inspectEntry = inspect
+	if err := readBaselineSegments(dir, image); err != nil {
+		return nil, err
+	}
+	var err error
+	image.fileDigest, err = baselineTreeDigest(context.Background(), dir, "")
+	if err != nil {
+		return nil, err
+	}
+	return image, nil
+}
+
+func readBaselineSegments(dir string, image *baselineWALImage) error {
+	names, err := baselineWALNames(dir)
+	if err != nil {
+		return err
+	}
 	image.genesisAllowed = names[0] == genesisWALSegment
 	var crc uint32
 	for _, name := range names {
@@ -91,17 +103,13 @@ func readBaselineWALInspected(dir string, keep bool, inspect func(*raftpb.Entry)
 		image.segmentPaths = append(image.segmentPaths, path)
 		crc, err = readBaselineSegment(path, image, crc)
 		if err != nil {
-			return nil, errors.Wrapf(err, "read offline WAL %s", name)
+			return errors.Wrapf(err, "read offline WAL %s", name)
 		}
 	}
 	if !image.metadataSeen {
-		return nil, errors.Wrap(ErrOfflineBaseline, "missing WAL metadata record")
+		return errors.Wrap(ErrOfflineBaseline, "missing WAL metadata record")
 	}
-	image.fileDigest, err = baselineTreeDigest(context.Background(), dir, "")
-	if err != nil {
-		return nil, err
-	}
-	return image, nil
+	return nil
 }
 
 func baselineWALNames(dir string) ([]string, error) {

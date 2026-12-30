@@ -19,6 +19,10 @@ import (
 func TestMVCCInventoryWAL(t *testing.T) {
 	for _, retained := range []bool{false, true} {
 		o, _ := offlineBaselineFixture(t, retained)
+		cacheDir := filepath.Join(o.DataDir, fsmSnapDirName)
+		require.NoError(t, os.MkdirAll(cacheDir, 0o700))
+		saveRestartDigest(cacheDir, [32]byte{1})
+		require.FileExists(t, filepath.Join(cacheDir, restartHeaderFile))
 		read := func(r io.Reader, index uint64) (string, error) {
 			require.Equal(t, uint64(3), index)
 			data, err := io.ReadAll(r)
@@ -43,6 +47,9 @@ func TestMVCCInventoryWAL(t *testing.T) {
 		} else {
 			require.Zero(t, result.ConfigurationIndex, "a missing configuration epoch must not inherit the snapshot index")
 		}
+		require.NoError(t, os.WriteFile(filepath.Join(cacheDir, restartHeaderFile+".tmp-123"), nil, 0o600))
+		_, err = InspectOfflineMVCCWAL(t.Context(), o.DataDir, o.Ownership, read)
+		require.ErrorIs(t, err, ErrOfflineMVCCSnapshotPending)
 	}
 }
 

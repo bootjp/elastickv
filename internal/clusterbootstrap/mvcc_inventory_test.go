@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"io/fs"
@@ -32,6 +33,11 @@ const inventorySecret = "never-print-this-key"
 
 func inventoryFixture(t *testing.T, applied uint64, format string) string {
 	t.Helper()
+	return inventoryFixtureWithPrefix(t, applied, format, true)
+}
+
+func inventoryFixtureWithPrefix(t *testing.T, applied uint64, format string, retained bool) string {
+	t.Helper()
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(raftbootstrap.MarkerLegacyFenced), 0o600))
 	dbDir := filepath.Join(dir, BootstrapOfflineDataPath)
@@ -49,20 +55,24 @@ func inventoryFixture(t *testing.T, applied uint64, format string) string {
 	}
 	require.NoError(t, st.Close())
 	require.NoError(t, os.WriteFile(filepath.Join(dbDir, "LOCK"), []byte("retain this lock file"), 0o600))
-	inventoryFixtureWAL(t, dir, body.Bytes())
+	inventoryFixtureWAL(t, dir, body.Bytes(), retained)
 	return dir
 }
 
-func inventoryFixtureWAL(t *testing.T, dir string, data []byte) {
+func inventoryFixtureWAL(t *testing.T, dir string, data []byte, retained bool) {
 	t.Helper()
 	change, err := proto.Marshal(&raftpb.ConfChange{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(7)})
 	require.NoError(t, err)
 	w, err := wal.Create(zap.NewNop(), filepath.Join(dir, "wal"), nil)
 	require.NoError(t, err)
-	require.NoError(t, w.Save(&raftpb.HardState{Term: proto.Uint64(3), Vote: proto.Uint64(7), Commit: proto.Uint64(2)}, []*raftpb.Entry{
+	entries := []*raftpb.Entry{
 		{Index: proto.Uint64(1), Term: proto.Uint64(3), Type: raftpb.EntryConfChange.Enum(), Data: change},
 		{Index: proto.Uint64(2), Term: proto.Uint64(3), Type: raftpb.EntryNormal.Enum(), Data: []byte(inventorySecret)},
-	}))
+	}
+	if !retained {
+		entries = nil
+	}
+	require.NoError(t, w.Save(&raftpb.HardState{Term: proto.Uint64(3), Vote: proto.Uint64(7), Commit: proto.Uint64(2)}, entries))
 	if len(data) > 0 {
 		conf := &raftpb.ConfState{Voters: []uint64{7}}
 		require.NoError(t, w.SaveSnapshot(&walpb.Snapshot{Index: proto.Uint64(2), Term: proto.Uint64(3), ConfState: conf}))
@@ -410,4 +420,54 @@ func TestMVCCInventoryReclamationBlocker(t *testing.T) {
 			require.Equal(t, []string{"history_or_export_pending"}, report.Blockers)
 		}
 	}
+}
+
+func TestMVCCInventorySnapshotAheadOfFSM(t *testing.T) {
+	// Preserve a valid snapshot at 2 and replace only the canonical FSM.
+	dir := inventoryFixture(t, 2, "EKVPBBL2")
+	behind := inventoryFixture(t, 1, "")
+	db := filepath.Join(dir, BootstrapOfflineDataPath)
+	require.NoError(t, os.Rename(db, filepath.Join(t.TempDir(), "original")))
+	require.NoError(t, os.Rename(filepath.Join(behind, BootstrapOfflineDataPath), db))
+	report := inspectInventoryCopy(t, dir)
+	require.NotNil(t, report.WAL)
+	require.Equal(t, uint64(2), report.WAL.SnapshotIndex)
+	require.NotNil(t, report.FSM)
+	require.Equal(t, uint64(1), report.FSM.AppliedIndex)
+	require.Equal(t, []string{"snapshot_ahead_of_fsm"}, report.Blockers)
+}
+
+func TestMVCCInventoryPendingReplayRecord(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	// The stage directory is gone. Only the uncommitted record remains.
+	const stage = "fsm.db-startup-replay-abc"
+	cut := store.MVCCStartupCut{
+		Activation: store.MVCCActivation{Group: 7, Index: 2, Term: 3, ConfigurationIndex: 1, Lineage: [16]byte{1}, EntryDigest: [32]byte{2}},
+		Commit:     2, WALDigest: [32]byte{3},
+	}
+	body, err := json.Marshal(map[string]any{
+		"Version": 1, "Committed": false, "Stage": stage, "SourceIndex": 1, "SourceGeneration": [32]byte{1}, "Cut": cut,
+		"Format": store.MemComparableMigrationResult{
+			Format: "elastickv.mvcc.memcomparable.v2", ReplayGeneration: stage, ReplayActivation: cut.Activation.Index,
+			Cut: store.MemComparableMigrationCut{AppliedIndex: cut.Commit, RaftDigest: hex.EncodeToString(cut.WALDigest[:])},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "fsm.db-startup-replay.json"), body, 0o600))
+	report := inspectInventoryCopy(t, dir)
+	require.NotNil(t, report.FSM)
+	require.Equal(t, "pending", report.FSM.Replay)
+	require.Equal(t, []string{"pending_publication"}, report.Blockers)
+}
+
+func TestMVCCInventoryUnknownConfigurationEpoch(t *testing.T) {
+	dir := inventoryFixtureWithPrefix(t, 2, "EKVPBBL2", false)
+	report := inspectInventoryCopy(t, dir)
+	require.NotNil(t, report.WAL)
+	require.Equal(t, []string{"7"}, report.WAL.Voters)
+	require.Zero(t, report.WAL.ConfigurationIndex)
+	require.Equal(t, []string{"configuration_epoch_unknown"}, report.Blockers)
+	body, err := json.Marshal(report.WAL)
+	require.NoError(t, err)
+	require.NotContains(t, string(body), `"configuration_index"`)
 }

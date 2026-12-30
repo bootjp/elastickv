@@ -19,6 +19,7 @@ type OfflineMVCCInventory struct {
 	Comparer             string                 `json:"comparer"`
 	FormatDigest         string                 `json:"format_sha256"`
 	AppliedIndex         uint64                 `json:"applied_index,string"`
+	ConfigurationIndex   uint64                 `json:"configuration_index,string,omitempty"`
 	EncryptionCheckpoint bool                   `json:"encryption_checkpoint"`
 	ProtectedEvidence    bool                   `json:"protected_evidence"`
 	Replay               string                 `json:"startup_replay"`
@@ -66,6 +67,10 @@ func InspectOfflineMVCC(ctx context.Context, dir string, db *pebble.DB, commit u
 	if out.EncryptionCheckpoint {
 		return out, nil
 	}
+	out.ConfigurationIndex, err = s.offlineConfigurationIndex(ctx, out.AppliedIndex)
+	if err != nil {
+		return nil, err
+	}
 	a, found, err := s.readMVCCActivation(db)
 	if err != nil {
 		return nil, err
@@ -79,6 +84,41 @@ func InspectOfflineMVCC(ctx context.Context, dir string, db *pebble.DB, commit u
 	}
 	out.History, err = s.inspectOfflineHistory(ctx, out.AppliedIndex)
 	return out, err
+}
+
+// Inspect the newest physical version. A visibility read would treat a
+// deleted or expiring projection like a store that never recorded an epoch.
+func (s *pebbleStore) offlineConfigurationIndex(ctx context.Context, applied uint64) (index uint64, err error) {
+	key := MigrationConfigurationIndexKey()
+	it, err := s.db.NewIterWithContext(ctx, &pebble.IterOptions{
+		LowerBound: s.keys.versionStart(key), UpperBound: s.keys.versionEnd(key),
+	})
+	if err != nil {
+		return 0, errors.WithStack(err)
+	}
+	defer func() { err = errors.Join(err, it.Close()) }()
+	if !it.First() {
+		return 0, errors.WithStack(it.Error())
+	}
+	if _, exact := s.keys.exactVersion(it.Key(), key); !exact {
+		return 0, errors.New("invalid durable configuration key")
+	}
+	raw, err := it.ValueAndErr()
+	if err != nil {
+		return 0, errors.WithStack(err)
+	}
+	value, err := decodeValueView(raw)
+	if err != nil {
+		return 0, errors.WithStack(err)
+	}
+	if value.Tombstone || value.ExpireAt != 0 || value.EncState != encStateCleartext {
+		return 0, errors.New("unverifiable durable configuration")
+	}
+	index, err = DecodeMigrationConfigurationIndex(value.Value)
+	if index > applied {
+		return 0, errors.New("durable configuration is ahead of the FSM")
+	}
+	return index, err
 }
 
 func inventoryReplayStatus(record *mvccStartupReplayRecord) string {
