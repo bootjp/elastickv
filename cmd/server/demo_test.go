@@ -6,9 +6,13 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/bootjp/elastickv/distribution"
+	internalutil "github.com/bootjp/elastickv/internal"
+	"github.com/bootjp/elastickv/internal/raftengine/raftenginetest"
 	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/monitoring"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
@@ -94,4 +98,45 @@ func TestSetupS3RejectsVirtualHostedStyle(t *testing.T) {
 	s3s, err := setupS3(context.Background(), net.ListenConfig{}, store.NewMVCCStore(), nil, "127.0.0.1:50051", "127.0.0.1:9000", "", "us-east-1", "", false, nil)
 	require.ErrorContains(t, err, "virtual-hosted style S3 requests are not implemented")
 	require.Nil(t, s3s)
+}
+
+func TestDemoRaftPhaseMetrics(t *testing.T) {
+	cfg := config{raftID: "n1", address: "127.0.0.1:0", raftBootstrap: true, raftDataDir: t.TempDir()}
+	registry := monitoring.NewRegistry(cfg.raftID, cfg.address)
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	var cleanup internalutil.CleanupStack
+	t.Cleanup(cleanup.Run)
+	result, err := openRaftEngine(cfg, newDemoFSM(st, kv.NewHLC(), nil), registry, &cleanup)
+	require.NoError(t, err)
+	raftenginetest.WaitForLeader(t, 15*time.Second, result.Engine)
+
+	counts := func() map[string]uint64 {
+		families, err := registry.Gatherer().Gather()
+		require.NoError(t, err)
+		samples := map[string]uint64{}
+		for _, family := range families {
+			if family.GetName() != "elastickv_raft_phase_duration_seconds" {
+				continue
+			}
+			for _, metric := range family.GetMetric() {
+				for _, label := range metric.GetLabel() {
+					if label.GetName() == "phase" {
+						samples[label.GetValue()] = metric.GetHistogram().GetSampleCount()
+					}
+				}
+			}
+		}
+		return samples
+	}
+	before := counts()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	_, err = result.Engine.LinearizableRead(ctx)
+	require.NoError(t, err)
+	after := counts()
+	for _, phase := range []string{"read_index", "applied_wait"} {
+		require.Contains(t, before, phase)
+		require.Equal(t, before[phase]+1, after[phase], phase)
+	}
 }

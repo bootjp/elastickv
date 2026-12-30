@@ -235,6 +235,13 @@ func (f *kvFSM) ClearApplyEntryIdentity() {
 	f.ClearApplyNativeConfiguration()
 }
 
+// Resolve metadata on the current store. Optional queries, guarded
+// operations and atomic learner applies have different requirements.
+func (f *kvFSM) raftControlMetadata() (store.RaftControlMetadataStore, bool) {
+	metadata, ok := f.store.(store.RaftControlMetadataStore)
+	return metadata, ok
+}
+
 // LastAppliedIndex implements raftengine.AppliedIndexReader by
 // forwarding to the underlying store when it supports the reader
 // seam (pebbleStore does; the in-memory mvccStore does not).
@@ -1455,7 +1462,7 @@ func (f *kvFSM) verifySourceWriteFenceForRange(ctx context.Context, start []byte
 }
 
 func (f *kvFSM) verifySourceWriteFenceForRouteRange(ctx context.Context, routeStart []byte, routeEnd []byte) error {
-	reader, ok := f.store.(store.MigrationTargetReadinessReader)
+	reader, ok := f.migrationReadinessReader()
 	if !ok {
 		return nil
 	}
@@ -1499,7 +1506,7 @@ func (f *kvFSM) verifyTargetReadinessForReadKeys(ctx context.Context, keys [][]b
 }
 
 func (f *kvFSM) verifySourceReadFenceForRange(ctx context.Context, start []byte, end []byte) error {
-	reader, ok := f.store.(store.MigrationTargetReadinessReader)
+	reader, ok := f.migrationReadinessReader()
 	if !ok {
 		return nil
 	}
@@ -1552,7 +1559,7 @@ func (f *kvFSM) targetReadyRoutesForRouteRange(ctx context.Context, routeStart [
 	}
 	routes, catalogVersion, proof := f.currentShardRoutesForRouteRange(ctx, routeStart, routeEnd)
 
-	reader, ok := f.store.(store.MigrationTargetReadinessReader)
+	reader, ok := f.migrationReadinessReader()
 	if !ok {
 		return routes, nil
 	}
@@ -1579,7 +1586,7 @@ func (f *kvFSM) targetReadyRoutesForRouteRange(ctx context.Context, routeStart [
 type applyReadinessContextKey struct{}
 
 func (f *kvFSM) appliedTargetReadyRoutesForRouteRange(ctx context.Context, routeStart []byte, routeEnd []byte) ([]distribution.Route, error) {
-	reader, ok := f.store.(store.MigrationTargetReadinessReader)
+	reader, ok := f.migrationReadinessReader()
 	if !ok {
 		routes, _, _ := f.currentShardRoutesForRouteRange(ctx, routeStart, routeEnd)
 		return routes, nil

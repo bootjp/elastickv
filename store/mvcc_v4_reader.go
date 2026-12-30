@@ -50,8 +50,8 @@ func (r GenerationReader) scope(ts uint64) (*raftEntryScope, error) {
 	if err := t.ctx.Err(); err != nil {
 		return nil, errors.WithStack(err)
 	}
-	sc, ok := v4IndexedScope(t.ctx, t.st).(*raftEntryScope)
-	if !ok {
+	sc := v4IndexedScope(t.ctx, t.st).pebble
+	if sc == nil {
 		return nil, ErrRaftControlScopeRequired
 	}
 	if ts < t.job.floor || readTSCompacted(ts, sc.store.effectiveMinRetainedTS()) {

@@ -275,8 +275,10 @@ func TestDynamoReceiptFollowerSnapshotCut(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	engine := &receiptRouteEngine{role: raftengine.StateFollower, conf: n}
 	engine.conf.Index = 20
+	ownerIndex := uint64(20)
+	var readErr error
 	g := &ShardGroup{Store: st, Engine: engine, leaderRead: func(context.Context) (leaseReadResult, error) {
-		return leaseReadResult{appliedIndex: 20}, nil
+		return leaseReadResult{appliedIndex: ownerIndex}, readErr
 	}}
 	routes := distribution.NewEngine()
 	applyComposed1Snapshot(t, routes, 1, []distribution.RouteDescriptor{{RouteID: 3, GroupID: 7}})
@@ -290,6 +292,19 @@ func TestDynamoReceiptFollowerSnapshotCut(t *testing.T) {
 	ok, err := shards.CanForwardDynamoItemReceipt(ctx, key)
 	require.NoError(t, err)
 	require.True(t, ok)
+
+	readErr = context.DeadlineExceeded
+	ok, err = shards.CanForwardDynamoItemReceipt(ctx, key)
+	require.ErrorIs(t, err, ErrDynamoReceiptInactive)
+	require.False(t, ok)
+
+	readErr = nil
+	ownerIndex = 21
+	ok, err = shards.CanForwardDynamoItemReceipt(ctx, key)
+	require.ErrorIs(t, err, ErrDynamoReceiptInactive)
+	require.False(t, ok)
+	ownerIndex = 20
+
 	engine.role = raftengine.StateLeader
 	ok, err = shards.CanForwardDynamoItemReceipt(ctx, key)
 	require.NoError(t, err)

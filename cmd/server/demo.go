@@ -483,13 +483,14 @@ func setupDynamo(ctx context.Context, lc net.ListenConfig, st store.MVCCStore, c
 // resolves the data dir (using a temp dir when cfg.raftDataDir is empty),
 // refuses to start on top of legacy hashicorp/raft state, and registers
 // cleanup callbacks for the data dir, engine and factory resources.
-func openRaftEngine(cfg config, fsm raftengine.StateMachine, cleanup *internalutil.CleanupStack) (*raftengine.FactoryResult, error) {
+func openRaftEngine(cfg config, fsm raftengine.StateMachine, registry *monitoring.Registry, cleanup *internalutil.CleanupStack) (*raftengine.FactoryResult, error) {
 	factory := etcdraftengine.NewFactory(etcdraftengine.FactoryConfig{
 		TickInterval:   demoTickInterval,
 		HeartbeatTick:  demoHeartbeatTick,
 		ElectionTick:   demoElectionTick,
 		MaxSizePerMsg:  demoMaxSizePerMsg,
 		MaxInflightMsg: demoMaxInflightMsg,
+		PhaseObservers: registry.RaftPhases(),
 	})
 
 	raftDir := cfg.raftDataDir
@@ -555,12 +556,12 @@ func run(ctx context.Context, eg *errgroup.Group, cfg config) error {
 	fsm := newDemoFSM(st, hlc, redisApplyObserver)
 	readTracker := kv.NewActiveTimestampTracker()
 
-	result, err := openRaftEngine(cfg, fsm, &cleanup)
+	metricsRegistry := monitoring.NewRegistry(cfg.raftID, cfg.address)
+	result, err := openRaftEngine(cfg, fsm, metricsRegistry, &cleanup)
 	if err != nil {
 		return err
 	}
 
-	metricsRegistry := monitoring.NewRegistry(cfg.raftID, cfg.address)
 	proposalObserver := metricsRegistry.RaftProposalObserver(1)
 	engine := result.Engine
 	capability, _ := fsm.(kv.TTLInlineCapabilityReader)

@@ -140,7 +140,7 @@ func VerifyV4CatalogOperation(ctx context.Context, st store.RaftControlMetadataS
 }
 
 func (f *kvFSM) applyMigrationV4CatalogIntent(ctx context.Context, policy raftbootstrap.PolicyRecord, inner []byte, receipt *raftbootstrap.GuardedReceipt) error {
-	metadata, ok := f.store.(store.RaftControlMetadataStore)
+	metadata, ok := f.raftControlMetadata()
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}

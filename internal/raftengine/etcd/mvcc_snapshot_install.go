@@ -44,7 +44,7 @@ func (e *Engine) installReceivedMVCCReady(rd etcdraft.Ready) error {
 	e.readFenceGeneration.Add(1)
 	e.snapshotMu.Lock()
 	defer e.snapshotMu.Unlock()
-	native, ok := e.persist.(*nativeRaftStorage)
+	native, ok := nativeStorageFor(e.persist)
 	restorer, canRestore := e.fsm.(raftengine.SnapshotGenerationRestorer)
 	if !ok || !canRestore {
 		return errors.WithStack(errMVCCSnapshotGenerationRequired)
@@ -308,7 +308,7 @@ func (e *Engine) restoreReceivedSnapshotCandidate(ctx context.Context, r io.Read
 	if err != nil {
 		return err
 	}
-	if seal == nil && index == commit && waiting == nil && request == nil && !e.hasAuthenticatedMVCCActivation() {
+	if seal == nil && index == commit && waiting == nil && request == nil && e.authenticatedMVCCJournal() == nil {
 		return errors.WithStack(base.RestoreRaftSnapshotGeneration(r, index, stamp, complete))
 	}
 	withTail, ok := base.(raftengine.SnapshotGenerationTailRestorer)
@@ -503,18 +503,18 @@ func (e *Engine) verifyAndApplyReceivedCandidate(candidate StateMachine, install
 	return e.verifyReceivedCandidateAtCommit(candidate, install, waiting, request)
 }
 
-func (e *Engine) hasAuthenticatedMVCCActivation() bool {
-	native, ok := e.persist.(*nativeRaftStorage)
-	return ok && native.mvccJournal != nil && native.mvccJournal.certificate.receipt.Activation.Index != 0
+func (e *Engine) authenticatedMVCCJournal() *mvccWALJournal {
+	native, ok := nativeStorageFor(e.persist)
+	if !ok || native.mvccJournal == nil || native.mvccJournal.certificate.receipt.Activation.Index == 0 {
+		return nil
+	}
+	return native.mvccJournal
 }
 
 func (e *Engine) verifyReceivedCandidateMVCCActivation(candidate StateMachine) error {
-	if !e.hasAuthenticatedMVCCActivation() {
+	journal := e.authenticatedMVCCJournal()
+	if journal == nil {
 		return nil
-	}
-	native, ok := e.persist.(*nativeRaftStorage)
-	if !ok {
-		return errors.New("authenticated MVCC snapshot requires native Raft storage")
 	}
 	reader, ok := candidate.(interface {
 		MVCCSnapshotActivation() (raftengine.MVCCActivationIdentity, bool, error)
@@ -526,7 +526,7 @@ func (e *Engine) verifyReceivedCandidateMVCCActivation(candidate StateMachine) e
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	receipt := native.mvccJournal.certificate.receipt
+	receipt := journal.certificate.receipt
 	if !present || !matchesReceivedMVCCActivation(activation, receipt) {
 		return errors.New("received MVCC snapshot activation differs from authenticated Raft receipt")
 	}
@@ -654,7 +654,7 @@ func candidateNativeConfiguration(fsm StateMachine, conf *raftpb.ConfState, peer
 		Voters: conf.GetVoters(), VotersOutgoing: conf.GetVotersOutgoing(), Learners: conf.GetLearners(),
 		LearnersNext: conf.GetLearnersNext(), AutoLeave: conf.GetAutoLeave(),
 	}
-	if reader, ok := fsm.(raftengine.AppliedConfigurationAware); ok {
+	if reader, ok := appliedConfigurationObserver(fsm); ok {
 		native.Index = reader.AppliedConfigurationIndex()
 	}
 	for _, id := range namespaceApplyMembers(confStateValue(conf)) {

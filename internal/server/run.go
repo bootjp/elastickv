@@ -77,7 +77,7 @@ func Run(flags *Flags) error {
 	// (PR #934 round-1 codex P2 closed this plumbing gap — the
 	// observer was previously unused because Factory.Create did not
 	// carry it through to OpenConfig).
-	factory, err := newRaftFactory(engineType, metricsRegistry.ColdStartObserver())
+	factory, err := newRaftFactory(engineType, metricsRegistry)
 	if err != nil {
 		return err
 	}

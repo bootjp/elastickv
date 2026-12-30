@@ -833,30 +833,10 @@ func isPebbleMetaKey(rawKey []byte) bool {
 		bytes.Equal(rawKey, metaAppliedIndexBytes) ||
 		bytes.Equal(rawKey, encryptionCheckpointKey) ||
 		isMigrationMetadataKey(rawKey) ||
-		isPebbleWriterRegistryKey(rawKey)
-}
-
-func isPebbleWriterRegistryKey(rawKey []byte) bool {
-	if !couldBePebbleWriterRegistryKey(rawKey) {
-		return false
-	}
-	_, _, err := encryption.DecodeRegistryKey(rawKey)
-	return err == nil
-}
-
-func couldBePebbleWriterRegistryKey(rawKey []byte) bool {
-	const writerRegistrySuffixSize = 4 + 1 + 2
-	prefix := encryption.WriterRegistryPrefix
-	return len(rawKey) == len(prefix)+writerRegistrySuffixSize &&
-		bytes.HasPrefix(rawKey, prefix) &&
-		rawKey[len(prefix)+4] == '|'
+		encryption.IsRegistryKey(rawKey)
 }
 
 var errMVCCMetadataKeyCollision = errors.New("store: mvcc encoded key collides with reserved pebble metadata key")
-
-func isPebbleOperationalKey(rawKey []byte) bool {
-	return isPebbleMetaKey(rawKey)
-}
 
 func (s *pebbleStore) skipMetadataForward(iter *pebble.Iterator) bool {
 	if iter.Valid() && s.keys.isMeta(iter.Key()) {
@@ -874,7 +854,7 @@ func (s *pebbleStore) skipMetadataForward(iter *pebble.Iterator) bool {
 // which must not link this package; the mirror's tests call it to pin the
 // two sides against each other.
 func IsPebbleOperationalKey(rawKey []byte) bool {
-	return isPebbleOperationalKey(rawKey)
+	return isPebbleMetaKey(rawKey)
 }
 
 func (s *pebbleStore) findMaxCommitTS() (uint64, error) {
@@ -985,6 +965,25 @@ func (s *pebbleStore) LastAppliedIndex() (uint64, bool, error) {
 		return 0, false, nil
 	}
 	return binary.LittleEndian.Uint64(val), true, nil
+}
+
+// ProbePebbleAppliedIndex reads only the persisted applied index from a
+// stopped store. Zero means preflight cannot assume the FSM will be reused.
+// A pending restore may still replace the directory during normal open.
+func ProbePebbleAppliedIndex(dir string) (_ uint64, err error) {
+	backups, err := siblingPathsWithPrefix(filepath.Dir(dir), filepath.Base(dir)+"-restore-backup-")
+	if err != nil || len(backups) != 0 {
+		return 0, err
+	}
+	if err := validatePebbleV2Format(dir); err != nil {
+		return 0, err
+	}
+	db, err := openMigrationDB(dir, pebbleMemComparableKeys.comparer())
+	if err != nil {
+		return 0, err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	return readPebbleUint64(db, pebbleMemComparableKeys.meta(metaAppliedIndexBytes))
 }
 
 // SetDurableAppliedIndex implements raftengine.AppliedIndexWriter.

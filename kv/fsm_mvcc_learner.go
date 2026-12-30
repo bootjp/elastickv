@@ -13,13 +13,6 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
-// Resolve the current store on each call. Pending snapshot queries can
-// tolerate missing metadata, while receipt and apply paths require it.
-func (f *kvFSM) learnerMetadata() (store.RaftControlMetadataStore, bool) {
-	metadata, ok := f.store.(store.RaftControlMetadataStore)
-	return metadata, ok
-}
-
 type learnerApplyStore interface {
 	store.RaftControlMetadataStore
 	store.RaftEntryApplier
@@ -46,7 +39,7 @@ func mvccLearnerPromotionReceiptKey(peer uint64) []byte {
 
 func (f *kvFSM) MVCCLearnerPromotionReceipt(ctx context.Context, peer uint64) (raftengine.MVCCLearnerPromotionReceipt, bool, error) {
 	var receipt raftengine.MVCCLearnerPromotionReceipt
-	metadata, ok := f.learnerMetadata()
+	metadata, ok := f.raftControlMetadata()
 	if !ok {
 		return receipt, false, errors.WithStack(store.ErrNotSupported)
 	}
@@ -100,7 +93,7 @@ func (f *kvFSM) stageMVCCLearnerPromotion(ctx context.Context, index uint64, tra
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	metadata, ok := f.learnerMetadata()
+	metadata, ok := f.raftControlMetadata()
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}
@@ -125,7 +118,7 @@ func (f *kvFSM) MVCCLearnerPromotionIdentity(ctx context.Context, peer uint64) (
 }
 
 func (f *kvFSM) readMVCCLearnerIdentity(ctx context.Context, peer uint64, key func(uint64) []byte) (raftengine.AppliedEntryIdentity, bool, error) {
-	metadata, ok := f.learnerMetadata()
+	metadata, ok := f.raftControlMetadata()
 	if !ok || peer == 0 {
 		return raftengine.AppliedEntryIdentity{}, false, errors.WithStack(store.ErrNotSupported)
 	}
@@ -147,7 +140,7 @@ func (f *kvFSM) readMVCCLearnerIdentity(ctx context.Context, peer uint64, key fu
 }
 
 func (f *kvFSM) PendingLearnerSnapshots(ctx context.Context) ([]raftengine.LearnerSnapshotRequest, error) {
-	metadata, ok := f.learnerMetadata()
+	metadata, ok := f.raftControlMetadata()
 	if !ok {
 		return nil, nil
 	}
@@ -170,7 +163,7 @@ func (f *kvFSM) MVCCPeerParticipations(ctx context.Context) ([]raftengine.Learne
 	if err != nil {
 		return nil, err
 	}
-	metadata, ok := f.learnerMetadata()
+	metadata, ok := f.raftControlMetadata()
 	if !ok {
 		return pending, nil
 	}
@@ -187,7 +180,7 @@ func (f *kvFSM) MVCCPeerParticipations(ctx context.Context) ([]raftengine.Learne
 }
 
 func (f *kvFSM) stageLearnerSnapshotRequests(ctx context.Context, index uint64, members, learners []uint64) error {
-	metadata, ok := f.learnerMetadata()
+	metadata, ok := f.raftControlMetadata()
 	activations, active := f.store.(store.MVCCActivationStore)
 	if !ok || !active {
 		return errors.WithStack(store.ErrNotSupported)

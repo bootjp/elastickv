@@ -1041,7 +1041,7 @@ func (s *S3Server) putObject(w http.ResponseWriter, r *http.Request, bucket stri
 		writeS3ResponseOrInternalError(w, err)
 		return
 	}
-	defer state.readPin.Release()
+	defer state.request.Close()
 
 	streamBody, bodyErr := prepareStreamingPutBody(w, r, s3MaxObjectSizeBytes, in.payloadSHA, in.tooLargeMessage)
 	if bodyErr != nil {
@@ -1436,7 +1436,7 @@ func (s *S3Server) uploadPart(w http.ResponseWriter, r *http.Request, bucket str
 		r.Context(), r, streamBody, state, bucket, objectKey, uploadID, admissionProtocol, offload,
 	)
 	if uploadErr != nil || uploadBodyErr != nil {
-		s.writeS3UploadPartError(w, uploadBodyErr, uploadErr, bucket, objectKey)
+		s.writeS3ChunkUploadError(w, uploadBodyErr, uploadErr, bucket, objectKey)
 		return
 	}
 

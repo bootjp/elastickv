@@ -418,6 +418,11 @@ func (r *RedisServer) ttlAt(ctx context.Context, userKey []byte, readTS uint64) 
 	return r.legacyIndexTTLAt(ctx, userKey, readTS)
 }
 
+func hllInlineTTL(raw []byte) (*time.Time, bool, error) {
+	_, ttl, embedded, err := decodeRedisHLL(raw)
+	return ttl, embedded, err
+}
+
 func (r *RedisServer) hllTTLAt(ctx context.Context, userKey []byte, readTS uint64) (*time.Time, bool, error) {
 	raw, err := requestGetAt(ctx, r.store, redisHLLKey(userKey), readTS)
 	if err != nil {
@@ -426,12 +431,11 @@ func (r *RedisServer) hllTTLAt(ctx context.Context, userKey []byte, readTS uint6
 		}
 		return nil, false, errors.WithStack(err)
 	}
-	newFormat := isNewRedisHLLFormat(raw)
-	_, ttl, embedded, err := decodeRedisHLL(raw)
+	ttl, embedded, err := hllInlineTTL(raw)
 	if err != nil {
 		return nil, true, err
 	}
-	if embedded || newFormat {
+	if embedded {
 		return ttl, true, nil
 	}
 	if r.disableLegacyTTLReadFallback {

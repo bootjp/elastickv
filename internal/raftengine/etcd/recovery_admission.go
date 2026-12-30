@@ -29,7 +29,7 @@ func (e *Engine) recoverProtectedConfigurationIndex(prepared preparedOpenState) 
 	// reconciled with that final ConfState above; do not compare its final
 	// configuration index against the earlier snapshot base.
 	final := prepared.cfg.receivedConfiguration
-	aware, _ := e.fsm.(raftengine.AppliedConfigurationAware)
+	aware, _ := appliedConfigurationObserver(e.fsm)
 	if final != nil && (final.Index > snapshotIndex || (aware != nil && aware.AppliedConfigurationIndex() > snapshotIndex)) {
 		index, err := e.recoverReceivedProtectedConfigurationIndex(prepared, final)
 		if err != nil {
@@ -53,7 +53,7 @@ func (e *Engine) recoverReceivedProtectedConfigurationIndex(prepared preparedOpe
 	final *receivedSnapshotConfiguration,
 ) (uint64, error) {
 	denied := errors.New("protected received configuration differs from authenticated suffix")
-	aware, ok := e.fsm.(raftengine.AppliedConfigurationAware)
+	aware, ok := appliedConfigurationObserver(e.fsm)
 	if !ok || final.Index > prepared.cfg.receivedCommit {
 		return 0, denied
 	}
@@ -272,7 +272,7 @@ func (e *Engine) provenSnapshotConfigurationIndex(snapshotIndex uint64) (uint64,
 	if _, ok := e.fsm.(raftengine.NamespaceConfigurationAware); !ok {
 		return 0, errors.New("protected snapshot lacks namespace configuration proof")
 	}
-	aware, ok := e.fsm.(raftengine.AppliedConfigurationAware)
+	aware, ok := appliedConfigurationObserver(e.fsm)
 	if !ok {
 		return 0, errors.New("protected snapshot lacks applied configuration proof")
 	}

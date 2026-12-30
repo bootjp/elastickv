@@ -2910,7 +2910,9 @@ func (c *ShardedCoordinator) LeaseReadForKey(ctx context.Context, key []byte) (u
 	if !ok {
 		return 0, errors.WithStack(ErrLeaderNotFound)
 	}
-	c.observeRead(ctx, routeID, key)
+	if !leaseReadObservedByCaller(ctx) {
+		c.observeRead(ctx, routeID, key)
+	}
 	return groupLeaseRead(ctx, g, c.leaseObserver)
 }
 

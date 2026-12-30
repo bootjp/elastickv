@@ -99,11 +99,7 @@ func UnmarshalStreamMeta(b []byte) (StreamMeta, error) {
 func StreamMetaKey(userKey []byte) []byte {
 	buf := make([]byte, 0, len(StreamMetaPrefix)+wideColKeyLenSize+len(userKey))
 	buf = append(buf, StreamMetaPrefix...)
-	var kl [4]byte
-	binary.BigEndian.PutUint32(kl[:], uint32(len(userKey))) //nolint:gosec
-	buf = append(buf, kl[:]...)
-	buf = append(buf, userKey...)
-	return buf
+	return appendCollectionKey(buf, userKey)
 }
 
 // StreamEntryScanPrefix returns the common prefix for every entry belonging
@@ -111,11 +107,7 @@ func StreamMetaKey(userKey []byte) []byte {
 func StreamEntryScanPrefix(userKey []byte) []byte {
 	buf := make([]byte, 0, len(StreamEntryPrefix)+wideColKeyLenSize+len(userKey))
 	buf = append(buf, StreamEntryPrefix...)
-	var kl [4]byte
-	binary.BigEndian.PutUint32(kl[:], uint32(len(userKey))) //nolint:gosec
-	buf = append(buf, kl[:]...)
-	buf = append(buf, userKey...)
-	return buf
+	return appendCollectionKey(buf, userKey)
 }
 
 // EncodeStreamID writes a StreamID as 16 big-endian bytes: ms || seq.
@@ -130,10 +122,7 @@ func EncodeStreamID(ms, seq uint64) []byte {
 func StreamEntryKey(userKey []byte, ms, seq uint64) []byte {
 	buf := make([]byte, 0, len(StreamEntryPrefix)+wideColKeyLenSize+len(userKey)+StreamIDBytes)
 	buf = append(buf, StreamEntryPrefix...)
-	var kl [4]byte
-	binary.BigEndian.PutUint32(kl[:], uint32(len(userKey))) //nolint:gosec
-	buf = append(buf, kl[:]...)
-	buf = append(buf, userKey...)
+	buf = appendCollectionKey(buf, userKey)
 	buf = append(buf, EncodeStreamID(ms, seq)...)
 	return buf
 }

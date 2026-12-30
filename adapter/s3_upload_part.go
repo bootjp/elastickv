@@ -155,6 +155,17 @@ func (s *S3Server) allocateS3UploadPartVersion(ctx context.Context) (kv.ReadTime
 }
 
 func (s *S3Server) commitS3UploadPart(ctx context.Context, state *s3UploadPartState, upload s3ChunkUploadResult, bucket, objectKey, uploadID string, version s3UploadPartVersion) (*s3PartDescriptor, bool, error) {
+	var snapshot kv.ReadSnapshot
+	if len(upload.writerPins) != 0 {
+		request, fresh, err := s.beginS3BlobRead(ctx, "s3 upload part: publish pinned references")
+		if err != nil {
+			return nil, false, err
+		}
+		defer request.Close()
+		ctx = request.Context()
+		snapshot = fresh
+		version.readTimestamp, version.startTS = fresh.TransactionTimestamp(), fresh.Timestamp()
+	}
 	partKey := s3keys.UploadPartKey(bucket, state.meta.Generation, objectKey, uploadID, state.partNo)
 	previous, err := s.readS3UploadPartCommitState(ctx, state, partKey, bucket, objectKey, version.startTS)
 	if err != nil {
@@ -179,25 +190,17 @@ func (s *S3Server) commitS3UploadPart(ctx context.Context, state *s3UploadPartSt
 	elems = append(elems, upload.ChunkRefElems...)
 	elems = append(elems, &kv.Elem[kv.OP]{Op: kv.Put, Key: partKey, Value: body})
 	dispatchCtx := version.readTimestamp.WithDispatchVoucher(ctx)
-	err = s.dispatchS3MetadataMutation(dispatchCtx, &kv.OperationGroup[kv.OP]{
+	err = s.dispatchS3ReferenceMutation(dispatchCtx, &kv.OperationGroup[kv.OP]{
 		IsTxn:    true,
 		StartTS:  version.startTS,
 		CommitTS: version.commitTS,
 		Elems:    elems,
 		ReadKeys: [][]byte{state.uploadMetaKey, s3keys.BucketGenerationKey(bucket), partKey},
-	})
+	}, upload.writerPins, snapshot)
 	if err != nil {
 		return nil, true, errors.WithStack(err)
 	}
 	return previous, true, nil
-}
-
-func (s *S3Server) writeS3UploadPartError(w http.ResponseWriter, bodyErr *s3PutBodyError, err error, bucket, objectKey string) {
-	if bodyErr == nil && isRetryableS3MutationErr(err) {
-		writeS3SlowDown(w, bucket, objectKey)
-		return
-	}
-	s.writeS3ChunkUploadError(w, bodyErr, err, bucket, objectKey)
 }
 
 func (s *S3Server) readS3UploadPartCommitState(ctx context.Context, state *s3UploadPartState, partKey []byte, bucket, objectKey string, startTS uint64) (*s3PartDescriptor, error) {

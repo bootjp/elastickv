@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 	etcdraft "go.etcd.io/raft/v3"
 	raftpb "go.etcd.io/raft/v3/raftpb"
@@ -37,6 +39,7 @@ type ExternalSnapshotRestoreOptions struct {
 	SnapshotCeilingMs            uint64
 	ExpectedPayloadSHA256        string
 	ApprovedCatalogPayloadSHA256 string
+	requiredFeatures             raftengine.RequiredFeatures
 }
 
 type ExternalSnapshotRestoreResult struct {
@@ -61,6 +64,8 @@ type PhysicalSnapshotRestoreOptions struct {
 	Peers                        []Peer
 	ExpectedPayloadSHA256        string
 	ApprovedCatalogPayloadSHA256 string
+	// RequiredFeatures preserves the source group's permanent format fences.
+	RequiredFeatures raftengine.RequiredFeatures
 }
 
 // PrepareExternalSnapshotRestore seeds a fresh etcd-raft data directory from
@@ -90,6 +95,7 @@ func PreparePhysicalSnapshotRestore(opts PhysicalSnapshotRestoreOptions) (*Exter
 		Peers:                        opts.Peers,
 		ExpectedPayloadSHA256:        opts.ExpectedPayloadSHA256,
 		ApprovedCatalogPayloadSHA256: opts.ApprovedCatalogPayloadSHA256,
+		requiredFeatures:             opts.RequiredFeatures,
 	}
 	normalized, err := normalizeExternalSnapshotRestoreOptions(externalOpts)
 	if err != nil {
@@ -171,6 +177,12 @@ func validateExternalSnapshotPayloadDigests(opts ExternalSnapshotRestoreOptions,
 func seedExternalSnapshotRestoreWithOrigin(ctx context.Context, tempDir string, opts ExternalSnapshotRestoreOptions, token []byte, crc uint32) error {
 	if err := writeExternalRestoreOrigin(tempDir, opts, crc); err != nil {
 		return err
+	}
+	if opts.requiredFeatures != (raftengine.RequiredFeatures{}) {
+		marker := raftengine.EtcdDirectoryMarker{RequiredFeatures: opts.requiredFeatures}.FencedMarker()
+		if err := writeAndSyncFile(filepath.Join(tempDir, raftbootstrap.MarkerFile), []byte(marker)); err != nil {
+			return err
+		}
 	}
 	return seedExternalSnapshotRestoreDir(ctx, tempDir, opts, token)
 }

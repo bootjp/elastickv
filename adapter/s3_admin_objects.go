@@ -252,7 +252,7 @@ func (s *S3Server) adminPutObject(ctx context.Context, in *s3PutObjectInput, buc
 		}
 		return errors.WithStack(err)
 	}
-	defer state.readPin.Release()
+	defer state.request.Close()
 
 	// The body length is unknown, so the pre-check reserves one chunk, as it
 	// does for streaming SigV4 uploads.

@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/bootjp/elastickv/internal/s3keys"
 	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -58,27 +60,26 @@ func s3PutObjectInputFromHeaders(h http.Header) *s3PutObjectInput {
 }
 
 type s3PutObjectState struct {
-	startTS       uint64
-	readTimestamp kv.ReadTimestamp
-	meta          *s3BucketMeta
-	headKey       []byte
-	previous      *s3ObjectManifest
-	uploadID      string
-	readPin       *kv.ActiveTimestampToken
+	request  *kv.ReadRequest
+	snapshot kv.ReadSnapshot
+	meta     *s3BucketMeta
+	headKey  []byte
+	previous *s3ObjectManifest
+	uploadID string
 }
 
 func (s *S3Server) prepareS3PutObject(ctx context.Context, in *s3PutObjectInput, bucket, objectKey string) (*s3PutObjectState, error) {
-	readTimestamp, err := s.beginTxnReadTimestamp(ctx, "s3 put object: begin read timestamp")
+	request, snapshot, err := s.beginS3BlobRead(ctx, "s3 put object: begin read timestamp")
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	readTS := readTimestamp.Timestamp()
-	startTS := readTS
-	state := &s3PutObjectState{startTS: startTS, readTimestamp: readTimestamp, readPin: s.pinReadTS(readTS)}
+	ctx = request.Context()
+	readTS := snapshot.Timestamp()
+	state := &s3PutObjectState{request: request, snapshot: snapshot}
 	prepared := false
 	defer func() {
 		if !prepared {
-			state.readPin.Release()
+			state.request.Close()
 		}
 	}()
 
@@ -139,7 +140,21 @@ func (s *S3Server) cleanupS3PutObjectChunks(ctx context.Context, state *s3PutObj
 }
 
 func (s *S3Server) commitS3PutObject(ctx context.Context, in *s3PutObjectInput, state *s3PutObjectState, upload s3ChunkUploadResult, bucket string) (bool, error) {
-	commitTS, err := s.nextTxnCommitTS(ctx, state.startTS)
+	snapshot := state.snapshot
+	if len(upload.writerPins) != 0 {
+		request, fresh, err := s.beginS3BlobRead(ctx, "s3 put object: publish pinned references")
+		if err != nil {
+			return false, err
+		}
+		defer request.Close()
+		ctx = request.Context()
+		if err := s.revalidateS3Put(ctx, state, bucket, fresh); err != nil {
+			return false, err
+		}
+		snapshot = fresh
+	}
+	read := snapshot.TransactionTimestamp()
+	commitTS, err := s.nextTxnCommitTS(ctx, read.Timestamp())
 	if err != nil {
 		return false, errors.WithStack(err)
 	}
@@ -173,18 +188,38 @@ func (s *S3Server) commitS3PutObject(ctx context.Context, in *s3PutObjectInput, 
 		&kv.Elem[kv.OP]{Op: kv.Put, Key: s3keys.BucketMetaKey(bucket), Value: bucketFence},
 		&kv.Elem[kv.OP]{Op: kv.Put, Key: state.headKey, Value: body},
 	)
-	dispatchCtx := state.readTimestamp.WithDispatchVoucher(ctx)
-	err = s.dispatchS3MetadataMutation(dispatchCtx, &kv.OperationGroup[kv.OP]{
+	dispatchCtx := read.WithDispatchVoucher(ctx)
+	err = s.dispatchS3ReferenceMutation(dispatchCtx, &kv.OperationGroup[kv.OP]{
 		IsTxn:    true,
-		StartTS:  state.startTS,
+		StartTS:  read.Timestamp(),
 		CommitTS: commitTS,
 		Elems:    elems,
-	})
+	}, upload.writerPins, snapshot)
 	return true, errors.WithStack(err)
 }
 
+// The writer tickets were registered after the original PUT snapshot.
+// Preserve the checked preconditions and cleanup target when moving to
+// a newer snapshot. Both keys are written by the final OCC transaction.
+func (s *S3Server) revalidateS3Put(ctx context.Context, state *s3PutObjectState, bucket string, fresh kv.ReadSnapshot) error {
+	for _, key := range [][]byte{s3keys.BucketMetaKey(bucket), state.headKey} {
+		old, oldErr := s.s3BlobGet(state.request.Context(), state.snapshot, key)
+		if oldErr != nil && !errors.Is(oldErr, store.ErrKeyNotFound) {
+			return errors.WithStack(oldErr)
+		}
+		current, err := s.s3BlobGet(ctx, fresh, key)
+		if err != nil && !errors.Is(err, store.ErrKeyNotFound) {
+			return errors.WithStack(err)
+		}
+		if (oldErr == nil) != (err == nil) || !bytes.Equal(old, current) {
+			return errors.Wrap(store.ErrWriteConflict, "s3 put object: metadata changed while uploading")
+		}
+	}
+	return nil
+}
+
 func writeS3PutObjectCommitError(w http.ResponseWriter, err error, mutationAttempted bool, bucket, objectKey string) {
-	if mutationAttempted {
+	if mutationAttempted || isRetryableS3MutationErr(err) {
 		writeS3MutationError(w, err, bucket, objectKey)
 		return
 	}
@@ -194,6 +229,10 @@ func writeS3PutObjectCommitError(w http.ResponseWriter, err error, mutationAttem
 func (s *S3Server) writeS3ChunkUploadError(w http.ResponseWriter, bodyErr *s3PutBodyError, err error, bucket, objectKey string) {
 	if bodyErr != nil {
 		writeS3Error(w, bodyErr.Status, bodyErr.Code, bodyErr.Message, bucket, objectKey)
+		return
+	}
+	if isRetryableS3MutationErr(err) {
+		writeS3SlowDown(w, bucket, objectKey)
 		return
 	}
 	if errors.Is(err, errS3PutAdmissionExhausted) {

@@ -72,7 +72,7 @@ func (f *kvFSM) applyGenerationOnePhaseFrame(ctx context.Context, payload []byte
 	if err != nil {
 		return haltErr(err)
 	}
-	st, ok := f.store.(store.RaftControlMetadataStore)
+	st, ok := f.raftControlMetadata()
 	if !ok {
 		return haltErr(errAppliedGenerationUnavailable)
 	}
@@ -99,7 +99,7 @@ func (f *kvFSM) validateGenerationOnePhaseProposal(ctx context.Context, group ui
 }
 
 func (f *kvFSM) verifyGenerationProposalPolicy(ctx context.Context, group uint64, native *raftengine.NativeConfiguration) error {
-	st, ok := f.store.(store.RaftControlMetadataStore)
+	st, ok := f.raftControlMetadata()
 	if !ok || native == nil || group == 0 {
 		return ErrRouteCutoverPending
 	}

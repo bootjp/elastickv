@@ -94,7 +94,7 @@ func decodeV2SnapshotKey(raw []byte) ([]byte, error) {
 	}
 	switch raw[0] {
 	case 0:
-		if isPebbleOperationalKey(raw[1:]) || bytes.Equal(raw[1:], []byte(pebbleRebasedLogicalRulesKey)) {
+		if isPebbleOperationalKey(raw[1:]) {
 			return raw[1:], nil
 		}
 	case 1:

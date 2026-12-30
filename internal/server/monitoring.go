@@ -209,14 +209,10 @@ func writeConflictMonitorSources(runtimes []*clusterbootstrap.GroupRuntime) []mo
 		if runtime == nil || runtime.Store == nil {
 			continue
 		}
-		src, ok := runtime.Store.(monitoring.WriteConflictCounterSource)
-		if !ok {
-			continue
-		}
 		out = append(out, monitoring.WriteConflictSource{
 			GroupID:    runtime.Spec.ID,
 			GroupIDStr: strconv.FormatUint(runtime.Spec.ID, 10),
-			Source:     src,
+			Source:     runtime.Store,
 		})
 	}
 	return out

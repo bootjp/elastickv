@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	"github.com/bootjp/elastickv/internal/nodeauth"
 	"github.com/bootjp/elastickv/internal/noderuntime"
+	"github.com/bootjp/elastickv/internal/raftadmission"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/raftengine/etcd"
@@ -95,8 +97,8 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "32")
 	tso = newV4DedicatedTSOPeers(tsoBase, tsoMode, tsoIdentities)
 	startPeers()
-	enableV4HistoryQuorum(t, v4TargetLeader(t, rootRuntimes), identities, trust)
-	enableV4HistoryQuorum(t, v4TargetLeader(t, targets), targetIdentities, targetTrust)
+	require.NoError(t, enableV4HistoryQuorum(t, v4TargetLeader(t, rootRuntimes), identities, trust))
+	require.NoError(t, enableV4HistoryQuorum(t, v4TargetLeader(t, targets), targetIdentities, targetTrust))
 	waitForV4DataQuorums(t, nodes, targets)
 	leader := multiEnablementLeader(t, nodes)
 	leaderIndex := slices.Index(nodes, leader)
@@ -108,9 +110,17 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	transferV4Leadership(t, t.Context(), targetLeader, remoteTarget, targetIdentities[targetIndex])
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
+	// Keep background lease proposals out of Phase D while its seal and
+	// release fan out across both durable data groups. Resume before serving reads.
+	var reserving atomic.Bool
+	for _, node := range nodes {
+		node.coordinate.SetHLCLeaseRenewalBlocker(reserving.Load)
+	}
 	activateProtectedV4RedisPrefixFences(t, nodes, targets)
 	seedV4ResolvedLockHistory(t, ctx, leader)
+	reserving.Store(true)
 	phaseDFloor := activateV4DedicatedPhaseD(t, ctx, tso)
+	reserving.Store(false)
 	assertV4PrepareDrainPending(t, ctx, nodes[targetIndex])
 	for i, node := range nodes {
 		runV4PrepareDrain(node)
@@ -1016,15 +1026,13 @@ func enableV4MVCCQuorum(t *testing.T, rt *clusterbootstrap.GroupRuntime, identit
 	require.NoError(t, watchMVCCActivation(t.Context(), rt, rt.Engine, artifacts))
 }
 
-func enableV4HistoryQuorum(t *testing.T, rt *clusterbootstrap.GroupRuntime, identities []*multiEnablementIdentity, trust mvccActivationTrust) {
+func enableV4HistoryQuorum(t *testing.T, rt *clusterbootstrap.GroupRuntime, identities []*multiEnablementIdentity, trust mvccActivationTrust) error {
 	t.Helper()
 	conf, _, ready := testutil.RequireType[scopedMigrationNativeConfiguration](t, rt.Engine).NativeConfigurationSnapshot()
 	require.True(t, ready)
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-		defer cancel()
-		enableV4HistoryFences(c, ctx, rt)
-	}, enablementE2EWait, 35*time.Millisecond)
+	if err := waitV4HistoryFences(t.Context(), rt); err != nil {
+		return err
+	}
 	st := testutil.RequireType[scopedMigrationActivationStore](t, rt.Store)
 	var publication kv.MigrationDrainPublication
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {
@@ -1043,22 +1051,99 @@ func enableV4HistoryQuorum(t *testing.T, rt *clusterbootstrap.GroupRuntime, iden
 		}
 		require.NoError(collect, proposeScopedMigrationActivation(t.Context(), rt, rt.Engine, st, rt.Engine, &trust, publication))
 	}, enablementE2EWait, 35*time.Millisecond)
+	return nil
 }
 
-// Each idempotent activation attempt carries a fresh Data operation. During
-// initial elections, another local group's authority can revoke that operation.
-func enableV4HistoryFences(c *assert.CollectT, ctx context.Context, rt *clusterbootstrap.GroupRuntime) {
+func waitV4HistoryFences(parent context.Context, rt *clusterbootstrap.GroupRuntime) error {
+	// Bound both idempotent proposals and every retry by one readiness deadline.
+	ctx, cancel := context.WithTimeout(parent, enablementE2EWait)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	var last error
+	for ctx.Err() == nil && time.Now().Before(deadline) {
+		// A fatal error can close the arbiter during backoff without
+		// canceling the parent. Do not replace the last failed proposal
+		// with a new admission error when no retry can run.
+		if _, closed := rt.BootstrapDomain.Admission.RotationStatus(); closed != nil {
+			break
+		}
+		last = enableV4HistoryFences(ctx, rt)
+		if !retryableV4HistoryFailure(last) {
+			break
+		}
+		// Begin also reports ErrClosed while a catalog is still loading.
+		// RotationStatus exposes permanent closure and its latched cause.
+		if _, closed := rt.BootstrapDomain.Admission.RotationStatus(); closed != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(min(35*time.Millisecond, time.Until(deadline))):
+		}
+	}
+	// The retry timer may win the select just as the parent expires.
+	// Report the last failed proposal on either exit from the wait.
+	ended := ctx.Err()
+	if ended == nil && !time.Now().Before(deadline) {
+		ended = context.DeadlineExceeded
+	}
+	// Check again after the wait. The arbiter can latch a failure
+	// during backoff or alongside a non-retryable cancellation.
+	_, closed := rt.BootstrapDomain.Admission.RotationStatus()
+	return errors.Join(ended, last, closed)
+}
+
+func retryableV4HistoryFailure(err error) bool {
+	return errors.IsAny(err, raftadmission.ErrClosed, raftadmission.ErrStale, raftengine.ErrStaleAdmissionTerm,
+		raftengine.ErrLeadershipLost, raftengine.ErrNotLeader, raftengine.ErrLeadershipTransferInProgress,
+		raftengine.ErrVersionCASUnavailable)
+}
+
+func enableV4HistoryFences(ctx context.Context, rt *clusterbootstrap.GroupRuntime) error {
 	owned, finish, err := rt.BootstrapDomain.OperationAdmission(ctx, rt.Spec.ID, kv.AdmissionData)
-	require.NoError(c, err)
-	defer func() { _ = finish(context.Canceled) }()
-	result, err := rt.Engine.Propose(owned, kv.EncodeCommitTSFenceActivation())
-	require.NoError(c, err)
-	require.Nil(c, result.Response)
-	state := rt.Engine.Status()
-	proof := raftengine.VersionCASProof{Term: state.Term, ConfigurationIndex: state.ConfigurationIndex}
-	result, err = rt.Engine.Propose(raftengine.WithVersionCASProof(owned, proof), kv.EncodeMigrationVersionIdentityActivation())
-	require.NoError(c, finish(err))
-	require.Nil(c, result.Response)
+	if err != nil {
+		return errors.Wrap(err, "admit history activation")
+	}
+	// A recording proposer can call FailNow. Release the admission even
+	// when the goroutine exits before either proposal returns.
+	completed := false
+	defer func() {
+		if !completed {
+			_ = finish(context.Canceled)
+		}
+	}()
+	err = proposeV4HistoryFence(owned, rt.Engine, "commit timestamp fence", kv.EncodeCommitTSFenceActivation())
+	if err == nil {
+		state := rt.Engine.Status()
+		proof := raftengine.VersionCASProof{Term: state.Term, ConfigurationIndex: state.ConfigurationIndex}
+		err = proposeV4HistoryFence(raftengine.WithVersionCASProof(owned, proof), rt.Engine,
+			"migration version identity", kv.EncodeMigrationVersionIdentityActivation())
+	}
+	// An election in another local group can revoke just this admission.
+	// Check before finish, which cancels the owned context on every path.
+	if errors.Is(err, context.Canceled) && owned.Err() != nil && ctx.Err() == nil {
+		err = errors.Join(raftadmission.ErrStale, err)
+	}
+	completed = true
+	return finish(err)
+}
+
+func proposeV4HistoryFence(ctx context.Context, proposer raftengine.Proposer, name string, data []byte) error {
+	result, err := proposer.Propose(ctx, data)
+	if err != nil {
+		return errors.Wrap(err, name)
+	}
+	if result == nil {
+		return errors.Errorf("%s: missing result", name)
+	}
+	if result.CommitIndex == 0 {
+		return errors.Errorf("%s: missing commit index", name)
+	}
+	if result.Response != nil {
+		// An FSM rejection is terminal even if it names an admission error.
+		return errors.Errorf("%s: rejected on apply: %v", name, result.Response)
+	}
+	return nil
 }
 
 func v4TestBaseline(t *testing.T, dir string, group uint64) raftbootstrap.BaselineManifest {

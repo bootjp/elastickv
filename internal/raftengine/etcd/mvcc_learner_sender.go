@@ -28,7 +28,7 @@ func (e *Engine) captureMVCCPromotionPredecessor() *raftengine.NativeConfigurati
 	}
 	progress := tracker.ProgressTracker{Config: e.rawNode.Status().Config}
 	index := e.nativeConfigurationIndex
-	if reader, ok := e.fsm.(raftengine.AppliedConfigurationAware); ok {
+	if reader, ok := appliedConfigurationObserver(e.fsm); ok {
 		if applied := reader.AppliedConfigurationIndex(); applied != 0 && applied < index {
 			index = applied
 		}

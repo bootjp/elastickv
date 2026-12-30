@@ -58,8 +58,8 @@ func (f *kvFSM) captureEncryptionCheckpoint(index uint64) error {
 	return nil
 }
 
-// RestoreSnapshotHeader is used only after the engine has verified the whole
-// physical snapshot against its Raft token. Parse errors leave state untouched.
+// RestoreSnapshotHeader accepts a verified snapshot prefix, including the
+// optional encryption checkpoint. Parse errors leave state untouched.
 func (f *kvFSM) RestoreSnapshotHeader(r io.Reader) error {
 	ceiling, cutover, checkpoint, err := ReadSnapshotHeaderWithCheckpoint(bufio.NewReader(r))
 	if err != nil {

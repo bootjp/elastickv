@@ -98,11 +98,14 @@ func TestS3CommitUploadPartReadSet(t *testing.T) {
 }
 
 // This harness sends one offloaded chunk. Inspect the concrete reference,
-// descriptor, and reference-count writes after dispatch accounting.
+// descriptor, pin release and reference-count writes after dispatch accounting.
 func requireOffloadedPartWrite(t *testing.T, req *kv.OperationGroup[kv.OP], u s3OCCReproUpload, body string) {
 	t.Helper()
-	require.Len(t, req.Elems, 3)
-	ref, descriptor, count := req.Elems[0], req.Elems[1], req.Elems[2]
+	require.Len(t, req.Elems, 4)
+	ref, descriptor, release, count := req.Elems[0], req.Elems[1], req.Elems[2], req.Elems[3]
+	require.Equal(t, kv.Del, release.Op)
+	require.True(t, s3keys.ValidChunkBlobPinKey(release.Key))
+	require.Contains(t, req.ReadKeys, release.Key)
 	require.Equal(t, kv.Put, descriptor.Op)
 	require.Equal(t, u.partKey, descriptor.Key)
 	part := decodeS3PartDescriptorOrNil(descriptor.Value)
