@@ -2,11 +2,13 @@ package etcd
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/server/v3/etcdserver/api/snap"
 	"go.etcd.io/etcd/server/v3/storage/wal"
 	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
 	"go.etcd.io/raft/v3/raftpb"
@@ -51,6 +53,75 @@ func inspectSegmentFixture(t *testing.T, dir string) (*OfflineMVCCWAL, error) {
 		return nil, err
 	}
 	return inspectInventoryGeneration(t.Context(), dir, image, nil)
+}
+
+func TestMVCCInventoryIgnoresAbandonedSnapshotMarker(t *testing.T) {
+	for _, retained := range []bool{false, true} {
+		dir := inventorySegmentFixture(t, 2, false, false)
+		walDir, snapDir := filepath.Join(dir, walDirName), filepath.Join(dir, snapDirName)
+		require.NoError(t, os.Mkdir(snapDir, 0o700))
+		w, err := wal.Open(zap.NewNop(), walDir, &walpb.Snapshot{})
+		require.NoError(t, err)
+		_, _, _, err = w.ReadAll()
+		require.NoError(t, err)
+		conf := &raftpb.ConfState{Voters: []uint64{7}}
+		var cut uint64
+		if retained {
+			cut = 2
+			require.NoError(t, w.SaveSnapshot(&walpb.Snapshot{Index: proto.Uint64(cut), Term: proto.Uint64(3), ConfState: conf}))
+			require.NoError(t, snap.New(zap.NewNop(), snapDir).SaveSnap(&raftpb.Snapshot{
+				Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(cut), Term: proto.Uint64(3), ConfState: conf},
+				Data:     []byte("snapshot"),
+			}))
+		}
+		require.NoError(t, w.SaveSnapshot(&walpb.Snapshot{Index: proto.Uint64(100), Term: proto.Uint64(4), ConfState: conf}))
+		require.NoError(t, w.Close())
+		owner, err := AcquireOfflineBaselineOwnership(dir)
+		require.NoError(t, err)
+		result, err := InspectOfflineMVCCWAL(t.Context(), dir, owner, func(io.Reader, uint64, uint64, bool) (string, error) {
+			return "fixture", nil
+		})
+		require.NoError(t, owner.Close())
+		require.NoError(t, err)
+		require.Equal(t, cut, result.SnapshotIndex)
+		require.Equal(t, uint64(2), result.LastIndex)
+		require.Equal(t, uint64(2), result.Commit)
+	}
+}
+
+func TestMVCCInventoryReceivedSnapshotSupersedesUncommittedEntry(t *testing.T) {
+	dir := t.TempDir()
+	walDir, snapDir := filepath.Join(dir, walDirName), filepath.Join(dir, snapDirName)
+	require.NoError(t, os.Mkdir(snapDir, 0o700))
+	w, err := wal.Create(zap.NewNop(), walDir, nil)
+	require.NoError(t, err)
+	change, err := proto.Marshal(&raftpb.ConfChange{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(7)})
+	require.NoError(t, err)
+	require.NoError(t, w.Save(&raftpb.HardState{Term: proto.Uint64(1), Commit: proto.Uint64(1)}, []*raftpb.Entry{
+		{Index: proto.Uint64(1), Term: proto.Uint64(1), Type: raftpb.EntryConfChange.Enum(), Data: change},
+		{Index: proto.Uint64(2), Term: proto.Uint64(1), Type: raftpb.EntryNormal.Enum(), Data: []byte("uncommitted")},
+	}))
+	conf := &raftpb.ConfState{Voters: []uint64{7}}
+	require.NoError(t, w.SaveSnapshot(&walpb.Snapshot{Index: proto.Uint64(2), Term: proto.Uint64(2), ConfState: conf}))
+	require.NoError(t, snap.New(zap.NewNop(), snapDir).SaveSnap(&raftpb.Snapshot{
+		Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(2), Term: proto.Uint64(2), ConfState: conf},
+		Data:     []byte("received snapshot"),
+	}))
+	require.NoError(t, w.Save(&raftpb.HardState{Term: proto.Uint64(2), Commit: proto.Uint64(2)}, nil))
+	require.NoError(t, w.Close())
+
+	owner, err := AcquireOfflineBaselineOwnership(dir)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, owner.Close()) }()
+	result, err := InspectOfflineMVCCWAL(t.Context(), dir, owner, func(io.Reader, uint64, uint64, bool) (string, error) {
+		return "fixture", nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), result.SnapshotIndex)
+	require.Equal(t, uint64(2), result.SnapshotTerm)
+	require.Equal(t, uint64(2), result.Commit)
+	require.Equal(t, []string{"7"}, result.Voters)
+	require.Zero(t, result.ConfigurationIndex)
 }
 
 func TestMVCCInventorySegmentStart(t *testing.T) {

@@ -294,6 +294,9 @@ func (w *baselineWALImage) consumeValue(record *walpb.Record) error {
 			return errors.WithStack(err)
 		}
 		w.observeGenesis(snapshot)
+		if w.inventory != nil {
+			w.inventory.snapshotPriorCommit[snapshot] = w.hardState.GetCommit()
+		}
 		w.snapshots = append(w.snapshots, snapshot)
 	default:
 		return errors.Wrap(ErrOfflineBaseline, "unknown WAL record")

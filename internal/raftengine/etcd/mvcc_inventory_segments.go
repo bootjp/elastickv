@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/cockroachdb/errors"
+	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -18,7 +19,7 @@ func readInventoryWAL(ctx context.Context, dir string) (*baselineWALImage, error
 	image := newBaselineWALImage()
 	image.scanContext = ctx
 	image.keepPayloads = true
-	image.inventory = &inventoryReplay{}
+	image.inventory = &inventoryReplay{snapshotPriorCommit: make(map[*walpb.Snapshot]uint64)}
 	image.segmentWitness = sha256.New()
 	_, _ = image.segmentWitness.Write([]byte("elastickv/mvcc/wal-physical/v1\x00"))
 	retried := make(map[uint64]*raftpb.Entry)
@@ -44,6 +45,7 @@ func readInventoryWAL(ctx context.Context, dir string) (*baselineWALImage, error
 		return nil, err
 	}
 	image.inspectEntry = nil
+	image.snapshots = image.inventory.committedSnapshots(image.snapshots, image.hardState.GetCommit())
 	return image, nil
 }
 
@@ -51,9 +53,29 @@ func readInventoryWAL(ctx context.Context, dir string) (*baselineWALImage, error
 // before later entries can repair them, starting at the last eligible segment.
 type inventoryStart struct{ entries, snapshots int }
 type inventoryReplay struct {
-	stateSegment int
-	starts       []inventoryStart
-	indexes      []uint64
+	stateSegment        int
+	starts              []inventoryStart
+	indexes             []uint64
+	snapshotPriorCommit map[*walpb.Snapshot]uint64
+}
+
+// A receiver can durably write a snapshot marker before its HardState.
+// Native recovery ignores markers above commit, even after removing the
+// unpublished snapshot files. Keep segment-start offsets in the same view.
+func (r *inventoryReplay) committedSnapshots(markers []*walpb.Snapshot, commit uint64) []*walpb.Snapshot {
+	offsets := make([]int, len(markers)+1)
+	committed := markers[:0]
+	for i, marker := range markers {
+		offsets[i] = len(committed)
+		if marker.GetIndex() <= commit {
+			committed = append(committed, marker)
+		}
+	}
+	offsets[len(markers)] = len(committed)
+	for i := range r.starts {
+		r.starts[i].snapshots = offsets[r.starts[i].snapshots]
+	}
+	return committed
 }
 
 func validateInventorySegmentStart(image *baselineWALImage, snapshot *raftpb.Snapshot) error {

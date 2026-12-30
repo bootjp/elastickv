@@ -277,17 +277,32 @@ func validateInventoryMarker(image *baselineWALImage, snapshot *raftpb.Snapshot)
 	if err := validateInventoryPrefixTerms(image, index, term); err != nil {
 		return err
 	}
-	if entry := image.entries[index]; entry != nil && entry.GetTerm() != term {
-		return errors.New("snapshot term differs from retained entry")
-	}
 	// Match the most recent WAL marker, as loadPersistedSnapshotMarker
 	// does, and check the route and enrollment fences before reporting it.
 	for _, marker := range slices.Backward(image.snapshots) {
 		if marker.GetIndex() == index && marker.GetTerm() == term {
+			if !inventoryCutTermMatches(image, index, term) && !snapshotReplacesUncommittedEntry(image, marker) {
+				return errors.New("snapshot term differs from retained entry")
+			}
 			return validateInventorySnapshotEvidence(marker, snapshot)
 		}
 	}
 	return errors.New("snapshot marker missing")
+}
+
+func inventoryCutTermMatches(image *baselineWALImage, index, term uint64) bool {
+	entry := image.entries[index]
+	return entry == nil || entry.GetTerm() == term
+}
+
+// A received snapshot can replace an older entry at an uncommitted cut.
+// A local snapshot of committed history must still match the retained term.
+func snapshotReplacesUncommittedEntry(image *baselineWALImage, marker *walpb.Snapshot) bool {
+	if image.inventory == nil {
+		return false
+	}
+	priorCommit, found := image.inventory.snapshotPriorCommit[marker]
+	return found && marker.GetIndex() > priorCommit
 }
 
 func validateInventoryPrefixTerms(image *baselineWALImage, index, term uint64) error {
@@ -359,7 +374,9 @@ func inventoryConfiguration(image *baselineWALImage, snapshot *raftpb.Snapshot) 
 	if err != nil {
 		return nil, 0, err
 	}
-	retained := inventoryHasPrefix(image, meta.GetIndex())
+	// A conflicting entry at the cut makes the retained history unsuitable
+	// for proving the configuration epoch of the received snapshot.
+	retained := inventoryCutTermMatches(image, meta.GetIndex(), meta.GetTerm()) && inventoryHasPrefix(image, meta.GetIndex())
 	tailChange := baselineTailChangesConfiguration(image, meta.GetIndex())
 	// Bootstrap can derive the epoch from the tail alone. Inventory must
 	// also check the snapshot against any complete retained history.

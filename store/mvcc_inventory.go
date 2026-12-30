@@ -423,6 +423,9 @@ func (s *pebbleStore) inspectInventoryActivation(out *OfflineMVCCInventory, form
 func inventoryRowEncryption(key, value []byte) (bool, error) {
 	if pebbleMemComparableKeys.isMeta(key) {
 		raw := pebbleMemComparableKeys.rawMetadata(key)
+		if bytes.Equal(raw, metaPendingMinRetainedTSBytes) && len(value) < timestampSize {
+			return false, errors.New("truncated pending MVCC retention marker")
+		}
 		if !IsRaftControlMetadataKey(raw) {
 			return bytes.Equal(raw, encryptionCheckpointKey) || encryption.IsRegistryKey(raw), nil
 		}

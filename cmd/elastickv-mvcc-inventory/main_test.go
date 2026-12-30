@@ -81,6 +81,11 @@ func TestInventorySuccessOutput(t *testing.T) {
 	var out bytes.Buffer
 	require.Equal(t, 0, run(t.Context(), []string{"--raft-data-dir", dir}, &out))
 	require.JSONEq(t, out.String(), string(runInventoryProcess(t, 0, "--raft-data-dir", dir)))
+	other := filepath.Join(t.TempDir(), "other-group")
+	extra := runInventoryProcess(t, 2, "--raft-data-dir", dir, other)
+	require.Contains(t, string(extra), "Usage:")
+	require.NotContains(t, string(extra), dir)
+	require.NotContains(t, string(extra), other)
 	require.Equal(t, 1, run(t.Context(), []string{"--raft-data-dir", dir}, failedInventoryWriter{}))
 	// Decode the wire contract independently of the producer's JSON tags.
 	var report struct {

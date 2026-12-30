@@ -553,6 +553,49 @@ func TestMVCCInventoryExternalOrigin(t *testing.T) {
 	}
 }
 
+func TestMVCCInventoryCompletedExternalOrigin(t *testing.T) {
+	root := t.TempDir()
+	source, err := store.NewPebbleStore(filepath.Join(root, "source"))
+	require.NoError(t, err)
+	require.NoError(t, testutil.RequireType[interface{ SetDurableAppliedIndex(uint64) error }](t, source).SetDurableAppliedIndex(8))
+	physical, err := source.Snapshot()
+	require.NoError(t, err)
+	var payload bytes.Buffer
+	_, err = payload.Write(binary.BigEndian.AppendUint64([]byte("EKVTHLC1"), 1))
+	require.NoError(t, err)
+	_, err = physical.WriteTo(&payload)
+	require.NoError(t, err)
+	require.NoError(t, physical.Close())
+	require.NoError(t, source.Close())
+	input := filepath.Join(root, "physical.fsm")
+	require.NoError(t, os.WriteFile(input, payload.Bytes(), 0o600))
+	dir := filepath.Join(root, "destination")
+	result, err := etcd.PreparePhysicalSnapshotRestore(etcd.PhysicalSnapshotRestoreOptions{
+		Context: t.Context(), InputFSMPath: input, DataDir: dir, Index: 42, Term: 7,
+		Peers: []etcd.Peer{{NodeID: 7, ID: "n7", Address: "127.0.0.1:12007"}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(raftbootstrap.MarkerLegacyFenced), 0o600))
+	origin, err := json.Marshal(map[string]any{
+		"version": 2, "index": 42, "term": 7, "crc32c": result.CRC32C,
+		"fsm_payload_sha256": result.PayloadSHA256, "completed": true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "external-restore-origin.json"), origin, 0o600))
+
+	destination, err := store.NewPebbleStore(filepath.Join(dir, BootstrapOfflineDataPath))
+	require.NoError(t, err)
+	require.NoError(t, testutil.RequireType[interface{ SetDurableAppliedIndex(uint64) error }](t, destination).SetDurableAppliedIndex(42))
+	require.NoError(t, destination.Close())
+	report := inspectInventoryCopy(t, dir)
+	require.NotNil(t, report.WAL, report.Blockers)
+	require.NotNil(t, report.FSM, report.Blockers)
+	require.True(t, report.WAL.ExternalOrigin)
+	require.Equal(t, uint64(42), report.WAL.SnapshotIndex)
+	require.Equal(t, "EKVPBBL2", report.WAL.SnapshotFormat)
+	require.Contains(t, report.Blockers, "verify_external_receipt")
+}
+
 func TestMVCCInventoryConfigurationMembers(t *testing.T) {
 	r := MVCCInventory{WAL: &etcd.OfflineMVCCWAL{Commit: 4, ConfigurationIndex: 3, Voters: []string{"7"}, Learners: []string{"8"}}, FSM: &store.OfflineMVCCInventory{AppliedIndex: 4, ConfigurationIndex: 3, ConfigurationMembers: []uint64{7, 8}, History: &store.OfflineMVCCHistory{}}}
 	r.checkFSM()
