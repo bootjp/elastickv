@@ -313,3 +313,7 @@ const HLCLeasePayloadSize = 8
 func IsHLCLeaseFrame(data []byte) bool {
 	return len(data) == 1+HLCLeasePayloadSize && data[0] == HLCLeaseTag
 }
+
+// ReadWatermarkAdvanceTag identifies a normal entry that advances only the
+// durable read timestamp watermark.
+const ReadWatermarkAdvanceTag byte = 0x17

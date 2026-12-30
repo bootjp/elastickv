@@ -33,6 +33,7 @@ type MVCCInventory struct {
 	WAL                *etcd.OfflineMVCCWAL        `json:"raft,omitempty"`
 	FSM                *store.OfflineMVCCInventory `json:"fsm,omitempty"`
 	snapshotActivation *store.OfflineMVCCActivation
+	snapshotNativeV2   bool
 }
 
 type MVCCInventoryFiles struct {
@@ -133,8 +134,8 @@ func (r *MVCCInventory) inspectLocked(ctx context.Context, dir string, owner io.
 	if !r.inspectInventoryFiles(dir) || len(r.Files.Pending) > 0 {
 		return
 	}
-	wal, err := etcd.InspectOfflineMVCCWAL(ctx, dir, owner, func(payload io.Reader, minimum, index uint64, external bool) (string, error) {
-		return r.inspectSnapshot(ctx, payload, minimum, index, external)
+	wal, err := etcd.InspectOfflineMVCCWAL(ctx, dir, owner, func(payload io.Reader, minimum, index, watermark uint64, external bool) (string, error) {
+		return r.inspectSnapshot(ctx, payload, minimum, index, watermark, external)
 	})
 	if errors.Is(err, store.ErrInventorySnapshotProtection) {
 		r.block("verify_protection")
@@ -175,9 +176,20 @@ func (r *MVCCInventory) readInventoryFSM(ctx context.Context, dir string) {
 		return
 	}
 	r.checkFSM()
-	if r.snapshotActivation != nil && (r.FSM.Activation == nil || *r.snapshotActivation != *r.FSM.Activation) {
+	if r.snapshotActivationMismatch() {
 		r.block("snapshot_activation_mismatch")
 	}
+}
+
+func (r *MVCCInventory) snapshotActivationMismatch() bool {
+	if !r.snapshotNativeV2 {
+		return false
+	}
+	live := r.FSM.Activation
+	if r.snapshotActivation == nil {
+		return live != nil && live.Index <= r.WAL.SnapshotIndex
+	}
+	return live == nil || *r.snapshotActivation != *live
 }
 
 func (r *MVCCInventory) inspectInventoryFiles(dir string) bool {
@@ -416,7 +428,7 @@ func (r *MVCCInventory) matchesConfigurationMembers() bool {
 	return true
 }
 
-func (r *MVCCInventory) inspectSnapshot(ctx context.Context, payload io.Reader, minimum, index uint64, external bool) (string, error) {
+func (r *MVCCInventory) inspectSnapshot(ctx context.Context, payload io.Reader, minimum, index, watermark uint64, external bool) (string, error) {
 	reader := bufio.NewReader(payload)
 	_, cutover, cp, readErr := kv.ReadSnapshotHeaderWithCheckpoint(reader)
 	if readErr != nil {
@@ -425,8 +437,9 @@ func (r *MVCCInventory) inspectSnapshot(ctx context.Context, payload io.Reader, 
 	if cutover != 0 || cp != (encryption.SnapshotCheckpoint{}) {
 		r.block("verify_encryption")
 	}
-	format, activation, err := store.InspectMVCCSnapshotEvidence(ctx, reader, minimum, index, external)
-	if !external {
+	format, activation, err := store.InspectMVCCSnapshotEvidence(ctx, reader, minimum, index, watermark, external)
+	if !external && format == "EKVPBBL2" && err == nil {
+		r.snapshotNativeV2 = true
 		r.snapshotActivation = activation
 	}
 	return format, errors.WithStack(err)

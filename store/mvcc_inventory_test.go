@@ -143,7 +143,7 @@ func TestMVCCInventorySnapshot(t *testing.T) {
 	require.NoError(t, err)
 	_, err = InspectMVCCSnapshotRange(t.Context(), bytes.NewReader(original), 6, 7)
 	require.Error(t, err)
-	format, _, err = InspectMVCCSnapshotEvidence(t.Context(), bytes.NewReader(original), 42, 42, true)
+	format, _, err = InspectMVCCSnapshotEvidence(t.Context(), bytes.NewReader(original), 42, 42, 0, true)
 	require.NoError(t, err)
 	require.Equal(t, "EKVPBBL2", format)
 	damaged := bytes.Clone(original)

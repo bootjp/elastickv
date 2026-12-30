@@ -25,7 +25,7 @@ func TestMVCCInventoryWAL(t *testing.T) {
 		require.NoError(t, os.MkdirAll(cacheDir, 0o700))
 		saveRestartDigest(cacheDir, [32]byte{1})
 		require.FileExists(t, filepath.Join(cacheDir, restartHeaderFile))
-		read := func(r io.Reader, _, index uint64, _ bool) (string, error) {
+		read := func(r io.Reader, _, index, _ uint64, _ bool) (string, error) {
 			require.Equal(t, uint64(3), index)
 			data, err := io.ReadAll(r)
 			require.NoError(t, err)
@@ -53,6 +53,18 @@ func TestMVCCInventoryWAL(t *testing.T) {
 		_, err = InspectOfflineMVCCWAL(t.Context(), o.DataDir, o.Ownership, read)
 		require.ErrorIs(t, err, ErrOfflineMVCCSnapshotPending)
 	}
+}
+
+func TestMVCCInventoryJointMembershipJSON(t *testing.T) {
+	wire, err := json.Marshal(OfflineMVCCWAL{Outgoing: []string{"7", "8"}, LearnersNext: []string{"8"}})
+	require.NoError(t, err)
+	var got struct {
+		Outgoing     []string `json:"outgoing_voters"`
+		LearnersNext []string `json:"learners_next"`
+	}
+	require.NoError(t, json.Unmarshal(wire, &got))
+	require.Equal(t, []string{"7", "8"}, got.Outgoing)
+	require.Equal(t, []string{"8"}, got.LearnersNext)
 }
 
 func TestMVCCInventoryCommittedMembersOnly(t *testing.T) {
@@ -89,7 +101,7 @@ func TestMVCCInventoryReferencedSnapshot(t *testing.T) {
 	b, _, err := readMVCCWALRecoveryBoundary(t.Context(), o.DataDir)
 	require.NoError(t, err)
 	var classifiedExternal bool
-	classify := func(r io.Reader, _, index uint64, external bool) (string, error) {
+	classify := func(r io.Reader, _, index, _ uint64, external bool) (string, error) {
 		classifiedExternal = external
 		// Even when the classifier only needs the prefix, the boundary
 		// must include all bytes of the referenced snapshot.
@@ -164,7 +176,7 @@ func TestMVCCInventoryRejectsWALReplacementDuringClassification(t *testing.T) {
 	replacement := filepath.Join(t.TempDir(), "wal-copy")
 	require.NoError(t, os.WriteFile(replacement, content, 0o600))
 
-	_, err = InspectOfflineMVCCWAL(t.Context(), o.DataDir, o.Ownership, func(io.Reader, uint64, uint64, bool) (string, error) {
+	_, err = InspectOfflineMVCCWAL(t.Context(), o.DataDir, o.Ownership, func(io.Reader, uint64, uint64, uint64, bool) (string, error) {
 		require.NoError(t, os.Rename(replacement, walPath))
 		return "fixture", nil
 	})
@@ -358,10 +370,19 @@ func TestMVCCInventoryRetainedTerms(t *testing.T) {
 
 func TestMVCCInventoryEmptySuffix(t *testing.T) {
 	image := newBaselineWALImage()
+	image.entries[2] = &raftpb.Entry{Type: raftpb.EntryNormal.Enum(), Data: []byte("write")}
 	image.entries[3] = &raftpb.Entry{Type: raftpb.EntryNormal.Enum()}
-	require.Equal(t, uint64(2), inventoryMinimumApplied(image, 3))
+	image.entries[4] = &raftpb.Entry{Type: raftpb.EntryNormal.Enum()}
+	minimum, watermark := inventorySnapshotBounds(image, 4)
+	require.Equal(t, uint64(2), minimum)
+	require.Zero(t, watermark)
 	image.entries[3].Data = []byte("write")
-	require.Equal(t, uint64(3), inventoryMinimumApplied(image, 3))
+	minimum, _ = inventorySnapshotBounds(image, 4)
+	require.Equal(t, uint64(3), minimum)
 	image.entries[3] = &raftpb.Entry{Type: raftpb.EntryConfChange.Enum()}
-	require.Equal(t, uint64(3), inventoryMinimumApplied(image, 3))
+	minimum, _ = inventorySnapshotBounds(image, 4)
+	require.Equal(t, uint64(3), minimum)
+	delete(image.entries, 4)
+	minimum, _ = inventorySnapshotBounds(image, 4)
+	require.Zero(t, minimum)
 }

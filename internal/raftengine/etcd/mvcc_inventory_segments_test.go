@@ -78,7 +78,7 @@ func TestMVCCInventoryIgnoresAbandonedSnapshotMarker(t *testing.T) {
 		require.NoError(t, w.Close())
 		owner, err := AcquireOfflineBaselineOwnership(dir)
 		require.NoError(t, err)
-		result, err := InspectOfflineMVCCWAL(t.Context(), dir, owner, func(io.Reader, uint64, uint64, bool) (string, error) {
+		result, err := InspectOfflineMVCCWAL(t.Context(), dir, owner, func(io.Reader, uint64, uint64, uint64, bool) (string, error) {
 			return "fixture", nil
 		})
 		require.NoError(t, owner.Close())
@@ -113,7 +113,7 @@ func TestMVCCInventoryReceivedSnapshotSupersedesUncommittedEntry(t *testing.T) {
 	owner, err := AcquireOfflineBaselineOwnership(dir)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, owner.Close()) }()
-	result, err := InspectOfflineMVCCWAL(t.Context(), dir, owner, func(io.Reader, uint64, uint64, bool) (string, error) {
+	result, err := InspectOfflineMVCCWAL(t.Context(), dir, owner, func(io.Reader, uint64, uint64, uint64, bool) (string, error) {
 		return "fixture", nil
 	})
 	require.NoError(t, err)

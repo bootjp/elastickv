@@ -722,7 +722,7 @@ func TestMVCCInventoryOuterCutover(t *testing.T) {
 	checkpoint = append(checkpoint, digest[:]...)
 	for i, hdr := range [][]byte{v1, v2, checkpoint} {
 		var report MVCCInventory
-		format, err := report.inspectSnapshot(t.Context(), io.MultiReader(bytes.NewReader(hdr), bytes.NewReader(image.Bytes())), 2, 2, false)
+		format, err := report.inspectSnapshot(t.Context(), io.MultiReader(bytes.NewReader(hdr), bytes.NewReader(image.Bytes())), 2, 2, 0, false)
 		require.NoError(t, err)
 		require.Equal(t, "EKVPBBL2", format)
 		if i == 0 {
@@ -734,23 +734,38 @@ func TestMVCCInventoryOuterCutover(t *testing.T) {
 }
 
 func TestMVCCInventoryEmptySnapshotTail(t *testing.T) {
-	testInventoryEmptySnapshotTail(t, 1, []byte{}, false)
-	testInventoryEmptySnapshotTail(t, 2, []byte{}, true)
 	envelope := binary.BigEndian.AppendUint64([]byte{1}, 1)
 	lease := binary.BigEndian.AppendUint64(append(bytes.Clone(envelope), raftengine.HLCLeaseTag), 12)
-	testInventoryEmptySnapshotTail(t, 2, lease, true)
-	testInventoryEmptySnapshotTail(t, 2, lease[:len(lease)-1], false)
-	// A framed payload of the same size can change durable state.
-	other := append(bytes.Clone(envelope), kv.EncodeWatermarkAdvance(12)...)
-	testInventoryEmptySnapshotTail(t, 2, other, false)
+	watermark := append(bytes.Clone(envelope), kv.EncodeWatermarkAdvance(12)...)
+	for _, tc := range []struct {
+		name               string
+		applied, watermark uint64
+		tail               []byte
+		retained, valid    bool
+	}{
+		{"older than retained write", 1, 0, []byte{}, true, false},
+		{"trailing no-op", 2, 0, []byte{}, true, true},
+		{"received without volatile entry", 2, 0, []byte{}, false, true},
+		{"HLC lease", 2, 0, lease, true, true},
+		{"invalid HLC lease", 2, 0, lease[:len(lease)-1], true, false},
+		{"unapplied watermark", 2, 0, watermark, true, false},
+		{"already applied watermark", 2, 12, watermark, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testInventoryEmptySnapshotTail(t, tc.applied, tc.watermark, tc.tail, tc.retained, tc.valid)
+		})
+	}
 }
 
-func testInventoryEmptySnapshotTail(t *testing.T, applied uint64, tail []byte, valid bool) {
+func testInventoryEmptySnapshotTail(t *testing.T, applied, watermark uint64, tail []byte, retained, valid bool) {
 	t.Helper()
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(raftbootstrap.MarkerLegacyFenced), 0o600))
 	st, err := store.NewPebbleStore(filepath.Join(dir, BootstrapOfflineDataPath))
 	require.NoError(t, err)
+	if watermark != 0 {
+		require.NoError(t, st.PutAt(t.Context(), []byte("watermark-evidence"), []byte("value"), watermark, 0))
+	}
 	require.NoError(t, testutil.RequireType[interface{ SetDurableAppliedIndex(uint64) error }](t, st).SetDurableAppliedIndex(applied))
 	image, err := st.Snapshot()
 	require.NoError(t, err)
@@ -760,7 +775,7 @@ func testInventoryEmptySnapshotTail(t *testing.T, applied uint64, tail []byte, v
 	require.NoError(t, image.Close())
 	require.NoError(t, testutil.RequireType[interface{ SetDurableAppliedIndex(uint64) error }](t, st).SetDurableAppliedIndex(3))
 	require.NoError(t, st.Close())
-	inventoryFixtureWAL(t, dir, body.Bytes(), true, nil, tail)
+	inventoryFixtureWAL(t, dir, body.Bytes(), retained, nil, tail)
 	report := inspectInventoryCopy(t, dir)
 	if !valid {
 		require.Contains(t, report.Blockers, "invalid_raft_generation")
@@ -768,7 +783,11 @@ func testInventoryEmptySnapshotTail(t *testing.T, applied uint64, tail []byte, v
 		require.Nil(t, report.FSM)
 		return
 	}
-	require.Empty(t, report.Blockers)
+	if retained {
+		require.Empty(t, report.Blockers)
+	} else {
+		require.Equal(t, []string{"configuration_epoch_unknown"}, report.Blockers)
+	}
 	require.NotNil(t, report.WAL)
 	require.Equal(t, uint64(3), report.WAL.SnapshotIndex)
 	require.Equal(t, "EKVPBBL2", report.WAL.SnapshotFormat)
@@ -927,6 +946,26 @@ func TestMVCCInventorySnapshotActivationMatchesFSM(t *testing.T) {
 	require.NotNil(t, report.FSM)
 	require.NotNil(t, report.FSM.Activation)
 	require.Contains(t, report.Blockers, "snapshot_activation_mismatch")
+}
+
+func TestMVCCInventoryActivationConsistencyAtSnapshotCut(t *testing.T) {
+	activation := store.OfflineMVCCActivation{Group: 1, Index: 2, Term: 3, EntryDigest: "first"}
+	report := MVCCInventory{
+		WAL:              &etcd.OfflineMVCCWAL{SnapshotIndex: 2},
+		FSM:              &store.OfflineMVCCInventory{Activation: &activation},
+		snapshotNativeV2: true,
+	}
+	require.True(t, report.snapshotActivationMismatch(), "the snapshot omitted an already applied activation")
+	report.WAL.SnapshotIndex = 1
+	require.False(t, report.snapshotActivationMismatch(), "the activation followed the snapshot")
+	report.WAL.SnapshotIndex = 2
+	report.snapshotNativeV2 = false
+	require.False(t, report.snapshotActivationMismatch(), "external snapshots do not carry a destination activation")
+	report.snapshotNativeV2 = true
+	changed := activation
+	changed.EntryDigest = "second"
+	report.snapshotActivation = &changed
+	require.True(t, report.snapshotActivationMismatch(), "the entry digest must also match")
 }
 
 func TestMVCCInventoryClosesStoreAfterInspectionPanic(t *testing.T) {
