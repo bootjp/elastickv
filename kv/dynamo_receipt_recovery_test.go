@@ -210,3 +210,47 @@ func TestDynamoReceiptPreservesUnrelatedOnlineMigration(t *testing.T) {
 		require.Equal(t, sealed, session.Sealed)
 	}
 }
+
+func TestDynamoReceiptInvalidatesOverlappingOnlineMigration(t *testing.T) {
+	ctx := t.Context()
+	key := []byte(DynamoItemPrefix + "aaa|1|item")
+	session := onlineRegressionSession()
+	session.RouteStart = dynamoRouteKey(key)
+	session.RouteEnd = store.PrefixScanEnd(session.RouteStart)
+	st := g17OpenStore(t, t.TempDir())
+	f := g17FSM(t, st, WithRouteHistory(nil, 1))
+	require.NoError(t, f.RecordAppliedConfiguration(9))
+	applier, ok := st.(store.RaftEntryApplier)
+	require.True(t, ok)
+	readiness, ok := st.(store.MigrationTargetReadinessRaftWriter)
+	require.True(t, ok)
+	require.NoError(t, applier.ApplyRaftEntry(ctx, 10, func(tx context.Context) error {
+		if err := store.StartOnlineMigrationSession(tx, st, session); err != nil {
+			return err
+		}
+		return readiness.ApplyTargetStagedReadinessAt(tx, store.TargetStagedReadinessState{
+			JobID: 9, MigrationJobID: 9, Armed: true, TrackWrites: true, RetentionPinTS: 1,
+			MinWriteTSExclusive: 1, RouteStart: session.RouteStart, RouteEnd: session.RouteEnd,
+		}, 10)
+	}))
+	n := raftengine.NativeConfiguration{Index: 9, Voters: []uint64{1}}
+	f.SetApplyIndex(12)
+	require.Nil(t, f.Apply(attemptMarker(1, n)))
+	f.SetApplyIndex(13)
+	require.Nil(t, f.Apply(dynamoFormat.marker(1, n)))
+
+	require.ErrorIs(t, applyItemAttempt(t, f, itemReceiptRequest(key, 20, 30, 0, "value")), ErrRouteCutoverPending)
+	_, err := st.GetAt(ctx, key, 30)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
+	session, err = store.ReadOnlineMigrationSession(ctx, st, 9)
+	require.NoError(t, err)
+	require.Equal(t, "unsupported data entry", session.Invalid)
+	require.False(t, session.Sealed)
+
+	idx, present := g17AppliedIndex(t, st)
+	require.True(t, present)
+	require.ErrorIs(t, applier.ApplyRaftEntry(ctx, idx+1, func(tx context.Context) error {
+		_, err := store.SealOnlineMigrationSession(tx, st, 9, 9)
+		return err
+	}), store.ErrOnlineMigrationInvalid)
+}
