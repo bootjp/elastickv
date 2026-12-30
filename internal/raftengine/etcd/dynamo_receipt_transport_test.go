@@ -3,6 +3,7 @@ package etcd
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"testing"
 
 	pb "github.com/bootjp/elastickv/proto"
@@ -126,5 +127,37 @@ func TestDynamoReceiptPeerSessionDecoder(t *testing.T) {
 	} {
 		_, err = peerDecodeRoute(7, msg, false, learner)
 		require.Error(t, err)
+	}
+}
+
+type activatedPipelineReceiptFSM struct {
+	testStateMachine
+	rejection error
+}
+
+func (f *activatedPipelineReceiptFSM) ValidateDynamoReceiptRecovery(group uint64, required bool) error {
+	if group != 7 || !required {
+		return f.rejection
+	}
+	return nil
+}
+
+func TestDynamoReceiptPipelineStartupRequiresMatchingWire(t *testing.T) {
+	for _, group := range []uint64{0, 7} {
+		e := newPipelineAdmissionFixture(t)
+		rejection := errors.New("active item receipts require matching transport")
+		e.fsm = &activatedPipelineReceiptFSM{rejection: rejection}
+		e.groupID = 7
+		e.dynamoReceiptGroup = group
+		require.NoError(t, e.queuePipelineStartup(false))
+		require.Len(t, e.storagePipeline.applyDeferred, 1)
+		task := e.storagePipeline.applyDeferred[0]
+		t.Cleanup(task.permit.Release)
+		_, err := task.work.run()
+		if group == 0 {
+			require.ErrorIs(t, err, rejection)
+		} else {
+			require.NoError(t, err)
+		}
 	}
 }

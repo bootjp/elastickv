@@ -189,3 +189,24 @@ func TestDynamoReceiptRejectDifferentConfigurationAtApply(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, got)
 }
+
+func TestDynamoReceiptPreservesUnrelatedOnlineMigration(t *testing.T) {
+	for _, sealed := range []bool{false, true} {
+		f, st := onlineRegressionFSM(t, sealed)
+		ctx := t.Context()
+		key := []byte(DynamoItemPrefix + "aaa|1|item")
+		n := raftengine.NativeConfiguration{Index: 9, Voters: []uint64{1}}
+		f.SetApplyIndex(12)
+		require.Nil(t, f.Apply(attemptMarker(1, n)))
+		f.SetApplyIndex(13)
+		require.Nil(t, f.Apply(dynamoActivationMarker(1, n)))
+		require.NoError(t, applyItemAttempt(t, f, itemReceiptRequest(key, 20, 30, 0, "value")))
+		val, err := st.GetAt(ctx, key, 30)
+		require.NoError(t, err)
+		require.Equal(t, "value", string(val))
+		session, err := store.ReadOnlineMigrationSession(ctx, st, 9)
+		require.NoError(t, err)
+		require.Empty(t, session.Invalid)
+		require.Equal(t, sealed, session.Sealed)
+	}
+}

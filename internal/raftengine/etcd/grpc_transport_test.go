@@ -1776,6 +1776,12 @@ func TestSendSnapshotReaderChunksTrailingPartialChunk(t *testing.T) {
 // (3) is the real acceptance criterion — (1) and (2) are stepping stones.
 func TestStreamFSMSnapshotOverGRPCRestoresFollowerFSM(t *testing.T) {
 	t.Parallel()
+	t.Run("legacy", func(t *testing.T) { checkFileSnapshotRestore(t, 0) })
+	t.Run("required", func(t *testing.T) { checkFileSnapshotRestore(t, 7) })
+}
+
+func checkFileSnapshotRestore(t *testing.T, group uint64) {
+	t.Helper()
 	// Seed a sender-side state machine with known entries and serialize it
 	// through its own Snapshot() codec so the payload format matches what
 	// Restore expects.
@@ -1809,6 +1815,7 @@ func TestStreamFSMSnapshotOverGRPCRestoresFollowerFSM(t *testing.T) {
 
 	recvTransport := NewGRPCTransport(nil)
 	recvTransport.snapshotChunkSize = chunkSize
+	recvTransport.dynamoReceiptGroup = group
 	recvTransport.SetSpoolDir(t.TempDir())
 
 	receiverFSM := &testStateMachine{}
@@ -1829,6 +1836,7 @@ func TestStreamFSMSnapshotOverGRPCRestoresFollowerFSM(t *testing.T) {
 
 	sendTransport := NewGRPCTransport([]Peer{{NodeID: 2, Address: lis.Addr().String()}})
 	sendTransport.snapshotChunkSize = chunkSize
+	sendTransport.dynamoReceiptGroup = group
 	t.Cleanup(func() { require.NoError(t, sendTransport.Close()) })
 
 	openFn := func(index uint64) (io.ReadCloser, error) {
