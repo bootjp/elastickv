@@ -395,6 +395,8 @@ func TestItemWriteDedupFirstLockVerdict(t *testing.T) {
 	_, verdict := tm.Commit(t.Context(), []*pb.Request{req})
 	require.ErrorIs(t, verdict, kv.ErrTxnLocked)
 	require.True(t, kv.IsCertifiedOnePhaseConflict(verdict))
+	require.True(t, reconcileFirstItemFailure(true, 12, verdict))
+	require.False(t, reconcileFirstItemFailure(true, 12, kv.ErrTxnLocked))
 	checkItemStampedLock(t, verdict)
 	for _, item := range []bool{false, true} {
 		checkItemForwardLockVerdict(t, req, verdict, item)

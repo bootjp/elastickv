@@ -11,6 +11,7 @@ import (
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
 )
@@ -45,6 +46,8 @@ func TestDynamoReceiptQuorumAndChange(t *testing.T) {
 	require.NoError(t, g.activateAttempts(ctx, ready))
 	require.ErrorIs(t, g.activateDynamoReceipts(ctx, missing), context.DeadlineExceeded)
 	assertInactive()
+	checkV4WhileItemReceiptsPending(t, ctx, g)
+
 	n, _, ok := g.attemptCut()
 	require.True(t, ok)
 	marker := dynamoActivationMarker(gid, n)
@@ -83,6 +86,22 @@ func TestDynamoReceiptQuorumAndChange(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte("ours"), value)
 	checkDynamoLearnerFences(t, ctx, g, n, data)
+}
+
+func checkV4WhileItemReceiptsPending(t *testing.T, ctx context.Context, g *ShardGroup) {
+	t.Helper()
+	key := []byte(DynamoItemPrefix + "other|1|a")
+	req := onePhaseReq(1, 2, 0, key, []byte("v4"))
+	payload, err := marshalAdmittedRaftCommand(ctx, []*pb.Request{req}, false)
+	require.NoError(t, err)
+	result, err := g.Engine.Propose(ctx, payload)
+	require.NoError(t, err)
+	require.Nil(t, result.Response)
+	meta, err := DecodeTxnMeta(req.Mutations[0].Value)
+	require.NoError(t, err)
+	found, err := txnReceiptAtKey(ctx, g.Store, meta.AttemptID, 2, meta.attemptReceiptKey())
+	require.NoError(t, err)
+	require.True(t, found)
 }
 
 func checkDynamoLearnerFences(t *testing.T, ctx context.Context, g *ShardGroup, old raftengine.NativeConfiguration, data []byte) {

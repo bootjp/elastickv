@@ -320,7 +320,8 @@ func (d *DynamoDBServer) itemWriteFirstAttempt(
 }
 
 func reconcileFirstItemFailure(legacy bool, commitTS uint64, dispErr error) bool {
-	return !legacy && (commitTS == 0 || errors.Is(dispErr, kv.ErrTransactionOutcomeUnknown) || errors.Is(dispErr, kv.ErrTxnLocked) && kv.IsCertifiedOnePhaseConflict(dispErr))
+	return errors.Is(dispErr, kv.ErrTxnLocked) && kv.IsCertifiedOnePhaseConflict(dispErr) ||
+		!legacy && (commitTS == 0 || errors.Is(dispErr, kv.ErrTransactionOutcomeUnknown))
 }
 
 // Reconcile both locally stamped and forwarded first attempts. Without a

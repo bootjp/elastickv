@@ -153,6 +153,26 @@ func TestDynamoItemIndexedDelete(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidRequest)
 }
 
+func TestDynamoItemMigrationTombstonesSource(t *testing.T) {
+	ctx := t.Context()
+	fsm := dynamoReceiptFixture(t)
+	activateItemTestFSM(t, fsm)
+	source := []byte(DynamoItemPrefix + "table|1|a")
+	target := []byte(DynamoItemPrefix + "table|2|a")
+	require.NoError(t, applyItemAttempt(t, fsm, itemReceiptRequest(source, 10, 20, 0, "before")))
+	migration := itemReceiptRequest(target, 21, 30, 0, "after")
+	migration.Mutations = append(migration.Mutations, &pb.Mutation{Op: pb.Op_DEL, Key: source})
+	require.NoError(t, applyItemAttempt(t, fsm, migration))
+	prior, err := fsm.store.GetAt(ctx, source, 20)
+	require.NoError(t, err)
+	require.Equal(t, "before", string(prior))
+	_, err = fsm.store.GetAt(ctx, source, 30)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
+	current, err := fsm.store.GetAt(ctx, target, 30)
+	require.NoError(t, err)
+	require.Equal(t, "after", string(current))
+}
+
 func TestDynamoItemPreviousCommitBounds(t *testing.T) {
 	key := []byte(DynamoItemPrefix + "table|1|a")
 	for _, prev := range []uint64{0, 9, 10, 11, 19, 20, 21} {
