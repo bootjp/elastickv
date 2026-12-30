@@ -462,3 +462,34 @@ func TestMVCCInventoryPendingCompaction(t *testing.T) {
 		require.Equal(t, pending != 0, report.History.PendingCompaction)
 	}
 }
+
+func TestMVCCInventorySnapshotActivation(t *testing.T) {
+	for _, tc := range []struct {
+		index uint64
+		bad   bool
+	}{{8, false}, {9, false}, {8, true}} {
+		s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+		require.NoError(t, s.SetDurableAppliedIndex(8))
+		a := MVCCActivation{Group: 1, Index: tc.index, Term: 2, ConfigurationIndex: 1, Lineage: [16]byte{1}, EntryDigest: [32]byte{2}}
+		value := a.encode()
+		if tc.bad {
+			value = []byte("partial")
+		}
+		key, err := raftControlKey(mvccActivationKey)
+		require.NoError(t, err)
+		require.NoError(t, s.db.Set(s.keys.meta(key), encodeValue(value, false, 0, encStateCleartext), pebble.Sync))
+		snap, err := s.Snapshot()
+		require.NoError(t, err)
+		var body bytes.Buffer
+		_, err = snap.WriteTo(&body)
+		require.NoError(t, err)
+		require.NoError(t, snap.Close())
+		format, err := InspectMVCCSnapshot(t.Context(), &body, 8)
+		if tc.bad || tc.index > 8 {
+			require.Error(t, err)
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, "EKVPBBL2", format)
+		}
+	}
+}

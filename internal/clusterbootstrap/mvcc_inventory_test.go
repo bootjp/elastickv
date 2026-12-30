@@ -632,6 +632,7 @@ func TestMVCCInventoryOuterCutover(t *testing.T) {
 
 func TestMVCCInventoryEmptySnapshotTail(t *testing.T) {
 	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, raftbootstrap.MarkerFile), []byte(raftbootstrap.MarkerLegacyFenced), 0o600))
 	st, err := store.NewPebbleStore(filepath.Join(dir, BootstrapOfflineDataPath))
 	require.NoError(t, err)
 	require.NoError(t, testutil.RequireType[interface{ SetDurableAppliedIndex(uint64) error }](t, st).SetDurableAppliedIndex(2))
@@ -641,18 +642,14 @@ func TestMVCCInventoryEmptySnapshotTail(t *testing.T) {
 	_, err = image.WriteTo(&body)
 	require.NoError(t, err)
 	require.NoError(t, image.Close())
+	require.NoError(t, testutil.RequireType[interface{ SetDurableAppliedIndex(uint64) error }](t, st).SetDurableAppliedIndex(3))
 	require.NoError(t, st.Close())
 	inventoryFixtureWAL(t, dir, body.Bytes(), true, nil, true)
-	owner, err := etcd.AcquireOfflineBaselineOwnership(dir)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, owner.Close()) }()
-	report, err := etcd.InspectOfflineMVCCWAL(t.Context(), dir, owner, func(r io.Reader, minIndex, index uint64) (string, error) {
-		require.Equal(t, uint64(2), minIndex)
-		require.Equal(t, uint64(3), index)
-		return new(MVCCInventory).inspectSnapshot(t.Context(), r, minIndex, index)
-	})
-	require.NoError(t, err)
-	require.Equal(t, "EKVPBBL2", report.SnapshotFormat)
+	report := inspectInventoryCopy(t, dir)
+	require.Empty(t, report.Blockers)
+	require.NotNil(t, report.WAL)
+	require.Equal(t, uint64(3), report.WAL.SnapshotIndex)
+	require.Equal(t, "EKVPBBL2", report.WAL.SnapshotFormat)
 }
 
 func TestMVCCInventoryStagedProtection(t *testing.T) {

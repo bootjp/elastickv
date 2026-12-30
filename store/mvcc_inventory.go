@@ -286,40 +286,69 @@ var ErrInventorySnapshotEncryption = errors.New("snapshot contains encryption ev
 // ErrInventorySnapshotProtection indicates policy or preparation records in a snapshot.
 var ErrInventorySnapshotProtection = errors.New("snapshot contains protection evidence")
 
-func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, minimum, index uint64) error {
-	var applied uint64
-	var encrypted, protection bool
+type inventorySnapshotRows struct {
+	appliedKey, activationKey []byte
+	applied, activationIndex  uint64
+	encrypted, protection     bool
+}
 
-	key := pebbleMemComparableKeys.meta(metaAppliedIndexBytes)
-	err := verifyBaselineBody(ctx, input, watermark, func(raw, value []byte) error {
-		if _, err := validateMemComparableSnapshotKey(nil, raw); err != nil {
-			return err
-		}
-		protected, err := inventoryRowEncryption(raw, value)
-		if err != nil {
-			return err
-		}
-		encrypted = encrypted || protected
-		protection = protection || inventoryProtectedKey(raw)
-		if bytes.Equal(raw, key) {
-			applied, err = baselineUint64(value)
-			return err
-		}
-		return nil
-	})
+func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, minimum, index uint64) error {
+	activation, err := raftControlKey(mvccActivationKey)
 	if err != nil {
 		return err
 	}
-	if !validInventoryApplied(applied, minimum, index) {
+	rows := inventorySnapshotRows{
+		appliedKey:    pebbleMemComparableKeys.meta(metaAppliedIndexBytes),
+		activationKey: pebbleMemComparableKeys.meta(activation),
+	}
+	if err := verifyBaselineBody(ctx, input, watermark, rows.visit); err != nil {
+		return err
+	}
+	if !validInventoryApplied(rows.applied, minimum, index) {
 		return errors.New("snapshot payload does not match Raft index")
 	}
-	if encrypted {
+	if rows.activationIndex > rows.applied {
+		return errors.New("snapshot activation is ahead of its applied index")
+	}
+	if rows.encrypted {
 		err = ErrInventorySnapshotEncryption
 	}
-	if protection {
+	if rows.protection {
 		err = errors.Join(err, ErrInventorySnapshotProtection)
 	}
 	return err
+}
+
+func (r *inventorySnapshotRows) visit(raw, value []byte) error {
+	if _, err := validateMemComparableSnapshotKey(nil, raw); err != nil {
+		return err
+	}
+	encrypted, err := inventoryRowEncryption(raw, value)
+	if err != nil {
+		return err
+	}
+	r.encrypted = r.encrypted || encrypted
+	r.protection = r.protection || inventoryProtectedKey(raw)
+	if !encrypted && bytes.Equal(raw, r.activationKey) {
+		r.activationIndex, err = inventorySnapshotActivationIndex(raw, value)
+		return err
+	}
+	if bytes.Equal(raw, r.appliedKey) {
+		r.applied, err = baselineUint64(value)
+	}
+	return err
+}
+
+func inventorySnapshotActivationIndex(key, value []byte) (uint64, error) {
+	// This decoder receives cleartext only. The inventory handles encrypted
+	// rows separately without opening a key provider.
+	var decoder pebbleStore
+	body, err := decoder.decodeRaftControlValue(key, value)
+	if err != nil {
+		return 0, err
+	}
+	a, err := decodeMVCCActivation(body)
+	return a.Index, err
 }
 
 func (s *pebbleStore) inspectInventoryActivation(out *OfflineMVCCInventory, format MemComparableMigrationResult, record *mvccStartupReplayRecord, commit uint64) error {
