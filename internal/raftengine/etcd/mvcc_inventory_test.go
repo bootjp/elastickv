@@ -230,6 +230,7 @@ func TestMVCCInventorySnapshotWithCommittedChange(t *testing.T) {
 		{"consistent", true, false},
 		{"contradictory", true, true},
 		{"compacted", false, false},
+		{"duplicate compacted voter", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o, _ := offlineBaselineFixture(t, tc.retained)
@@ -238,8 +239,12 @@ func TestMVCCInventorySnapshotWithCommittedChange(t *testing.T) {
 			snapshot, err := selectBaselineSnapshot(o.DataDir, image)
 			require.NoError(t, err)
 			if tc.conflict {
-				snapshot.Metadata.ConfState.Voters = []uint64{9}
-				image.snapshots[len(image.snapshots)-1].ConfState.Voters = []uint64{9}
+				voters := []uint64{9}
+				if !tc.retained {
+					voters = []uint64{7, 7}
+				}
+				snapshot.Metadata.ConfState.Voters = voters
+				image.snapshots[len(image.snapshots)-1].ConfState.Voters = voters
 			}
 			data, err := proto.Marshal(&raftpb.ConfChange{Type: raftpb.ConfChangeAddNode.Enum(), NodeId: proto.Uint64(8)})
 			require.NoError(t, err)

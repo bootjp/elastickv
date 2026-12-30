@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine/etcd"
@@ -34,14 +35,15 @@ type MVCCInventory struct {
 }
 
 type MVCCInventoryFiles struct {
-	Declared        bool     `json:"format_marker"`
-	IntentFile      bool     `json:"bootstrap_intent"`
-	PolicyFile      bool     `json:"bootstrap_policy"`
-	Protected       bool     `json:"protected_marker"`
-	SignedProofFile bool     `json:"proof_file"`
-	Sidecar         bool     `json:"sidecar"`
-	RecoveryReceipt bool     `json:"wal_receipt"`
-	Pending         []string `json:"pending"`
+	Declared           bool     `json:"format_marker"`
+	IntentFile         bool     `json:"bootstrap_intent"`
+	PolicyFile         bool     `json:"bootstrap_policy"`
+	Protected          bool     `json:"protected_marker"`
+	SignedProofFile    bool     `json:"proof_file"`
+	Sidecar            bool     `json:"sidecar"`
+	SnapshotGeneration bool     `json:"snapshot_generation"`
+	RecoveryReceipt    bool     `json:"wal_receipt"`
+	Pending            []string `json:"pending"`
 }
 
 // InspectStoppedMVCC does not run server initialization or restore. Keep
@@ -172,7 +174,7 @@ func (r *MVCCInventory) checkFiles(files *MVCCInventoryFiles) {
 	if files.Sidecar {
 		r.block("verify_encryption")
 	}
-	if files.RecoveryReceipt {
+	if files.RecoveryReceipt || files.SnapshotGeneration {
 		r.block("verify_external_receipt")
 	}
 	if len(files.Pending) > 0 {
@@ -182,12 +184,13 @@ func (r *MVCCInventory) checkFiles(files *MVCCInventoryFiles) {
 
 func (r *MVCCInventory) inspectKnownPaths(dir string, f *MVCCInventoryFiles) bool {
 	for name, field := range map[string]*bool{
-		raftbootstrap.IntentFile:                                  &f.IntentFile,
-		raftbootstrap.PolicyFile:                                  &f.PolicyFile,
-		"fsm.db/ELASTICKV-MVCC-FORMAT":                            &f.Declared,
-		"fsm.db/ELASTICKV-MVCC-PROTECTED-MIGRATION":               &f.SignedProofFile,
-		inventoryEncryptionDir + "/" + encryption.SidecarFilename: &f.Sidecar,
-		"mvcc-wal.commit":                                         &f.RecoveryReceipt,
+		raftbootstrap.IntentFile:                                          &f.IntentFile,
+		raftbootstrap.PolicyFile:                                          &f.PolicyFile,
+		"fsm.db/ELASTICKV-MVCC-FORMAT":                                    &f.Declared,
+		"fsm.db/ELASTICKV-MVCC-PROTECTED-MIGRATION":                       &f.SignedProofFile,
+		inventoryEncryptionDir + "/" + encryption.SidecarFilename:         &f.Sidecar,
+		BootstrapOfflineDataPath + "/" + atomicdir.SnapshotGenerationFile: &f.SnapshotGeneration,
+		"mvcc-wal.commit":                                                 &f.RecoveryReceipt,
 	} {
 		info, err := os.Lstat(filepath.Join(dir, name))
 		if os.IsNotExist(err) {
@@ -240,7 +243,7 @@ func pendingInventoryPath(folder, name string) string {
 
 func pendingGroupPath(name string) string {
 	switch {
-	case strings.HasPrefix(name, "fsm.db-restore-"):
+	case name == "fsm.db.restore-tmp", strings.HasPrefix(name, "fsm.db-restore-"):
 		return "restore"
 	case strings.HasPrefix(name, "fsm.db-startup-replay-"):
 		return "replay_stage"

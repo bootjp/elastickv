@@ -332,20 +332,26 @@ func inventoryConfiguration(image *baselineWALImage, snapshot *raftpb.Snapshot) 
 		return nil, 0, err
 	}
 	meta := snapshot.GetMetadata()
+	if meta.GetIndex() == 0 {
+		return baselineReplayedConfiguration(image, snapshot, BaselineStoreProof{})
+	}
+	state, err := inventorySnapshotMembership(image, meta.GetConfState())
+	if err != nil {
+		return nil, 0, err
+	}
 	retained := image.entries[1] != nil || image.genesis != nil
 	tailChange := baselineTailChangesConfiguration(image, meta.GetIndex())
 	// Bootstrap can derive the epoch from the tail alone. Inventory must
 	// also check the snapshot against any complete retained history.
-	if meta.GetIndex() != 0 && retained && tailChange {
+	if retained && tailChange {
 		if _, err := baselineFullPrefixConfiguration(image, snapshot); err != nil {
 			return nil, 0, err
 		}
 	}
-	if meta.GetIndex() == 0 || retained || tailChange {
+	if retained || tailChange {
 		return baselineReplayedConfiguration(image, snapshot, BaselineStoreProof{})
 	}
-	state, err := inventorySnapshotMembership(image, meta.GetConfState())
-	return state, 0, err
+	return state, 0, nil
 }
 
 func inventorySnapshotMembership(image *baselineWALImage, state *raftpb.ConfState) (*raftpb.ConfState, error) {
@@ -358,7 +364,11 @@ func inventorySnapshotMembership(image *baselineWALImage, state *raftpb.ConfStat
 		return nil, errors.WithStack(err)
 	}
 	p.Config, p.Progress = config, progress
-	return p.ConfState(), nil
+	restored := p.ConfState()
+	if err := state.Equivalent(restored); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return restored, nil
 }
 
 func inventoryIDs(ids []uint64) []string {

@@ -178,6 +178,7 @@ func TestMVCCInventoryRejectsIncompleteEvidence(t *testing.T) {
 		{"mvcc-wal.prepare.tmp-123", "pending_publication"},
 		{"mvcc-wal.commit.tmp-456", "pending_publication"},
 		{"mvcc-wal.commit", "verify_external_receipt"},
+		{"fsm.db/ELASTICKV-RAFT-SNAPSHOT-GENERATION", "verify_external_receipt"},
 		{"encryption/keys.json.tmp", "pending_publication"},
 		{"encryption/keys.json", "verify_encryption"},
 		{"bootstrap-intent", "verify_protection"},
@@ -515,4 +516,12 @@ func TestMVCCInventoryHistoricalActivation(t *testing.T) {
 	r := MVCCInventory{WAL: &etcd.OfflineMVCCWAL{Commit: 4}, FSM: &store.OfflineMVCCInventory{AppliedIndex: 4, Activation: &store.OfflineMVCCActivation{Index: 2}, History: &store.OfflineMVCCHistory{}}}
 	r.checkFSM()
 	require.Equal(t, []string{"verify_external_receipt"}, r.Blockers)
+}
+
+func TestMVCCInventoryRestoreDirectory(t *testing.T) {
+	dir := inventoryFixture(t, 2, "")
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "fsm.db.restore-tmp"), 0o700))
+	r := inspectInventoryCopy(t, dir)
+	require.Contains(t, r.Blockers, "pending_publication")
+	require.Contains(t, r.Files.Pending, "restore")
 }

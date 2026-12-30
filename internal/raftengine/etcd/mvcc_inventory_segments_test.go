@@ -49,13 +49,6 @@ func inspectSegmentFixture(t *testing.T, dir string) (*OfflineMVCCWAL, error) {
 	if err != nil {
 		return nil, err
 	}
-	snapshot, err := selectInventorySnapshot(dir, image)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateInventorySegmentStart(image, snapshot); err != nil {
-		return nil, err
-	}
 	return inspectInventoryGeneration(t.Context(), dir, image, nil)
 }
 
