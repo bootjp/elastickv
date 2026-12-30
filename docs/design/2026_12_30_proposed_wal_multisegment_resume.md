@@ -11,7 +11,10 @@ image. Bind reuse to the exact previous boundary and ordered retained filenames.
 On a cut, changed window or missing cache, run the original full decoder. A cut
 therefore pays one full decode. On the next Save, reopen every sealed file,
 check its zero padding and hash its logical bytes under the original name and
-length. Resume the active file from the cached CRC and record end. Compare the
+length. The logical end must coincide with EOF or precede a complete eight-byte
+zero length field. Reject a partial header before confirmation, as full recovery
+does. Additional zero padding after the header may be unaligned.
+Resume the active file from the cached CRC and record end. Compare the
 combined old witness before publishing anything. Decode and validate the new
 records against the preparation as before. Never fall back on verification
 failure. Recovery, restart and checkpoints reconstruct state from disk.

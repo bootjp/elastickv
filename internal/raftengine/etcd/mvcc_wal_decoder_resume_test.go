@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -57,13 +58,29 @@ func TestMVCCWALResumeMatchesRecovery(t *testing.T) {
 func TestMVCCWALResumeRejectsMutatedProjection(t *testing.T) {
 	j, storage := openMVCCWALTestJournal(t, t.TempDir())
 	t.Cleanup(func() { require.NoError(t, storage.Close()) })
+	checkMutatedProjection(t, j, storage)
+}
+
+func TestMVCCWALResumeRejectsRolledMutatedProjection(t *testing.T) {
+	j, storage := openRolledJournal(t)
+	checkMutatedProjection(t, j, storage)
+}
+
+func checkMutatedProjection(t *testing.T, j *mvccWALJournal, storage *nativeRaftStorage) {
+	t.Helper()
 	b := j.current.Boundary
 	index := b.Commit + 1
 	require.NoError(t, storage.Save(nil, []*raftpb.Entry{testMVCCWALEntry(index, b.Term, "original")}))
+	before := j.current
+	require.NotNil(t, j.committed.decoded)
+	cached := j.committed.decoded.image.entries[index]
+	require.NotNil(t, cached)
 	j.log[len(j.log)-1].Data[0] ^= 1
+	require.Equal(t, "original", string(cached.Data))
 	state := &raftpb.HardState{Term: proto.Uint64(b.Term), Vote: proto.Uint64(b.Vote), Commit: proto.Uint64(index)}
 	require.ErrorContains(t, storage.Save(state, nil), "synchronized WAL differs")
 	require.True(t, j.pending)
+	require.Equal(t, before, j.current)
 }
 
 func TestMVCCWALResumeBoundsFrameBeforeAllocation(t *testing.T) {
@@ -175,6 +192,35 @@ func TestMVCCWALResumeAcrossSegments(t *testing.T) {
 		for k, e := range log {
 			require.True(t, proto.Equal(e, j.log[k]))
 		}
+	}
+}
+
+func TestMVCCWALResumeSealedZeroTail(t *testing.T) {
+	for _, size := range []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 4096} {
+		t.Run(strconv.FormatInt(size, 10), func(t *testing.T) {
+			j, s := openRolledJournal(t)
+			before := j.current
+			b := before.Boundary
+			img := j.committed.decoded.image
+			path, end := img.segmentPaths[1], img.segmentEnds[1]
+			require.NoError(t, os.Truncate(path, end))
+			require.NoError(t, os.Truncate(path, end+size))
+			err := s.Save(&raftpb.HardState{Term: proto.Uint64(b.Term + 1), Commit: proto.Uint64(b.Commit)}, nil)
+			full, _, recoveryErr := readMVCCWALRecoveryBoundary(t.Context(), j.dir)
+			if size > 0 && size < 8 {
+				require.ErrorIs(t, recoveryErr, io.ErrUnexpectedEOF)
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				require.True(t, j.pending)
+				require.Equal(t, before, j.current)
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, recoveryErr)
+			require.Equal(t, full, j.current.Boundary)
+			require.NotNil(t, j.committed.decoded)
+			require.NotNil(t, img.entries[b.Last])
+			require.Same(t, img.entries[b.Last], j.committed.decoded.image.entries[b.Last])
+		})
 	}
 }
 
