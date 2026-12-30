@@ -144,13 +144,17 @@ func serveV4AdditionalPeer(t *testing.T, p *multiEnablementProcess, runtime *clu
 // allocator's authoritative term floor may exceed the legacy TSO allocation.
 // These local observations are only a lower bound for checking the reply.
 // The allocator still has to fence every data group at its leader.
-func v4InitialCutoverOwner(peers []v4DedicatedTSOPeer) v4DedicatedTSOPeer {
+func v4InitialCutoverOwner(t *testing.T, peers []v4DedicatedTSOPeer) v4DedicatedTSOPeer {
+	t.Helper()
 	owner := peers[0]
-	for _, peer := range peers {
-		for id, group := range peer.shards {
-			if id != noderuntime.DedicatedTSORaftGroupID && group != nil && group.Store != nil {
-				owner.cutoverFloor = max(owner.cutoverFloor, group.Store.LastCommitTS())
-			}
+	for i, peer := range peers {
+		// This split starts both the catalog (1) and target (2) on every
+		// peer. Missing wiring must fail even without a transport failure.
+		for _, id := range []uint64{1, 2} {
+			group := peer.shards[id]
+			require.NotNil(t, group, "TSO peer %d missing data group %d", i, id)
+			require.NotNil(t, group.Store, "TSO peer %d missing store for group %d", i, id)
+			owner.cutoverFloor = max(owner.cutoverFloor, group.Store.LastCommitTS())
 		}
 	}
 	return owner
@@ -182,7 +186,11 @@ func activateV4DedicatedPhaseD(t *testing.T, ctx context.Context, peers []v4Dedi
 	transferV4Leadership(t, ctx, leader.runtime, owner.runtime, owner.identity)
 	require.NoError(t, owner.wiring.RuntimeController.ApplyMode(kv.TSOModeShadow))
 	require.NoError(t, owner.wiring.RuntimeController.ApplyMode(kv.TSOModeCutover))
-	reserveV4DedicatedTimestamp(t, ctx, peers[1], v4InitialCutoverOwner(peers), false)
+	// The seeded catalog commits are newer than the legacy reservation.
+	// Verify the real startup path supplied that evidence before the RPC.
+	initial := v4InitialCutoverOwner(t, peers)
+	require.Greater(t, initial.cutoverFloor, owner.state.AllocationFloor())
+	reserveV4DedicatedTimestamp(t, ctx, peers[1], initial, false)
 	// Phase D probes every member. A cutover reply only guarantees that
 	// the owner applied the marker, not that the followers can attest to it.
 	require.Eventually(t, func() bool {
@@ -1747,7 +1755,7 @@ func TestV4ReservationSamplesEveryDataGroup(t *testing.T) {
 					}
 				}
 				peers[peer].shards[group] = v4DataShardAt(t, high)
-				owner := v4InitialCutoverOwner(peers)
+				owner := v4InitialCutoverOwner(t, peers)
 				require.Equal(t, high, owner.cutoverFloor)
 				for i := range peers {
 					require.Zero(t, peers[i].cutoverFloor)
@@ -1805,7 +1813,7 @@ func checkV4CutoverDataFloor(t *testing.T, refusal error, ambiguous bool, previo
 	})
 	leader.shards = map[uint64]*kv.ShardGroup{0: v4DataShardAt(t, 130), 1: v4DataShardAt(t, 72), 2: v4DataShardAt(t, 80)}
 	caller.shards = map[uint64]*kv.ShardGroup{1: v4DataShardAt(t, 85), 2: v4DataShardAt(t, 100)}
-	owner := v4InitialCutoverOwner([]v4DedicatedTSOPeer{leader, caller})
+	owner := v4InitialCutoverOwner(t, []v4DedicatedTSOPeer{leader, caller})
 	require.Equal(t, uint64(100), owner.cutoverFloor)
 	require.Zero(t, leader.cutoverFloor)
 	floor, err := requestV4DedicatedTimestamp(t.Context(), caller, owner, false)

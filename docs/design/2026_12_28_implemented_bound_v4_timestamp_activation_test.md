@@ -157,7 +157,10 @@ with the pre-disconnect allocation, the validated Phase D marker and
 the data commits observed before the initial cutover. The group-zero
 snapshot holds 42 even when the data groups already contain much newer
 commits. Before the first RPC, take the maximum of the data-store commit
-times across all peers, excluding group zero. Use it only to check that
+times across all peers, excluding group zero. Require the catalog and
+target stores at every peer and check that the seeded data is newer
+than the legacy TSO reservation even without an interruption. Use
+this pre-existing data floor only to check that
 first cutover reply, never as a substitute for the allocator's leader
 fences. Keep the separate TSO sample unchanged across interruptions.
 An intervening allocation observed before a retry still blocks dispatch.
