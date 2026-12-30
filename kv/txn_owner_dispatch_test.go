@@ -8,6 +8,7 @@ import (
 	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
@@ -239,4 +240,64 @@ func TestTxnOwnerRequiresIndexedAcknowledgement(t *testing.T) {
 			require.Len(t, c.groups[1].entries, tc.secondary)
 		})
 	}
+}
+
+func TestTxnOwnerPreAppendRejectionDoesNotLeaveReservation(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	requireOwnerTestDir(t, dir)
+	g, stop := openItemReceiptEngine(t, dir, dynamoReceiptFixture(t))
+	defer stop()
+	txn := NewTransactionWithProposer(g.Engine)
+	defer txn.Close()
+	g.Txn = txn
+	groupMap := newOwnerTestCluster(t, false).shards()
+	groupMap[1] = g
+	routes := distribution.NewEngine()
+	routes.UpdateRoute([]byte("a"), []byte("m"), 2)
+	routes.UpdateRoute([]byte("m"), nil, 1)
+	c := NewShardedCoordinator(routes, groupMap, 1, NewHLC(), nil).WithTSOAllocator(&phaseDTestAllocator{})
+
+	_, firstErr := c.Dispatch(ctx, ownerTestRequest("first", 10, 30))
+	require.ErrorIs(t, firstErr, ErrTxnOwnerInactive)
+	require.NotErrorIs(t, firstErr, ErrTransactionOutcomeUnknown)
+	_, readErr := g.Store.GetAt(ctx, txnLockKey([]byte("z")), ^uint64(0))
+	require.ErrorIs(t, readErr, store.ErrKeyNotFound)
+	require.NoError(t, g.activateAttempts(ctx, func(context.Context, string) error { return nil }))
+	require.NoError(t, g.activateGroupFormats(ctx, func(context.Context, string, uint64, uint64) error { return nil }))
+	_, secondErr := c.Dispatch(ctx, ownerTestRequest("first", 10, 30))
+	require.NoError(t, secondErr, "the same snapshot was never used by a prior append; first error: %v, reservations retained: %d", firstErr, c.retainedTxnCount.Load())
+}
+
+func TestTxnOwnerPrepareDistinguishesAdmissionFromApplyFailure(t *testing.T) {
+	owned := ownerPrepareRequests()
+	_, err := bindTxnOwner(owned, 2)
+	require.NoError(t, err)
+	reqs := []*pb.Request{owned[2]}
+	frame, err := marshalTxnOwnerFrame(reqs[0])
+	require.NoError(t, err)
+
+	refused := errors.Mark(ErrTxnOwnerInactive, raftengine.ErrProposalAdmissionRejected)
+	require.True(t, IsOwnerPrepareNotSubmitted(classifyProposalFailure(reqs, frame, refused)))
+	require.ErrorIs(t, classifyProposalFailure(reqs, frame, ErrTxnOwnerInactive), ErrTransactionOutcomeUnknown)
+}
+
+func TestTxnOwnerForwardDecisionIsScopedToOwnedPrepare(t *testing.T) {
+	legacy := ownerPrepareRequests()
+	owned := ownerPrepareRequests()
+	_, err := bindTxnOwner(owned, 2)
+	require.NoError(t, err)
+
+	const phase = pb.ForwardFailurePhase_FORWARD_FAILURE_PHASE_PREPARE
+	conflict := ForwardDecisionStatus(phase, pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CONFLICT,
+		pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_DEFINITIVELY_ABORTED)
+	refusal := ForwardDecisionStatus(phase, pb.ForwardFailureReason_FORWARD_FAILURE_REASON_FENCE,
+		pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_REJECTED_BEFORE_SUBMISSION)
+
+	require.ErrorIs(t, classifyForwardRPCError(conflict, []*pb.Request{owned[2]}), store.ErrWriteConflict)
+	require.ErrorIs(t, classifyForwardRPCError(conflict, []*pb.Request{owned[1]}), ErrTransactionOutcomeUnknown)
+	require.ErrorIs(t, classifyForwardRPCError(conflict, []*pb.Request{legacy[2]}), ErrTransactionOutcomeUnknown)
+	require.True(t, IsOwnerPrepareNotSubmitted(classifyForwardRPCError(refusal, []*pb.Request{owned[2]})))
+	require.True(t, IsOwnerPrepareNotSubmitted(classifyForwardRPCError(refusal, []*pb.Request{owned[1]})))
+	require.ErrorIs(t, classifyForwardRPCError(refusal, []*pb.Request{legacy[2]}), ErrTransactionOutcomeUnknown)
 }

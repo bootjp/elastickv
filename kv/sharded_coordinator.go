@@ -2119,7 +2119,7 @@ func primaryCommitDefinitelyRejected(err error) bool {
 	if errors.Is(err, ErrTransactionOutcomeUnknown) {
 		return false
 	}
-	return isRawApplyVerdict(err) ||
+	return isRawApplyVerdict(err) || IsOwnerPrepareNotSubmitted(err) ||
 		errors.Is(err, ErrComposed1Violation) ||
 		errors.Is(err, raftengine.ErrNotLeader) ||
 		errors.Is(err, raftengine.ErrLeadershipTransferInProgress)

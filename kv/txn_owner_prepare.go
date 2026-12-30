@@ -76,12 +76,23 @@ func (f *kvFSM) checkPrepareSlot(ctx context.Context, meta TxnMeta, start uint64
 	return nil
 }
 
+type foreignPrimaryOwnerConflict struct {
+	cause error
+}
+
+func (e *foreignPrimaryOwnerConflict) Error() string { return e.cause.Error() }
+func (e *foreignPrimaryOwnerConflict) Unwrap() error { return e.cause }
+
 func (f *kvFSM) matchPreparedOwner(ctx context.Context, start uint64, meta TxnMeta, mut *pb.Mutation, lock txnLock, intentKey []byte) error {
 	if lock.StartTS != start || !bytes.Equal(lock.PrimaryKey, meta.PrimaryKey) {
 		return NewTxnLockedError(mut.Key)
 	}
 	if lock.Owner != meta.Owner {
-		return errors.WithStack(store.NewWriteConflictError(mut.Key))
+		conflict := store.NewWriteConflictError(mut.Key)
+		if bytes.Equal(mut.Key, meta.PrimaryKey) {
+			return errors.WithStack(&foreignPrimaryOwnerConflict{cause: conflict})
+		}
+		return errors.WithStack(conflict)
 	}
 	if lock.CommitTS != meta.PrepareCommitTS || lock.TTLExpireAt != prepareLockExpiry(meta) || lock.IsPrimaryKey != bytes.Equal(mut.Key, meta.PrimaryKey) {
 		return errors.WithStack(ErrTxnInvalidMeta)

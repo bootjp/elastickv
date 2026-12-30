@@ -2684,7 +2684,7 @@ func (e *Engine) handleProposal(req proposalRequest) {
 		return
 	}
 	if err := e.authorizeGroupProposal(req); err != nil {
-		req.done <- proposalResult{err: err}
+		req.done <- proposalResult{err: errors.Mark(err, raftengine.ErrProposalAdmissionRejected)}
 		return
 	}
 	if e.State() != raftengine.StateLeader {
