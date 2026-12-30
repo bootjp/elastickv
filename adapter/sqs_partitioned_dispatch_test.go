@@ -546,8 +546,8 @@ func TestNextReceiveFanoutStart_PerQueueRoundRobin(t *testing.T) {
 
 	// Concurrent receivers across many queues must each get a valid
 	// offset (no torn reads, no out-of-range values, no nil-counter
-	// races on the LoadOrStore path). The race detector will catch
-	// any missed synchronisation on the sync.Map insert.
+	// races during first use). The race detector will catch
+	// any missed synchronisation during insertion.
 	var wg sync.WaitGroup
 	const goroutines = 8
 	const perGoroutine = 256
@@ -576,8 +576,8 @@ func TestNextReceiveFanoutStart_PerQueueRoundRobin(t *testing.T) {
 // cleanup contract: a queue's per-queue fanout counter must be
 // removed from receiveFanoutCounters once dropReceiveFanoutCounter
 // is called, so repeated create/delete of unique queue names
-// cannot leak one sync.Map entry per name for the process
-// lifetime (Codex P2 on PR #732). The test also asserts the
+// cannot leak one counter per name for the process
+// lifetime. The test also asserts the
 // no-op shape on absent / never-partitioned queues so the same
 // helper is safe to call from the catalog paths regardless of
 // whether the queue ever issued a partitioned receive.
@@ -591,20 +591,20 @@ func TestDropReceiveFanoutCounter_ClearsEntry(t *testing.T) {
 	// the common path on legacy / non-partitioned queues that
 	// never populate the counter.
 	s.dropReceiveFanoutCounter("never-touched")
-	_, ok := s.receiveFanoutCounters.Load("never-touched")
+	_, ok := s.receiveFanoutCounters.load("never-touched")
 	require.False(t, ok, "no entry must exist for an unused queue name")
 
 	// Populate a counter via the public path, then verify it is
-	// observable in the underlying sync.Map.
+	// observable in the registry.
 	const partitions uint32 = 4
 	_ = s.nextReceiveFanoutStart("queueA", partitions)
-	_, ok = s.receiveFanoutCounters.Load("queueA")
+	_, ok = s.receiveFanoutCounters.load("queueA")
 	require.True(t, ok, "nextReceiveFanoutStart must populate the counter")
 
 	// Drop and verify removal. A stale entry surviving here is the
 	// leak Codex flagged.
 	s.dropReceiveFanoutCounter("queueA")
-	_, ok = s.receiveFanoutCounters.Load("queueA")
+	_, ok = s.receiveFanoutCounters.load("queueA")
 	require.False(t, ok, "dropReceiveFanoutCounter must remove the queue's entry")
 
 	// Dropping an unrelated queue must not affect a different
@@ -613,9 +613,9 @@ func TestDropReceiveFanoutCounter_ClearsEntry(t *testing.T) {
 	_ = s.nextReceiveFanoutStart("queueB", partitions)
 	_ = s.nextReceiveFanoutStart("queueC", partitions)
 	s.dropReceiveFanoutCounter("queueB")
-	_, ok = s.receiveFanoutCounters.Load("queueB")
+	_, ok = s.receiveFanoutCounters.load("queueB")
 	require.False(t, ok, "queueB entry must be removed")
-	_, ok = s.receiveFanoutCounters.Load("queueC")
+	_, ok = s.receiveFanoutCounters.load("queueC")
 	require.True(t, ok, "queueC entry must survive an unrelated drop")
 
 	// After drop, a new receive on the same queue must allocate a

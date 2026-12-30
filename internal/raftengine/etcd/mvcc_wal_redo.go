@@ -317,7 +317,7 @@ func bindMVCCWALJournal(disk *diskState, journal *mvccWALJournal) error {
 	if journal == nil {
 		return nil
 	}
-	native, ok := disk.Persist.(*nativeRaftStorage)
+	native, ok := nativeStorageFor(disk.Persist)
 	if !ok {
 		return errors.New("authenticated WAL journal requires native Raft storage")
 	}

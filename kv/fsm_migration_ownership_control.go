@@ -52,7 +52,7 @@ func migrationOwnershipControlMode(mode pb.MigrationCleanupMode) bool {
 }
 
 func (f *kvFSM) verifyLegacyMigrationMetadataClear(ctx context.Context, jobID uint64) error {
-	reader, ok := f.store.(store.MigrationTargetReadinessReader)
+	reader, ok := f.migrationReadinessReader()
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}

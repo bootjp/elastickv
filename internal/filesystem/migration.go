@@ -221,10 +221,10 @@ func (s *Service) persistMovePreparation(
 	home.Epoch = job.MigrationEpoch
 	meta.Epoch = job.MigrationEpoch
 	elems, err := putElems(
-		fskeys.HomeKey(job.Inode), home,
-		fskeys.InodeKey(job.Inode), meta,
-		fskeys.MoveJobKey(job.ID), job,
-		fskeys.IntentKey(intent.ID), intent,
+		jsonPut(fskeys.HomeKey(job.Inode), home),
+		jsonPut(fskeys.InodeKey(job.Inode), meta),
+		jsonPut(fskeys.MoveJobKey(job.ID), job),
+		jsonPut(fskeys.IntentKey(intent.ID), intent),
 	)
 	if err != nil {
 		return err
@@ -497,10 +497,10 @@ func (s *Service) switchMoveHome(ctx context.Context, job *MoveJob) error {
 	intent.Phase = string(current.Phase)
 	intent.UpdatedAt = current.UpdatedAt
 	elems, err := putElems(
-		fskeys.HomeKey(current.Inode), home,
-		fskeys.InodeKey(current.Inode), meta,
-		fskeys.MoveJobKey(current.ID), current,
-		fskeys.IntentKey(intent.ID), intent,
+		jsonPut(fskeys.HomeKey(current.Inode), home),
+		jsonPut(fskeys.InodeKey(current.Inode), meta),
+		jsonPut(fskeys.MoveJobKey(current.ID), current),
+		jsonPut(fskeys.IntentKey(intent.ID), intent),
 	)
 	if err != nil {
 		return err

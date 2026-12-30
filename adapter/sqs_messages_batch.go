@@ -344,10 +344,10 @@ func (s *SQSServer) sendOneFifoBatchEntry(
 	}
 	return true, sqsSendMessageBatchResultEntry{
 		Id:                     entry.Id,
-		MessageId:              resp[sqsFieldMessageID],
-		MD5OfMessageBody:       resp["MD5OfMessageBody"],
-		MD5OfMessageAttributes: resp["MD5OfMessageAttributes"],
-		SequenceNumber:         resp["SequenceNumber"],
+		MessageId:              resp.MessageID,
+		MD5OfMessageBody:       resp.MD5OfMessageBody,
+		MD5OfMessageAttributes: resp.MD5OfMessageAttributes,
+		SequenceNumber:         resp.SequenceNumber,
 	}, sqsBatchResultErrorEntry{}
 }
 
@@ -369,7 +369,7 @@ func (s *SQSServer) runFifoSendWithRetry(
 	ctx context.Context,
 	queueName string,
 	in sqsSendMessageInput,
-) (map[string]string, error) {
+) (*sqsSendMessageResult, error) {
 	backoff := transactRetryInitialBackoff
 	deadline := time.Now().Add(transactRetryMaxDuration)
 	for range transactRetryMaxAttempts {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -564,4 +565,35 @@ func TestLastAppliedIndex_CorruptValue(t *testing.T) {
 	require.NoError(t, err, "corrupt value must NOT propagate as an error")
 	require.False(t, present, "truncated meta key must collapse to missing")
 	require.Equal(t, uint64(0), got)
+}
+
+func TestProbePebbleAppliedIndex(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "fsm.db")
+	_, err := ProbePebbleAppliedIndex(dir)
+	require.Error(t, err)
+	require.NoDirExists(t, dir)
+
+	st, err := NewPebbleStore(dir)
+	require.NoError(t, err)
+	require.NoError(t, st.Close())
+	have, err := ProbePebbleAppliedIndex(dir)
+	require.NoError(t, err)
+	require.Zero(t, have)
+
+	st, err = NewPebbleStore(dir)
+	require.NoError(t, err)
+	require.NoError(t, pebbleStoreApplied(t, st).SetDurableAppliedIndex(73))
+	require.NoError(t, st.Close())
+	have, err = ProbePebbleAppliedIndex(dir)
+	require.NoError(t, err)
+	require.EqualValues(t, 73, have)
+
+	backup := dir + "-restore-backup-pending-test"
+	require.NoError(t, os.Mkdir(backup, 0o700))
+	have, err = ProbePebbleAppliedIndex(dir)
+	require.NoError(t, err)
+	require.Zero(t, have, "the live database can still be replaced on open")
+	require.DirExists(t, backup)
+	require.DirExists(t, dir)
 }

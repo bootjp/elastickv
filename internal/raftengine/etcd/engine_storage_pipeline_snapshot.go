@@ -123,7 +123,7 @@ func (e *Engine) newPipelineSnapshotPlanWithLease(message *raftpb.Message, lease
 		}
 	}
 	plan := &pipelineSnapshotPlan{message: message, lease: lease, files: p.snapshotFiles, permits: []*storageWorkPermit{permit},
-		env: pipelineSnapshotEnvironment(pipelineConfigurationEnvironment{fsm: e.fsm, dataDir: e.dataDir, fsmSnapDir: e.fsmSnapDir, maxWALFiles: e.maxWALFiles})}
+		env: pipelineSnapshotEnvironment(pipelineConfigurationEnvironment{fsm: e.fsm, groupID: e.groupID, dataDir: e.dataDir, fsmSnapDir: e.fsmSnapDir, maxWALFiles: e.maxWALFiles})}
 	p.snapshotPins[plan] = 0
 	if message != nil {
 		owned := cloneDispatchMessage(*message)
@@ -354,8 +354,7 @@ func (e *Engine) queuePipelineSnapshotDisk(plan *pipelineSnapshotPlan, stage pip
 		return errors.Wrap(errStoragePipelineResource, "snapshot disk reservation")
 	}
 	task := &pipelineTask{permit: permit, snapshotPlan: plan, snapshotStage: stage}
-	p.diskIssued++
-	task.diskSequence = p.diskIssued
+	p.issueDiskTask(task)
 	task.work = storageWork{token: task, retainedBytes: size, run: func() (any, error) {
 		if failure := p.firstFailure(nil); failure != nil {
 			return nil, failure
@@ -424,11 +423,13 @@ func writePipelineCheckpoint(plan *pipelineSnapshotPlan) (err error) {
 	}
 	plan.files.mu.Lock()
 	defer plan.files.mu.Unlock()
-	crc, err := writeFSMSnapshotFile(plan.lease.snapshot, plan.env.fsmSnapDir, plan.snapshot.GetMetadata().GetIndex())
+	capture := restartCapture{Snapshot: plan.lease.snapshot}
+	crc, err := writeFSMSnapshotFile(&capture, plan.env.fsmSnapDir, plan.snapshot.GetMetadata().GetIndex())
 	if err != nil {
 		return err
 	}
 	plan.snapshot.Data = encodeSnapshotToken(plan.snapshot.GetMetadata().GetIndex(), crc)
+	capture.publish(plan.env.fsmSnapDir, plan.env.groupID, plan.snapshot)
 	return nil
 }
 
@@ -460,7 +461,6 @@ func (e *Engine) completePipelineSnapshotApply(task *pipelineTask, err error) er
 func (e *Engine) completePipelineSnapshotDisk(task *pipelineTask, err error) error {
 	p, plan := e.storagePipeline, task.snapshotPlan
 	p.diskOutstanding--
-	p.diskRetired = maxUint64(p.diskRetired, task.diskSequence)
 	if task.snapshotStage != pipelineReceivedSave {
 		defer task.retire()
 	}

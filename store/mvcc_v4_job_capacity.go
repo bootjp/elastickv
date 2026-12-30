@@ -100,8 +100,8 @@ func ReplayV4LegacyJobCapacity(ctx context.Context, st RaftControlMetadataStore,
 }
 
 func stageV4JobCapacity(ctx context.Context, st RaftControlMetadataStore, job uint64, plan [32]byte, brackets []V4BracketCapacity, terminal V4ControlCapacity, current bool) error {
-	sc, ok := v4IndexedScope(ctx, st).(*raftEntryScope)
-	if !ok || job == 0 || plan == [32]byte{} || !validV4JobAllowances(brackets, terminal) {
+	sc := v4IndexedScope(ctx, st).pebble
+	if sc == nil || job == 0 || plan == [32]byte{} || !validV4JobAllowances(brackets, terminal) {
 		return ErrInvalidExportBudget
 	}
 	allowances := encodeV4JobAllowances(plan, brackets, terminal)

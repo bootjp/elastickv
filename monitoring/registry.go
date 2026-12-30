@@ -4,12 +4,14 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 // Registry owns the Prometheus registry used by a single Elastickv node.
 type Registry struct {
+	raftPhases   raftengine.PhaseObservers
 	baseRegistry *prometheus.Registry
 	registerer   prometheus.Registerer
 	gatherer     prometheus.Gatherer
@@ -53,6 +55,7 @@ func NewRegistry(nodeID string, nodeAddress string) *Registry {
 	r.dynamo = newDynamoDBMetrics(registerer)
 	r.redis = newRedisMetrics(registerer)
 	r.raft = newRaftMetrics(registerer)
+	r.raftPhases = newRaftPhases(registerer)
 	r.lua = newLuaMetrics(registerer)
 	r.hotPath = newHotPathMetrics(registerer)
 	r.pebble = newPebbleMetrics(registerer)

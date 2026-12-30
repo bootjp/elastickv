@@ -144,7 +144,7 @@ func TestSQSFIFODelayDeleteDuringBackfill(t *testing.T) {
 	messages, err := srv.scanAndDeliverOnce(context.Background(), fifoDelayTestQueue, sqsReceiveOptions{Max: 1, VisibilityTimeout: 60})
 	require.NoError(t, err)
 	require.Len(t, messages, 1)
-	handle, err := decodeClientReceiptHandle(delayNativeString(t, messages[0], "ReceiptHandle"))
+	handle, err := decodeClientReceiptHandle(messages[0].ReceiptHandle)
 	require.NoError(t, err)
 	// Activate the index while preserving the received head, then start a
 	// second reconciliation so deletion races an already-built membership.
@@ -156,7 +156,7 @@ func TestSQSFIFODelayDeleteDuringBackfill(t *testing.T) {
 	messages, err = srv.scanAndDeliverOnce(context.Background(), fifoDelayTestQueue, sqsReceiveOptions{Max: 10, VisibilityTimeout: 60})
 	require.NoError(t, err)
 	require.Len(t, messages, 1)
-	require.Equal(t, second, messages[0]["MessageId"])
+	require.Equal(t, second, messages[0].MessageID)
 	meta, _, err := srv.loadQueueMetaAt(context.Background(), fifoDelayTestQueue, srv.nextTxnReadTS(context.Background()))
 	require.NoError(t, err)
 	prefix := sqsFifoOrderPrefix(meta, meta.Name, 0, meta.Generation, "g")
@@ -202,7 +202,7 @@ func TestSQSFIFOIndexedHeadExpiryRemovesMembership(t *testing.T) {
 				messages, err := srv.scanAndDeliverOnce(context.Background(), meta.Name, sqsReceiveOptions{Max: 10, VisibilityTimeout: 60})
 				require.NoError(t, err)
 				require.Len(t, messages, 1)
-				require.Equal(t, second, messages[0]["MessageId"])
+				require.Equal(t, second, messages[0].MessageID)
 			})
 		}
 	}
@@ -278,7 +278,7 @@ func TestSQSFIFODelayDeleteRecreateCleansMembership(t *testing.T) {
 			messages, err := srv.scanAndDeliverOnce(ctx, fifoDelayTestQueue, sqsReceiveOptions{Max: 10, VisibilityTimeout: 60})
 			require.NoError(t, err)
 			require.Len(t, messages, 1)
-			require.Equal(t, id, messages[0]["MessageId"])
+			require.Equal(t, id, messages[0].MessageID)
 		})
 	}
 }

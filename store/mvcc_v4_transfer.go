@@ -30,7 +30,7 @@ type MigrationV4TransferAuthority struct {
 // OpenMigrationV4Transfer binds the transfer to the current indexed apply scope.
 // The legacy local limits argument has no effect on the authenticated profile.
 func OpenMigrationV4Transfer(ctx context.Context, st RaftControlMetadataStore, localGroup uint64, raw []byte, _ MigrationV4PageLimits, authority MigrationV4TransferAuthority) (*MigrationV4Transfer, error) {
-	if v4IndexedScope(ctx, st) == nil {
+	if !v4IndexedScope(ctx, st).active() {
 		return nil, ErrRaftControlScopeRequired
 	}
 	job, err := openV4TransferStaging(authority.Codec, raw, authority.VerifyHeader, authority.Projection)
@@ -69,14 +69,14 @@ func openV4TransferStaging(codec v4.Codec, raw []byte, verify func(*v4.Authentic
 }
 
 func (t *MigrationV4Transfer) StagePage(raw []byte, digest [sha256.Size]byte) (*v4.PageAck, error) {
-	if v4IndexedScope(t.ctx, t.st) == nil {
+	if !v4IndexedScope(t.ctx, t.st).active() {
 		return nil, ErrRaftControlScopeRequired
 	}
 	return t.stageProjectedPage(raw, digest)
 }
 
 func (t *MigrationV4Transfer) StageSeal(raw []byte) error {
-	if v4IndexedScope(t.ctx, t.st) == nil {
+	if !v4IndexedScope(t.ctx, t.st).active() {
 		return ErrRaftControlScopeRequired
 	}
 	return t.stageProjectedSeal(raw)
@@ -108,20 +108,27 @@ func VerifyV4StoredTargetPage(ctx context.Context, st RaftControlMetadataStore, 
 	return nil
 }
 
-func v4IndexedScope(ctx context.Context, st RaftControlMetadataStore) any {
+// An indexed V4 entry belongs to exactly one backend. The zero value
+// represents a missing or inactive entry.
+type v4IndexedEntry struct {
+	memory *memoryRaftEntry
+	pebble *raftEntryScope
+}
+
+func (e v4IndexedEntry) active() bool { return e.memory != nil || e.pebble != nil }
+
+func v4IndexedScope(ctx context.Context, st RaftControlMetadataStore) v4IndexedEntry {
 	switch owner := st.(type) {
 	case *mvccStore:
-		sc := owner.memoryEntryScope(ctx)
-		if sc.activeV4Scope() {
-			return sc
+		if sc := owner.memoryEntryScope(ctx); sc.activeV4Scope() {
+			return v4IndexedEntry{memory: sc}
 		}
 	case *pebbleStore:
-		sc := owner.raftEntryScopeFrom(ctx)
-		if sc.activeV4Scope() {
-			return sc
+		if sc := owner.raftEntryScopeFrom(ctx); sc.activeV4Scope() {
+			return v4IndexedEntry{pebble: sc}
 		}
 	}
-	return nil
+	return v4IndexedEntry{}
 }
 
 func (sc *memoryRaftEntry) activeV4Scope() bool {

@@ -143,9 +143,35 @@
   (when-let [[next-db next-remaining :as result] (advance-action db remaining candidate)]
     (when (future-compatible? next-db next-remaining) result)))
 
+(defn- exec-key-priorities [db {:keys [mops lengths]}]
+  ;; Replay just the sizes within this EXEC. Its own appends count toward
+  ;; later reads, and each returned length includes the append at that slot.
+  (let [step (fn [[sizes ranks] i [f k v]]
+               (let [size (get sizes k (count (get db k)))
+                     after (if (= :append f) (inc size) size)
+                     observed (if (= :r f) (count v) (get lengths i))
+                     rank (if (and (integer? observed) (> observed after)) 1 (get ranks k 2))]
+                 [(assoc sizes k after) (assoc ranks k rank)]))]
+    (second (reduce-kv step [{} {}] (vec mops)))))
+
+(defn- exec-append-priority [db remaining]
+  ;; Actions are ordered by [end start]. Only uncertain writes have an
+  ;; open deadline. Leave the ordinary search alone once none remain.
+  (when (= Long/MAX_VALUE (-> remaining rseq first val :end))
+    (let [ranks (exec-key-priorities db (val (first remaining)))]
+      (fn [{:keys [end mops]}]
+        ;; Keep finite deadlines first, then missing predecessors, other
+        ;; related writes and finally unrelated ones. Never split a transaction.
+        (if (not= Long/MAX_VALUE end)
+          0
+          (reduce (fn [rank [f k]]
+                    (if (= :append f) (min rank (get ranks k 3)) rank))
+                  3 mops))))))
+
 (defn append-witness [history]
-  (let [ops (keep actions (windows/operations (filter #(= :txn (:f %)) history)))]
-    (windows/serial-witness ops advance)))
+  (let [ops (keep actions (windows/operations (filter #(= :txn (:f %)) history)))
+        priority (when (some :exec-lengths history) exec-append-priority)]
+    (windows/serial-witness ops advance nil priority)))
 
 (defn condition-verdict
   "Find one serial execution for all reads, atomic appends and predicate

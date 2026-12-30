@@ -160,7 +160,12 @@ func (ms *MemoryStorage) Entries(lo, hi, maxSize uint64) ([]*pb.Entry, error) {
 		return nil, ErrUnavailable
 	}
 
-	ents := limitSize(ms.ents[lo-offset:hi-offset], entryEncodingSize(maxSize))
+	ents := ms.ents[lo-offset : hi-offset]
+	// An unlimited read needs no protobuf sizing. Avoid scanning the
+	// full stable range under the mutex on every Ready accounting turn.
+	if maxSize != noLimit {
+		ents = limitSize(ents, entryEncodingSize(maxSize))
+	}
 	// NB: use the full slice expression to limit what the caller can do with the
 	// returned slice. For example, an append will reallocate and copy this slice
 	// instead of corrupting the neighbouring ms.ents.

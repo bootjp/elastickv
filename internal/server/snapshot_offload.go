@@ -51,14 +51,7 @@ func snapshotOffloadVerifyLeader(rt *clusterbootstrap.GroupRuntime) func(context
 			return errors.Wrap(snapshotoffload.ErrInvalidOptions,
 				"snapshot offload: raft engine closed")
 		}
-		verifier, ok := engine.(interface {
-			VerifyLeader(context.Context) error
-		})
-		if !ok {
-			return errors.Wrap(snapshotoffload.ErrInvalidOptions,
-				"snapshot offload: raft engine cannot verify leadership")
-		}
-		return errors.Wrap(verifier.VerifyLeader(ctx), "snapshot offload: verify leadership")
+		return errors.Wrap(engine.VerifyLeader(ctx), "snapshot offload: verify leadership")
 	}
 }
 

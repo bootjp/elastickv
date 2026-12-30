@@ -75,3 +75,16 @@ type timestampCoordinator struct {
 func (timestampCoordinator) LeaseReadAllGroupsTimestamp(context.Context) (uint64, error) {
 	return 1, nil
 }
+
+func TestCoordinatorForwarderUsesCurrentDelegate(t *testing.T) {
+	f := CoordinatorForwarder{Inner: singleGroupLeader{leader: true, addr: "local"}}
+	require.True(t, f.IsLeaderForGroup(2))
+	require.Equal(t, "local", f.RaftLeaderForGroup(2))
+	f.Inner = groupLeader{local: 1, leaders: map[uint64]string{2: "remote"}}
+	require.False(t, f.IsLeaderForGroup(2))
+	require.Equal(t, "remote", f.RaftLeaderForGroup(2))
+	_, err := f.RaftMembers(t.Context())
+	require.ErrorIs(t, err, ErrLeaderNotFound)
+	_, err = f.RaftMembersForKey(t.Context(), []byte("k"))
+	require.ErrorIs(t, err, ErrLeaderNotFound)
+}

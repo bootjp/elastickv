@@ -41,7 +41,7 @@ func (f *kvFSM) applyOnePhaseMutations(ctx context.Context, muts []*store.KVPair
 }
 
 func (f *kvFSM) bindGenerationConflicts(ctx context.Context, activation uint64, muts []*store.KVPairMutation, readKeys [][]byte) (context.Context, error) {
-	st, ok := f.store.(store.RaftControlMetadataStore)
+	st, ok := f.raftControlMetadata()
 	if !ok || f.generationLookup == nil {
 		return nil, errAppliedGenerationUnavailable
 	}

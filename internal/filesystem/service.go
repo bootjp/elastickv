@@ -29,7 +29,6 @@ const (
 	rootParentInode                 uint64 = RootInode
 	randomRetryLimit                       = 16
 	randomUint64Bytes                      = 8
-	keyValuePairArity                      = 2
 	maxReadSize                            = 64 * bytesPerMiB
 	maxObservedReadKeys                    = 16
 	maxScanPageSize                        = 1024
@@ -471,9 +470,9 @@ func (s *Service) initializeRootOnce(ctx context.Context, mode uint32, uid uint3
 	}
 	home := Home{HomeSlot: meta.HomeSlot, State: HomeStateActive, Epoch: initialEpoch}
 	elems, err := putElems(
-		fskeys.InodeKey(RootInode), meta,
-		fskeys.HomeKey(RootInode), home,
-		fskeys.DirVersionKey(RootInode), unixNsecVersion(now),
+		jsonPut(fskeys.InodeKey(RootInode), meta),
+		jsonPut(fskeys.HomeKey(RootInode), home),
+		jsonPut(fskeys.DirVersionKey(RootInode), unixNsecVersion(now)),
 	)
 	if err != nil {
 		return err
@@ -1212,19 +1211,8 @@ func (s *Service) rmdirTargetTxnParts(
 	if err := s.ensureDirectoryEmpty(ctx, meta.Inode, ts); err != nil {
 		return nil, nil, usageDelta{}, err
 	}
-	if parentMeta.Nlink > fileInitialNlink {
-		parentMeta.Nlink--
-	}
-	elems := []*kv.Elem[kv.OP]{
-		{Op: kv.Del, Key: fskeys.InodeKey(meta.Inode)},
-		{Op: kv.Del, Key: fskeys.HomeKey(meta.Inode)},
-		{Op: kv.Del, Key: fskeys.DirVersionKey(meta.Inode)},
-	}
-	readKeys := [][]byte{
-		fskeys.HomeKey(meta.Inode),
-		fskeys.DirVersionKey(meta.Inode),
-	}
-	return elems, readKeys, usageDelta{filesSub: 1}, nil
+	elems, readKeys, delta := unlinkDirectoryTxnParts(parentMeta, meta.Inode)
+	return elems, readKeys, delta, nil
 }
 
 func (s *Service) renameReplacedFileMeta(
@@ -2087,11 +2075,11 @@ func (s *Service) createNode(
 	home := Home{HomeSlot: homeSlot, State: HomeStateActive, Epoch: initialEpoch}
 	entry := DirEntry{Inode: inode, Type: typ}
 	elems, err := putElems(
-		fskeys.InodeKey(inode), meta,
-		fskeys.HomeKey(inode), home,
-		fskeys.DirEntryKey(parent, name), entry,
-		fskeys.InodeKey(parent), parentMeta,
-		fskeys.DirVersionKey(parent), unixNsecVersion(now),
+		jsonPut(fskeys.InodeKey(inode), meta),
+		jsonPut(fskeys.HomeKey(inode), home),
+		jsonPut(fskeys.DirEntryKey(parent, name), entry),
+		jsonPut(fskeys.InodeKey(parent), parentMeta),
+		jsonPut(fskeys.DirVersionKey(parent), unixNsecVersion(now)),
 	)
 	if err != nil {
 		return CreateResult{}, err
@@ -2128,7 +2116,12 @@ func (s *Service) createNode(
 	return CreateResult{Inode: inode, FH: fh, Stat: meta.Stat()}, nil
 }
 
-//nolint:cyclop,nestif // unlink/rmdir intentionally share errno and GC decision flow.
+type unlinkPlan struct {
+	elems    []*kv.Elem[kv.OP]
+	readKeys [][]byte
+	cleanup  *chunkDeletePlan
+}
+
 func (s *Service) unlink(ctx context.Context, parent uint64, name []byte, directory bool, intentKey []byte) error {
 	if err := validateName(name); err != nil {
 		return err
@@ -2137,91 +2130,116 @@ func (s *Service) unlink(ctx context.Context, parent uint64, name []byte, direct
 	if err != nil {
 		return err
 	}
+	plan, err := s.planUnlink(ctx, ts, parent, name, directory, intentKey)
+	if err != nil {
+		return err
+	}
+	if err := s.dispatchTxn(ctx, ts, plan.elems, plan.readKeys); err != nil {
+		return err
+	}
+	s.reclaimCommittedOrphanBestEffort(ctx, plan.cleanup)
+	return nil
+}
+
+// planUnlink observes the namespace at ts. Chunk reclamation must wait
+// until the caller commits the complete namespace mutation.
+func (s *Service) planUnlink(ctx context.Context, ts, parent uint64, name []byte, directory bool, intentKey []byte) (unlinkPlan, error) {
 	parentMeta, err := s.inodeAt(ctx, parent, ts)
 	s.observeReadResult(ctx, fskeys.InodeKey(parent), err)
 	if err != nil {
-		return err
+		return unlinkPlan{}, err
 	}
 	if parentMeta.Type != TypeDirectory {
-		return ErrNotDir
+		return unlinkPlan{}, ErrNotDir
 	}
-	entry, err := s.dirEntryAt(ctx, parent, name, ts)
-	s.observeReadResult(ctx, fskeys.DirEntryKey(parent, name), err)
+	target, err := s.readUnlinkTarget(ctx, ts, parent, name, directory)
 	if err != nil {
-		return err
-	}
-	meta, err := s.inodeAt(ctx, entry.Inode, ts)
-	s.observeReadResult(ctx, fskeys.InodeKey(entry.Inode), err)
-	if err != nil {
-		return err
-	}
-	switch {
-	case directory:
-		if meta.Type != TypeDirectory {
-			return ErrNotDir
-		}
-		if err := s.ensureDirectoryEmpty(ctx, entry.Inode, ts); err != nil {
-			return err
-		}
-	case meta.Type == TypeDirectory:
-		return ErrIsDir
-	default:
-		err := s.ensureActiveHomeAt(ctx, meta, ts)
-		s.observeHomeRead(ctx, meta.Inode, err)
-		if err != nil {
-			return err
-		}
+		return unlinkPlan{}, err
 	}
 	now := s.now().UnixNano()
-	parentMeta.MtimeNsec = now
-	parentMeta.CtimeNsec = now
-	elems := []*kv.Elem[kv.OP]{{Op: kv.Del, Key: fskeys.DirEntryKey(parent, name)}}
-	readKeys := [][]byte{fskeys.InodeKey(parent), fskeys.DirEntryKey(parent, name), fskeys.InodeKey(entry.Inode)}
-	var delta usageDelta
-	var chunkDeletes *chunkDeletePlan
-	if directory {
-		if parentMeta.Nlink > fileInitialNlink {
-			parentMeta.Nlink--
-		}
-		elems = append(elems,
-			&kv.Elem[kv.OP]{Op: kv.Del, Key: fskeys.InodeKey(entry.Inode)},
-			&kv.Elem[kv.OP]{Op: kv.Del, Key: fskeys.HomeKey(entry.Inode)},
-			&kv.Elem[kv.OP]{Op: kv.Del, Key: fskeys.DirVersionKey(entry.Inode)},
-		)
-		readKeys = append(readKeys, fskeys.HomeKey(entry.Inode), fskeys.DirVersionKey(entry.Inode))
-		delta = delta.merge(usageDelta{filesSub: 1})
-	} else {
-		fileElems, fileReads, fileDelta, plan, err := s.unlinkFileTxnParts(ctx, ts, meta, now)
-		if err != nil {
-			return err
-		}
-		elems = append(elems, fileElems...)
-		readKeys = append(readKeys, fileReads...)
-		delta = delta.merge(fileDelta)
-		chunkDeletes = plan
-	}
-	putParent, err := putElem(fskeys.InodeKey(parent), parentMeta)
+	parentMeta.MtimeNsec, parentMeta.CtimeNsec = now, now
+	nodeElems, nodeReads, delta, cleanup, err := s.unlinkNodeTxnParts(ctx, ts, parentMeta, target, directory, now)
 	if err != nil {
-		return err
+		return unlinkPlan{}, err
 	}
-	putVersion, err := putElem(fskeys.DirVersionKey(parent), unixNsecVersion(now))
+	parentElems, err := unlinkParentEffects(parent, parentMeta, now)
 	if err != nil {
-		return err
+		return unlinkPlan{}, err
 	}
-	elems = append(elems, putParent, putVersion)
+	elems := append([]*kv.Elem[kv.OP]{{Op: kv.Del, Key: fskeys.DirEntryKey(parent, name)}}, nodeElems...)
+	elems = append(elems, parentElems...)
+	readKeys := append([][]byte{fskeys.InodeKey(parent), fskeys.DirEntryKey(parent, name), fskeys.InodeKey(target.inode)}, nodeReads...)
 	elems, readKeys, err = s.appendUsageUpdate(ctx, ts, elems, readKeys, delta)
 	if err != nil {
-		return err
+		return unlinkPlan{}, err
 	}
 	if len(intentKey) > 0 {
 		elems = append(elems, &kv.Elem[kv.OP]{Op: kv.Del, Key: append([]byte(nil), intentKey...)})
 		readKeys = append(readKeys, append([]byte(nil), intentKey...))
 	}
-	if err := s.dispatchTxn(ctx, ts, elems, readKeys); err != nil {
-		return err
+	return unlinkPlan{elems: elems, readKeys: readKeys, cleanup: cleanup}, nil
+}
+
+// The directory entry identifies the row to delete. File link and orphan
+// handling use the metadata read from that row.
+type unlinkTarget struct {
+	inode uint64
+	meta  *InodeMeta
+}
+
+func (s *Service) readUnlinkTarget(ctx context.Context, ts, parent uint64, name []byte, directory bool) (unlinkTarget, error) {
+	entry, err := s.dirEntryAt(ctx, parent, name, ts)
+	s.observeReadResult(ctx, fskeys.DirEntryKey(parent, name), err)
+	if err != nil {
+		return unlinkTarget{}, err
 	}
-	s.reclaimCommittedOrphanBestEffort(ctx, chunkDeletes)
-	return nil
+	meta, err := s.inodeAt(ctx, entry.Inode, ts)
+	s.observeReadResult(ctx, fskeys.InodeKey(entry.Inode), err)
+	if err != nil {
+		return unlinkTarget{}, err
+	}
+	switch {
+	case directory:
+		if meta.Type != TypeDirectory {
+			return unlinkTarget{}, ErrNotDir
+		}
+		if err := s.ensureDirectoryEmpty(ctx, entry.Inode, ts); err != nil {
+			return unlinkTarget{}, err
+		}
+	case meta.Type == TypeDirectory:
+		return unlinkTarget{}, ErrIsDir
+	default:
+		err := s.ensureActiveHomeAt(ctx, meta, ts)
+		s.observeHomeRead(ctx, meta.Inode, err)
+		if err != nil {
+			return unlinkTarget{}, err
+		}
+	}
+	return unlinkTarget{inode: entry.Inode, meta: meta}, nil
+}
+
+func (s *Service) unlinkNodeTxnParts(ctx context.Context, ts uint64, parent *InodeMeta, target unlinkTarget, directory bool, now int64) ([]*kv.Elem[kv.OP], [][]byte, usageDelta, *chunkDeletePlan, error) {
+	if !directory {
+		return s.unlinkFileTxnParts(ctx, ts, target.meta, now)
+	}
+	elems, readKeys, delta := unlinkDirectoryTxnParts(parent, target.inode)
+	return elems, readKeys, delta, nil, nil
+}
+
+func unlinkDirectoryTxnParts(parentMeta *InodeMeta, inode uint64) ([]*kv.Elem[kv.OP], [][]byte, usageDelta) {
+	if parentMeta.Nlink > fileInitialNlink {
+		parentMeta.Nlink--
+	}
+	elems := []*kv.Elem[kv.OP]{
+		{Op: kv.Del, Key: fskeys.InodeKey(inode)},
+		{Op: kv.Del, Key: fskeys.HomeKey(inode)},
+		{Op: kv.Del, Key: fskeys.DirVersionKey(inode)},
+	}
+	readKeys := [][]byte{
+		fskeys.HomeKey(inode),
+		fskeys.DirVersionKey(inode),
+	}
+	return elems, readKeys, usageDelta{filesSub: 1}
 }
 
 func (s *Service) reclaimCommittedOrphanBestEffort(ctx context.Context, plan *chunkDeletePlan) {
@@ -3126,17 +3144,19 @@ func trimChunk(chunk []byte) []byte {
 	return append([]byte(nil), chunk[:last]...)
 }
 
-func putElems(args ...any) ([]*kv.Elem[kv.OP], error) {
-	if len(args)%keyValuePairArity != 0 {
-		return nil, ErrInvalid
-	}
-	elems := make([]*kv.Elem[kv.OP], 0, len(args)/keyValuePairArity)
-	for i := 0; i+1 < len(args); i += keyValuePairArity {
-		key, ok := args[i].([]byte)
-		if !ok {
-			return nil, ErrInvalid
-		}
-		elem, err := putElem(key, args[i+1])
+type putPair struct {
+	key   []byte
+	value any
+}
+
+func jsonPut(key []byte, value any) putPair {
+	return putPair{key: key, value: value}
+}
+
+func putElems(pairs ...putPair) ([]*kv.Elem[kv.OP], error) {
+	elems := make([]*kv.Elem[kv.OP], 0, len(pairs))
+	for _, pair := range pairs {
+		elem, err := putElem(pair.key, pair.value)
 		if err != nil {
 			return nil, err
 		}

@@ -6,12 +6,12 @@ Date: 2026-12-28
 
 ## Problem
 
-In the protected V4 split test, reserveV4DedicatedTimestamp places a
-mutating GetTimestamp call inside EventuallyWithT. Its callback can stay
-in flight on the caller's five-minute context after the separate 15-second
-timer expires. The poller also retries failed assertions on a successful
-reply, so a later reservation can conceal an invalid timestamp or an
-incorrect activation flag.
+The protected V4 split test used EventuallyWithT for a mutating
+GetTimestamp call. Before #1801, a callback could still be in flight
+on the five-minute parent after the 15-second poll expired. The new
+attempt limit in #1801 bounds that call. However, polling still retries
+assertion failures on successful replies. A second reservation can then
+conceal an invalid timestamp or activation flag.
 
 Two Linux race runs stopped at the Phase D poll with only "Condition never
 satisfied". There was no completed callback error. The logs do not identify
@@ -23,11 +23,15 @@ See the [centralized TSO design](2026_04_16_implemented_centralized_tso.md).
 ## Scope
 
 - Keep the real bootstrap route and the designated caller and leader.
-  Issue GetTimestamp synchronously with one context bound to the earlier
-  of the parent deadline and the test budget. Use one 15-second interval
-  for ordinary cutover and two for Phase D, covering both data-group
-  preparation and the durable decision with release. Retries must not
-  restart that clock.
+  Issue GetTimestamp synchronously. Ordinary cutover has a single
+  15-second budget and fails on its first timeout. Phase D retains
+  the window in #1801 for three slow quorum operations. Its total
+  is 3 × (15 seconds + 100 milliseconds) + 1 second, or 46.3 seconds.
+  Clamp each RPC to 15 seconds, the time left in that shared budget
+  and the parent deadline. Cancel its context before retrying. Never
+  extend the total budget or retry a successful but late response.
+  Keep the follower cutover barrier before Phase D and include the
+  caller, leader, phase, elapsed time and leader state on failure.
 - Keep retries for transient admission and routing failures. Stop on a
   terminal error, cancellation, an unhandled call or the first successful
   reply. Validate that reply immediately, including the timestamp, batch
@@ -39,13 +43,14 @@ See the [centralized TSO design](2026_04_16_implemented_centralized_tso.md).
 
 ## Validation
 
-Use temporary test overlays to hold a genuine Phase D response until the
-sixteenth second, to supply an invalid successful response, and to verify
-parent cancellation. Run the real split test with race detection, the
-server tests and lint. Keep failures in the transport distinguishable
-from invalid reply contents.
+Use a virtual clock to hold two calls until their deadlines, then
+complete the third after 14.5 seconds. Confirm that repeated stalls
+leave only one second on the fourth call, or less when the parent
+expires first. Supply a malformed first success and verify that the
+fixture fails without issuing another request. Run the real split test
+with race detection, the server tests and lint.
 
-## Result
+## Initial experiments before #1801
 
 The old fixture accepted an invalid first success followed by a valid
 reply. The updated test rejected each malformed response on the first
@@ -56,13 +61,17 @@ the test.
 
 With a local test overlay, the old poll expired after 15 seconds while
 a valid, committed Phase D reply was held. The race-enabled split test
-now accepts a reply held until 16 seconds at both initial activation
+then accepted a reply held until 16 seconds at both initial activation
 and leader revalidation. Both floor checks remain in place. A separate
 probe checked a fixed deadline across transient errors for ordinary
 cutover, Phase D and an earlier parent deadline, three runs each.
 The server package passed with race detection and lint. These experiments
 reproduce the polling failure without establishing what slowed either
-CI run.
+CI run. The merged fixture caps every individual RPC at 15 seconds.
+A sequence of calls can still succeed at second 16 if the overall
+budget allows it.
+
+## Reply and retry checks
 
 A positive timestamp alone also let replies at or below the Phase D
 floor pass. The test now checks the strict lower bound from section 7.4
@@ -80,7 +89,7 @@ or malformed success stops immediately. Validate a zero floor before
 Phase D and a positive floor after activation.
 
 The controlled bootstrap route uses the split fixture's reservation
-entry point to check the actual request and the shared deadline during
+entry point to check the actual request and the effective deadline of
 each call. Phase D succeeds at virtual second 16 after either two or
 three five-second inspection timeouts. With three timeouts the fourth
 call must start after second 15. The inner deadlines include group and

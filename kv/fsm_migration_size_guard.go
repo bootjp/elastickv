@@ -27,7 +27,7 @@ func (f *kvFSM) verifyMigrationTransferSize(ctx context.Context, muts []*store.K
 			continue
 		}
 		if !loaded {
-			reader, ok := f.store.(store.MigrationTargetReadinessReader)
+			reader, ok := f.migrationReadinessReader()
 			if !ok {
 				return nil // Stores without readiness cannot activate this guard.
 			}

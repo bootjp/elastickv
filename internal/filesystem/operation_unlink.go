@@ -141,7 +141,8 @@ func (s *Service) planUnlinkOperation(ctx context.Context, snapshot operationPla
 	}
 	now := s.now().UnixNano()
 	parentMeta.MtimeNsec, parentMeta.CtimeNsec = now, now
-	nodeElems, nodeReads, delta, cleanup, err := s.unlinkNodeTxnParts(ctx, ts, parentMeta, meta, directory, now)
+	target := unlinkTarget{inode: meta.Inode, meta: meta}
+	nodeElems, nodeReads, delta, cleanup, err := s.unlinkNodeTxnParts(ctx, ts, parentMeta, target, directory, now)
 	if err != nil {
 		return operationAttemptPlan{}, nil, nil, err
 	}
@@ -199,21 +200,6 @@ func appendUnlinkDirectoryPredicate(plan *operationAttemptPlan, meta *InodeMeta,
 	if directory && meta != nil && semanticErr != nil {
 		plan.ReadKeys = append(plan.ReadKeys, fskeys.DirVersionKey(meta.Inode))
 	}
-}
-
-func (s *Service) unlinkNodeTxnParts(ctx context.Context, ts uint64, parent, target *InodeMeta, directory bool, now int64) ([]*kv.Elem[kv.OP], [][]byte, usageDelta, *chunkDeletePlan, error) {
-	if !directory {
-		return s.unlinkFileTxnParts(ctx, ts, target, now)
-	}
-	if parent.Nlink > fileInitialNlink {
-		parent.Nlink--
-	}
-	keys := [][]byte{fskeys.InodeKey(target.Inode), fskeys.HomeKey(target.Inode), fskeys.DirVersionKey(target.Inode)}
-	effects := make([]*kv.Elem[kv.OP], 0, len(keys))
-	for _, key := range keys {
-		effects = append(effects, &kv.Elem[kv.OP]{Op: kv.Del, Key: key})
-	}
-	return effects, keys[1:], usageDelta{filesSub: 1}, nil, nil
 }
 
 func unlinkParentEffects(parent uint64, meta *InodeMeta, now int64) ([]*kv.Elem[kv.OP], error) {

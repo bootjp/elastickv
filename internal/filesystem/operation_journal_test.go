@@ -1375,3 +1375,44 @@ func TestOperationRecordCodecRejectsInvalidEnvelopeAndUnstampedTerminal(t *testi
 	_, err = decodeOperationRecord(terminal)
 	require.ErrorIs(t, err, ErrOperationRecordCorrupt)
 }
+
+type localJournalStore struct{ store.MVCCStore }
+
+func (localJournalStore) JournalSingleGroupAtVersion(uint64) bool { return false }
+
+func TestJournalRoutingRequiresEvidenceOnlyForShardStores(t *testing.T) {
+	t.Parallel()
+	local := localJournalStore{store.NewMVCCStore()}
+	dispatch := &primaryCaptureDispatcher{}
+	service := &Service{store: local, dispatch: dispatch}
+	backend := serviceOperationBackend{service: service}
+	version, ready := backend.JournalRouteVersion()
+	require.True(t, ready)
+	require.Zero(t, version)
+	require.True(t, backend.JournalSingleGroupAtVersion(0))
+	require.False(t, backend.JournalSingleGroupAtVersion(2))
+	group, err := backend.GroupIDForKey([]byte("key"))
+	require.NoError(t, err)
+	require.Zero(t, group)
+
+	service.store = &kv.ShardStore{}
+	_, ready = backend.JournalRouteVersion()
+	require.False(t, ready)
+	require.False(t, backend.JournalSingleGroupAtVersion(0))
+	_, err = backend.GroupIDForKey([]byte("key"))
+	require.ErrorIs(t, err, kv.ErrTransactionOutcomeUnknown)
+	dispatch.routeVersion = 7
+	version, ready = backend.JournalRouteVersion()
+	require.True(t, ready)
+	require.Equal(t, uint64(7), version)
+
+	service.dispatch = unavailableOperationRouteCoordinator{&testCoordinator{st: local}}
+	_, ready = backend.JournalRouteVersion()
+	require.False(t, ready)
+	_, err = backend.GroupIDForKey([]byte("key"))
+	require.ErrorIs(t, err, kv.ErrOperationGroupResolverUnavailable)
+	service.store = local
+	group, err = backend.GroupIDForKey([]byte("key"))
+	require.NoError(t, err)
+	require.Zero(t, group)
+}

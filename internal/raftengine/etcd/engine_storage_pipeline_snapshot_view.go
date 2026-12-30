@@ -101,7 +101,7 @@ func (e *Engine) attachPipelineSnapshotView(cfg OpenConfig, selected *raftpb.Sna
 		view.publish(selected, true)
 		return nil
 	}
-	env := pipelineSnapshotEnvironment(pipelineConfigurationEnvironment{dataDir: e.dataDir, fsmSnapDir: e.fsmSnapDir, maxWALFiles: e.maxWALFiles})
+	env := pipelineSnapshotEnvironment(pipelineConfigurationEnvironment{groupID: e.groupID, dataDir: e.dataDir, fsmSnapDir: e.fsmSnapDir, maxWALFiles: e.maxWALFiles})
 	e.fsmSnapDir = env.fsmSnapDir
 	normalization, err := e.newPipelineNormalization(selected, env, nil, true)
 	if err != nil {

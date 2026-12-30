@@ -27,7 +27,12 @@
   - `cd jepsen/redis && HOME=$(pwd)/../tmp-home LEIN_HOME=$(pwd)/../.lein LEIN_JVM_OPTS="-Duser.home=$(pwd)/../tmp-home" /tmp/lein test`
 
 ## Commit & Pull Request Guidelines
-- Messages: short imperative summary (e.g., “Add HLC TTL handling”). Include scope when helpful (`store:`, `adapter:`).
+- Use [Commit With Why](https://github.com/bootjp/commit-with-why) for authorized commits. Follow the [commit-with-why skill](https://github.com/bootjp/commit-with-why/blob/d8d088a141302afaad1612809ed0105603d50639/skills/commit-with-why/SKILL.md) for provider prompts and sign-off checks.
+- [Inspect the provider input](CONTRIBUTING.md#commits) including expanded renames and the full text of matching staged documents. Approve transmission only when sharing that content with the provider is authorized.
+- Record HEAD and the staged tree ID (`git write-tree`) before running `git commit-with-why --provider=codex --signoff` (or `--provider=claude` for Claude Code).
+- Check the suggested reason against the quoted design text. If the CLI asks for a reason directly, derive it from the approved design, task or failing test. Use a short imperative subject such as `store: prevent expired keys from reappearing after restart`.
+- Before confirming, check the paths, reason and [required DCO sign-off](CONTRIBUTING.md#developer-certificate-of-origin).
+- [Verify the commit](CONTRIBUTING.md#commits) before reporting success. Check that HEAD advanced and the new commit matches the saved tree and approved subject. Confirm its sign-off matches the author. If a check fails, inspect the result before retrying.
 - Pull requests: describe behavior change, risk, and test evidence (`go test`, lint, Jepsen). Add repro steps for bug fixes.
 
 ## Security & Configuration Tips

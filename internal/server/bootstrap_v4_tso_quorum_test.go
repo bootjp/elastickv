@@ -162,6 +162,16 @@ func activateV4DedicatedPhaseD(t *testing.T, ctx context.Context, peers []v4Dedi
 	require.NoError(t, owner.wiring.RuntimeController.ApplyMode(kv.TSOModeShadow))
 	require.NoError(t, owner.wiring.RuntimeController.ApplyMode(kv.TSOModeCutover))
 	reserveV4DedicatedTimestamp(t, ctx, peers[1], owner, false)
+	// Phase D probes every member. A cutover reply only guarantees that
+	// the owner applied the marker, not that the followers can attest to it.
+	require.Eventually(t, func() bool {
+		for _, peer := range peers {
+			if !peer.state.CutoverActive() {
+				return false
+			}
+		}
+		return true
+	}, enablementE2EWait, 20*time.Millisecond, "all TSO peers must apply cutover before Phase D")
 	require.NoError(t, owner.wiring.RuntimeController.ApplyMode(kv.TSOModePhaseD))
 	floor := reserveV4DedicatedTimestamp(t, ctx, peers[1], owner, true)
 	require.Positive(t, floor)
@@ -171,15 +181,22 @@ func activateV4DedicatedPhaseD(t *testing.T, ctx context.Context, peers []v4Dedi
 
 func reserveV4DedicatedTimestamp(t testing.TB, ctx context.Context, caller, leader v4DedicatedTSOPeer, phaseD bool) uint64 {
 	t.Helper()
+	started := time.Now()
 	floor, err := requestV4DedicatedTimestamp(ctx, caller, leader, phaseD)
-	require.NoError(t, err, "dedicated timestamp reservation (phase D=%t)", phaseD)
+	if err != nil {
+		require.NoError(t, err, "TSO reservation %s -> %s phaseD=%t elapsed=%s leaderState=%v",
+			caller.identity.id, leader.identity.id, phaseD, time.Since(started), leader.runtime.Engine.State())
+	}
 	return floor
 }
 
+const v4ReservationRetryInterval = 100 * time.Millisecond
+
 func v4ReservationBudget(phaseD bool) time.Duration {
 	if phaseD {
-		// Phase D prepares the data groups, then commits and releases the floor.
-		return 2 * enablementE2EWait
+		// Keep the three fanout windows from the protected split fixture.
+		// The shared deadline includes backoff and never moves on retry.
+		return 3*(enablementE2EWait+v4ReservationRetryInterval) + time.Second
 	}
 	return enablementE2EWait
 }
@@ -202,11 +219,9 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 		if err := v4ReservationDispatchError(ctx, last, failedAt, applied); err != nil {
 			return 0, err
 		}
-		response := &pb.GetTimestampResponse{}
-		handled, err := caller.network.Startup(ctx, noderuntime.DedicatedTSORaftGroupID, leader.identity.address,
-			pb.Distribution_GetTimestamp_FullMethodName, &pb.GetTimestampRequest{Count: 1, ActivateCutover: true, ActivatePhaseD: phaseD}, response)
-		if delivery := v4ReservationDeliveryError(ctx, handled, err); delivery != nil {
-			return 0, delivery
+		response, err, terminal := callV4DedicatedTimestamp(ctx, caller, leader, phaseD)
+		if terminal != nil {
+			return 0, terminal
 		}
 		if err == nil {
 			return validateV4TimestampReservation(response, phaseD, applied, leader.state)
@@ -223,19 +238,34 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 		last, failedAt = err, applied
 		select {
 		case <-ctx.Done():
-		case <-time.After(min(100*time.Millisecond, time.Until(deadline))):
+		case <-time.After(min(v4ReservationRetryInterval, time.Until(deadline))):
 		}
 	}
 }
 
-func v4ReservationDeliveryError(ctx context.Context, handled bool, err error) error {
+// A failed RPC may qualify for a retry. A late success must never be
+// replayed, even when the overall reservation still has time left.
+func callV4DedicatedTimestamp(ctx context.Context, caller, leader v4DedicatedTSOPeer, phaseD bool) (response *pb.GetTimestampResponse, rpcErr, terminal error) {
+	attempt, cancel := context.WithTimeout(ctx, enablementE2EWait)
+	defer cancel()
+	if ended := v4ReservationContextError(attempt); ended != nil {
+		return nil, nil, ended
+	}
+	response = &pb.GetTimestampResponse{}
+	handled, err := caller.network.Startup(attempt, noderuntime.DedicatedTSORaftGroupID, leader.identity.address,
+		pb.Distribution_GetTimestamp_FullMethodName, &pb.GetTimestampRequest{Count: 1, ActivateCutover: true, ActivatePhaseD: phaseD}, response)
 	if ended := v4ReservationContextError(ctx); ended != nil {
-		return errors.Wrap(errors.Join(ended, err), "reservation ended during RPC")
+		return nil, nil, errors.Wrap(errors.Join(ended, err), "reservation ended during RPC")
 	}
 	if !handled {
-		return errors.Errorf("dedicated timestamp RPC was not handled (error %v)", err)
+		return nil, nil, errors.Errorf("dedicated timestamp RPC was not handled (error %v)", err)
 	}
-	return nil
+	if err == nil {
+		if ended := v4ReservationContextError(attempt); ended != nil {
+			return nil, nil, errors.Wrap(ended, "late timestamp reservation reply")
+		}
+	}
+	return response, err, nil
 }
 
 // A disconnect can return before a submitted entry applies. Compare the
@@ -756,14 +786,13 @@ func TestV4ReservationSessionChange(t *testing.T) {
 					state := newV4ReservationState(t, phaseD)
 					generation := uint64(1)
 					calls := 0
-					var deadline time.Time
+					parent, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+					defer cancel()
+					deadline, _ := parent.Deadline()
 					caller, leader := newV4ReservationPeers(t, phaseD, state, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
 						calls++
 						until, ok := ctx.Deadline()
 						require.True(t, ok)
-						if calls == 1 {
-							deadline = until
-						}
 						require.Equal(t, deadline, until)
 						if calls <= len(tc.next) {
 							generation = tc.next[calls-1]
@@ -773,7 +802,7 @@ func TestV4ReservationSessionChange(t *testing.T) {
 						return true, nil
 					})
 					caller.sessionGeneration = func() uint64 { return generation }
-					_, err := requestV4DedicatedTimestamp(t.Context(), caller, leader, phaseD)
+					_, err := requestV4DedicatedTimestamp(parent, caller, leader, phaseD)
 					if tc.retry {
 						require.NoError(t, err)
 						require.Equal(t, len(tc.next)+1, calls)
@@ -876,12 +905,10 @@ func checkV4ReservationRefusal(t *testing.T, refusal error, phaseD, retry bool) 
 	for _, wire := range []error{refusal, wrapped} {
 		synctest.Test(t, func(t *testing.T) {
 			calls := 0
-			budget := 15 * time.Second
-			if phaseD {
-				budget *= 2
-			}
-			deadline := time.Now().Add(budget)
-			floor, err := runV4ReservationProbe(t, t.Context(), phaseD, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
+			parent, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			deadline, _ := parent.Deadline()
+			floor, err := runV4ReservationProbe(t, parent, phaseD, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
 				calls++
 				until, ok := ctx.Deadline()
 				require.True(t, ok)
@@ -952,8 +979,14 @@ func newV4ReservationPeers(t *testing.T, phaseD bool, state *kv.TSOStateMachine,
 	call func(context.Context, *pb.GetTimestampResponse) (bool, error),
 ) (v4DedicatedTSOPeer, v4DedicatedTSOPeer) {
 	t.Helper()
-	leader := v4DedicatedTSOPeer{identity: &multiEnablementIdentity{address: "owner"}, state: state}
-	caller := v4DedicatedTSOPeer{network: &clusterbootstrap.BootstrapNetwork{}, sessionGeneration: func() uint64 { return 1 }}
+	leader := v4DedicatedTSOPeer{
+		identity: &multiEnablementIdentity{id: "owner", address: "owner"}, state: state,
+		runtime: &clusterbootstrap.GroupRuntime{GroupRuntime: &noderuntime.GroupRuntime{Engine: &mainTSOEngine{state: raftengine.StateLeader}}},
+	}
+	caller := v4DedicatedTSOPeer{
+		identity: &multiEnablementIdentity{id: "caller"}, network: &clusterbootstrap.BootstrapNetwork{},
+		sessionGeneration: func() uint64 { return 1 },
+	}
 	caller.network.Startup = func(ctx context.Context, group uint64, address, method string, in, out any) (bool, error) {
 		require.Equal(t, uint64(noderuntime.DedicatedTSORaftGroupID), group)
 		require.Equal(t, leader.identity.address, address)
@@ -994,9 +1027,9 @@ func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
 	}{
 		{"cutover", false, time.Minute, 15 * time.Second, raftadmission.ErrClosed, time.Second, 2, 4 * time.Second},
 		{"peer session canceled", false, time.Minute, 15 * time.Second, status.Error(codes.Canceled, "leadership changed"), time.Second, 2, 4 * time.Second},
-		{"local session canceled", true, time.Minute, 30 * time.Second, context.Canceled, time.Second, 2, 4 * time.Second},
-		{"phase D", true, time.Minute, 30 * time.Second, inspection("check phase-D protocol"), 5 * time.Second, 2, 16 * time.Second},
-		{"phase D retry after 15 seconds", true, time.Minute, 30 * time.Second, inspection("check active phase-D protocol"), 5 * time.Second, 3, 16 * time.Second},
+		{"local session canceled", true, time.Minute, 46300 * time.Millisecond, context.Canceled, time.Second, 2, 4 * time.Second},
+		{"phase D", true, time.Minute, 46300 * time.Millisecond, inspection("check phase-D protocol"), 5 * time.Second, 2, 16 * time.Second},
+		{"phase D retry after 15 seconds", true, time.Minute, 46300 * time.Millisecond, inspection("check active phase-D protocol"), 5 * time.Second, 3, 16 * time.Second},
 		{"earlier parent", true, 3 * time.Second, 3 * time.Second, raftadmission.ErrStale, 500 * time.Millisecond, 2, 2 * time.Second},
 		{"earlier cutover parent", false, 3 * time.Second, 3 * time.Second, raftadmission.ErrClosed, 500 * time.Millisecond, 2, 2 * time.Second},
 	} {
@@ -1012,11 +1045,11 @@ func TestV4ReservationKeepsRPCDeadline(t *testing.T) {
 					require.NoError(t, ctx.Err())
 					end, ok := ctx.Deadline()
 					require.True(t, ok)
-					require.Equal(t, want, end)
-					attempts = append(attempts, ctx)
-					if len(attempts) > 1 {
-						require.Equal(t, attempts[0].Done(), ctx.Done())
+					require.Equal(t, min(15*time.Second, time.Until(want)), time.Until(end))
+					if len(attempts) > 0 {
+						require.ErrorIs(t, attempts[len(attempts)-1].Err(), context.Canceled)
 					}
+					attempts = append(attempts, ctx)
 					if len(attempts) <= tc.refusals {
 						time.Sleep(tc.inspection)
 						return true, errors.WithStack(tc.transient)
@@ -1544,6 +1577,82 @@ func TestV4ReservationStopsWhenCallerEnds(t *testing.T) {
 			}
 			require.Zero(t, floor)
 			require.Equal(t, 1, calls)
+		})
+	}
+}
+
+func TestV4ReservationClampsFinalAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		parent, total time.Duration
+		remaining     []time.Duration
+	}{
+		{"cut short by parent", 30 * time.Second, 30 * time.Second, []time.Duration{15 * time.Second, 14900 * time.Millisecond}},
+		{"full phase D window", time.Minute, 46300 * time.Millisecond, []time.Duration{15 * time.Second, 15 * time.Second, 15 * time.Second, time.Second}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				parent, cancel := context.WithTimeout(t.Context(), tc.parent)
+				defer cancel()
+				start := time.Now()
+				var calls int
+				floor, err := runV4ReservationProbe(t, parent, true, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
+					require.Less(t, calls, len(tc.remaining))
+					deadline, ok := ctx.Deadline()
+					require.True(t, ok)
+					require.Equal(t, tc.remaining[calls], time.Until(deadline))
+					calls++
+					<-ctx.Done()
+					return true, ctx.Err()
+				})
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.Zero(t, floor)
+				require.Equal(t, tc.total, time.Since(start))
+				require.Equal(t, len(tc.remaining), calls)
+			})
+		})
+	}
+}
+
+func TestV4DedicatedReservationBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stalls int
+	}{
+		{"slow success", 0},
+		{"stall then slow success", 1},
+		{"two stalls then slow success", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				state := newV4ReservationState(t, true)
+				var budgets []time.Duration
+				caller, owner := newV4ReservationPeers(t, true, state, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
+					deadline, ok := ctx.Deadline()
+					require.True(t, ok)
+					budgets = append(budgets, time.Until(deadline))
+					if len(budgets) <= tc.stalls {
+						<-ctx.Done()
+						return true, ctx.Err()
+					}
+					// Exercise the tail of the final budget, including backoff.
+					delay := 11 * time.Second
+					if tc.stalls == 2 {
+						delay = enablementE2EWait - 500*time.Millisecond
+					}
+					time.Sleep(delay)
+					require.NoError(t, ctx.Err())
+					applyV4ReservationEnd(t, state, 10)
+					return true, nil
+				})
+				start := time.Now()
+				require.Equal(t, uint64(9), reserveV4DedicatedTimestamp(t, t.Context(), caller, owner, true))
+				require.Len(t, budgets, tc.stalls+1)
+				for _, budget := range budgets {
+					require.Equal(t, 15*time.Second, budget)
+				}
+				require.Less(t, time.Since(start), time.Duration(tc.stalls+1)*enablementE2EWait)
+			})
 		})
 	}
 }

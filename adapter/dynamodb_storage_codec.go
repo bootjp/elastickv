@@ -3,6 +3,7 @@ package adapter
 import (
 	"bytes"
 	"maps"
+	"math"
 	"reflect"
 	"strings"
 
@@ -103,8 +104,7 @@ func marshalStoredDynamoMessage(prefix []byte, msg gproto.Message) ([]byte, erro
 
 	prefixLen := uint64(len(prefix))
 	bodyLen := uint64(len(body))
-	maxInt := uint64(int(^uint(0) >> 1))
-	if prefixLen > maxInt || bodyLen > maxInt-prefixLen {
+	if prefixLen > math.MaxInt || bodyLen > math.MaxInt-prefixLen {
 		return nil, errStoredDynamoMessageTooLarge
 	}
 
@@ -170,8 +170,7 @@ func dynamoTableSchemaFromProto(msg *pb.DynamoTableSchema) (*dynamoTableSchema, 
 }
 
 func parseDynamoKeyEncodingVersion(v uint64) (int, error) {
-	maxInt := uint64(int(^uint(0) >> 1))
-	if v > maxInt {
+	if v > math.MaxInt {
 		return 0, errDynamoKeyEncodingVersionOverflow
 	}
 

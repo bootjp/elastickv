@@ -1,7 +1,10 @@
 package backup
 
 import (
+	"bytes"
 	"encoding/base64"
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -166,9 +169,62 @@ func readRootSubdirEntries(root *os.Root, rel string) ([]os.DirEntry, error) {
 	return entries, nil
 }
 
+// Each attribute is a single type tag with a payload determined by that tag.
+type publicAttribute map[string]json.RawMessage
+
+// Decode through a pointer because null otherwise becomes a valid zero value.
+func decodeAttributePayload[T any](raw json.RawMessage) (T, bool) {
+	var v *T
+	if err := json.Unmarshal(raw, &v); err != nil || v == nil {
+		var zero T
+		return zero, false
+	}
+	return *v, true
+}
+
+// Check each occurrence before encoding/json replaces duplicate names.
+// JSON numeric overflow is an input error even in a discarded attribute.
+type itemAttribute struct{ json.RawMessage }
+
+func (a *itemAttribute) UnmarshalJSON(data []byte) error {
+	if hasBareJSONNumber(data) {
+		dec := json.NewDecoder(bytes.NewReader(data))
+		for {
+			_, err := dec.Token()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				return errors.WithStack(err)
+			}
+		}
+	}
+	return errors.WithStack(a.RawMessage.UnmarshalJSON(data))
+}
+
+// DynamoDB represents numbers as strings. Only bare JSON numbers require
+// the decoder's float64 range check. The caller supplies valid JSON, so
+// skipping each escape pair suffices to track string boundaries.
+func hasBareJSONNumber(data []byte) bool {
+	quoted := false
+	for i := 0; i < len(data); i++ {
+		switch data[i] {
+		case '"':
+			quoted = !quoted
+		case '\\':
+			i++
+		default:
+			if !quoted && data[i] >= '0' && data[i] <= '9' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // readRootJSONItem opens an item file within root (symlink-escape / FIFO /
 // hard-link safe, like readSchema) and decodes its public attribute map.
-func readRootJSONItem(root *os.Root, rel string) (map[string]any, error) {
+func readRootJSONItem(root *os.Root, rel string) (map[string]itemAttribute, error) {
 	linfo, err := root.Lstat(rel)
 	if err != nil {
 		return nil, errors.WithStack(err)
@@ -184,7 +240,8 @@ func readRootJSONItem(root *os.Root, rel string) (map[string]any, error) {
 		return nil, errors.WithStack(err)
 	}
 	defer func() { _ = f.Close() }()
-	var public map[string]any
+	// Retain only the last occurrence of each name before validating its type.
+	var public map[string]itemAttribute
 	if err := decodeOneJSON(f, &public); err != nil {
 		return nil, errors.Wrapf(ErrDDBEncodeInvalidItem, "%s: %v", rel, err)
 	}
@@ -301,14 +358,14 @@ func marshalStoredDDBItem(item *pb.DynamoItem) ([]byte, error) {
 
 // publicToItem is the inverse of itemToPublic: it rebuilds a DynamoItem
 // proto from the decoded items/*.json attribute map.
-func publicToItem(public map[string]any) (*pb.DynamoItem, error) {
+func publicToItem(public map[string]itemAttribute) (*pb.DynamoItem, error) {
 	attrs := make(map[string]*pb.DynamoAttributeValue, len(public))
 	for name, raw := range public {
-		m, ok := raw.(map[string]any)
-		if !ok {
-			return nil, errors.Wrapf(ErrDDBEncodeInvalidItem, "attribute %q is not an object", name)
+		var attr publicAttribute
+		if err := json.Unmarshal(raw.RawMessage, &attr); err != nil {
+			return nil, errors.Wrapf(ErrDDBEncodeInvalidItem, "attribute %q: %v", name, err)
 		}
-		av, err := publicToAttributeValue(m)
+		av, err := publicToAttributeValue(attr)
 		if err != nil {
 			return nil, errors.Wrapf(err, "attribute %q", name)
 		}
@@ -319,22 +376,44 @@ func publicToItem(public map[string]any) (*pb.DynamoItem, error) {
 
 // publicToAttributeValue is the inverse of attributeValueToPublic: the
 // public form is a single-key object {TYPE: value}.
-func publicToAttributeValue(m map[string]any) (*pb.DynamoAttributeValue, error) {
+func publicToAttributeValue(m publicAttribute) (*pb.DynamoAttributeValue, error) {
 	if len(m) != 1 {
 		return nil, errors.Wrapf(ErrDDBEncodeInvalidItem,
 			"attribute object must have exactly one type key, got %d", len(m))
 	}
 	for typ, val := range m {
-		return decodePublicAV(typ, val)
+		av, err := decodePublicAV(typ, val)
+		if err != nil && (typ == "L" || typ == "M") {
+			return retryOverwrittenAttribute(typ, val, err)
+		}
+		return av, err
 	}
 	return nil, errors.Wrap(ErrDDBEncodeInvalidItem, "empty attribute object")
+}
+
+// A streaming decoder can reject an invalid value before a later occurrence
+// of the same key replaces it. Only on a failed outer container, let encoding/json
+// collapse duplicate keys once for the entire payload and validate the survivors.
+// Never retry recursively or convert numeric tokens to floating point.
+func retryOverwrittenAttribute(typ string, raw json.RawMessage, original error) (*pb.DynamoAttributeValue, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var payload any
+	if err := dec.Decode(&payload); err != nil {
+		return nil, original
+	}
+	normalized, err := json.Marshal(payload)
+	if err != nil || bytes.Equal(raw, normalized) {
+		return nil, original
+	}
+	return decodePublicAV(typ, normalized)
 }
 
 // decodePublicAV dispatches a single {TYPE: value} pair. Scalars and
 // collections are split into two grouped switches so each stays well
 // under the cyclomatic limit and so the package has no init-cycle from a
 // var-level decoder table referencing the recursive L/M decoders.
-func decodePublicAV(typ string, val any) (*pb.DynamoAttributeValue, error) {
+func decodePublicAV(typ string, val json.RawMessage) (*pb.DynamoAttributeValue, error) {
 	if av, matched, err := decodeScalarAV(typ, val); matched || err != nil {
 		return av, err
 	}
@@ -344,7 +423,7 @@ func decodePublicAV(typ string, val any) (*pb.DynamoAttributeValue, error) {
 	return nil, errors.Wrapf(ErrDDBEncodeInvalidItem, "unknown attribute type %q", typ)
 }
 
-func decodeScalarAV(typ string, val any) (*pb.DynamoAttributeValue, bool, error) {
+func decodeScalarAV(typ string, val json.RawMessage) (*pb.DynamoAttributeValue, bool, error) {
 	switch typ {
 	case "S":
 		av, err := decodeAVString(val)
@@ -365,7 +444,7 @@ func decodeScalarAV(typ string, val any) (*pb.DynamoAttributeValue, bool, error)
 	return nil, false, nil
 }
 
-func decodeCollectionAV(typ string, val any) (*pb.DynamoAttributeValue, bool, error) {
+func decodeCollectionAV(typ string, val json.RawMessage) (*pb.DynamoAttributeValue, bool, error) {
 	switch typ {
 	case "SS":
 		av, err := decodeAVStringSet(val)
@@ -377,49 +456,49 @@ func decodeCollectionAV(typ string, val any) (*pb.DynamoAttributeValue, bool, er
 		av, err := decodeAVBinarySet(val)
 		return av, true, err
 	case "L":
-		av, err := decodeAVList(val)
+		av, err := decodeAVList(json.NewDecoder(bytes.NewReader(val)))
 		return av, true, err
 	case "M":
-		av, err := decodeAVMap(val)
+		av, err := decodeAVMap(json.NewDecoder(bytes.NewReader(val)))
 		return av, true, err
 	}
 	return nil, false, nil
 }
 
-func decodeAVString(v any) (*pb.DynamoAttributeValue, error) {
-	s, ok := v.(string)
+func decodeAVString(v json.RawMessage) (*pb.DynamoAttributeValue, error) {
+	s, ok := decodeAttributePayload[string](v)
 	if !ok {
 		return nil, errors.Wrap(ErrDDBEncodeInvalidItem, "S value is not a string")
 	}
 	return &pb.DynamoAttributeValue{Value: &pb.DynamoAttributeValue_S{S: s}}, nil
 }
 
-func decodeAVNumber(v any) (*pb.DynamoAttributeValue, error) {
-	s, ok := v.(string)
+func decodeAVNumber(v json.RawMessage) (*pb.DynamoAttributeValue, error) {
+	s, ok := decodeAttributePayload[string](v)
 	if !ok {
 		return nil, errors.Wrap(ErrDDBEncodeInvalidItem, "N value is not a string")
 	}
 	return &pb.DynamoAttributeValue{Value: &pb.DynamoAttributeValue_N{N: s}}, nil
 }
 
-func decodeAVBinary(v any) (*pb.DynamoAttributeValue, error) {
-	raw, err := base64StdFromAny(v)
+func decodeAVBinary(v json.RawMessage) (*pb.DynamoAttributeValue, error) {
+	raw, err := decodeBinaryString(v)
 	if err != nil {
 		return nil, err
 	}
 	return &pb.DynamoAttributeValue{Value: &pb.DynamoAttributeValue_B{B: raw}}, nil
 }
 
-func decodeAVBool(v any) (*pb.DynamoAttributeValue, error) {
-	b, ok := v.(bool)
+func decodeAVBool(v json.RawMessage) (*pb.DynamoAttributeValue, error) {
+	b, ok := decodeAttributePayload[bool](v)
 	if !ok {
 		return nil, errors.Wrap(ErrDDBEncodeInvalidItem, "BOOL value is not a boolean")
 	}
 	return &pb.DynamoAttributeValue{Value: &pb.DynamoAttributeValue_BoolValue{BoolValue: b}}, nil
 }
 
-func decodeAVNull(v any) (*pb.DynamoAttributeValue, error) {
-	b, ok := v.(bool)
+func decodeAVNull(v json.RawMessage) (*pb.DynamoAttributeValue, error) {
+	b, ok := decodeAttributePayload[bool](v)
 	if !ok {
 		return nil, errors.Wrap(ErrDDBEncodeInvalidItem, "NULL value is not a boolean")
 	}
@@ -430,16 +509,16 @@ func decodeAVNull(v any) (*pb.DynamoAttributeValue, error) {
 	return &pb.DynamoAttributeValue{Value: &pb.DynamoAttributeValue_NullValue{NullValue: b}}, nil
 }
 
-func decodeAVStringSet(v any) (*pb.DynamoAttributeValue, error) {
-	vals, err := stringSliceFromAny(v)
+func decodeAVStringSet(v json.RawMessage) (*pb.DynamoAttributeValue, error) {
+	vals, err := decodeStringSet(v)
 	if err != nil {
 		return nil, err
 	}
 	return &pb.DynamoAttributeValue{Value: &pb.DynamoAttributeValue_Ss{Ss: &pb.DynamoStringSet{Values: vals}}}, nil
 }
 
-func decodeAVNumberSet(v any) (*pb.DynamoAttributeValue, error) {
-	vals, err := stringSliceFromAny(v)
+func decodeAVNumberSet(v json.RawMessage) (*pb.DynamoAttributeValue, error) {
+	vals, err := decodeStringSet(v)
 	if err != nil {
 		return nil, err
 	}
@@ -449,14 +528,14 @@ func decodeAVNumberSet(v any) (*pb.DynamoAttributeValue, error) {
 // decodeAVBinarySet rebuilds a BS attribute. Like the SS/NS path, an
 // empty array is preserved (not rejected) to round-trip the structural
 // empty case the decoder serializes for nil/empty sets.
-func decodeAVBinarySet(v any) (*pb.DynamoAttributeValue, error) {
-	arr, ok := v.([]any)
+func decodeAVBinarySet(v json.RawMessage) (*pb.DynamoAttributeValue, error) {
+	arr, ok := decodeAttributePayload[[]json.RawMessage](v)
 	if !ok {
 		return nil, errors.Wrap(ErrDDBEncodeInvalidItem, "BS value is not an array")
 	}
 	out := make([][]byte, 0, len(arr))
 	for _, e := range arr {
-		raw, err := base64StdFromAny(e)
+		raw, err := decodeBinaryString(e)
 		if err != nil {
 			return nil, err
 		}
@@ -465,59 +544,112 @@ func decodeAVBinarySet(v any) (*pb.DynamoAttributeValue, error) {
 	return &pb.DynamoAttributeValue{Value: &pb.DynamoAttributeValue_Bs{Bs: &pb.DynamoBinarySet{Values: out}}}, nil
 }
 
-func decodeAVList(v any) (*pb.DynamoAttributeValue, error) {
-	arr, ok := v.([]any)
-	if !ok {
-		return nil, errors.Wrap(ErrDDBEncodeInvalidItem, "L value is not an array")
+// The outer item decoder has already validated JSON syntax and depth.
+// Walk nested containers on one stream so only leaves are copied, regardless
+// of the number of enclosing lists and maps.
+func expectAttributeDelimiter(dec *json.Decoder, want json.Delim) error {
+	token, err := dec.Token()
+	if err != nil || token != want {
+		return errors.Wrapf(ErrDDBEncodeInvalidItem, "expected %q", want)
 	}
-	out := make([]*pb.DynamoAttributeValue, 0, len(arr))
-	for _, e := range arr {
-		m, ok := e.(map[string]any)
-		if !ok {
-			return nil, errors.Wrap(ErrDDBEncodeInvalidItem, "L element is not an object")
+	return nil
+}
+
+func attributeKey(dec *json.Decoder) (string, error) {
+	token, err := dec.Token()
+	key, ok := token.(string)
+	if err != nil || !ok {
+		return "", errors.Wrap(ErrDDBEncodeInvalidItem, "expected attribute key")
+	}
+	return key, nil
+}
+
+func decodeNestedAttribute(dec *json.Decoder) (*pb.DynamoAttributeValue, error) {
+	if err := expectAttributeDelimiter(dec, '{'); err != nil {
+		return nil, err
+	}
+	typ, err := attributeKey(dec)
+	if err != nil {
+		return nil, err
+	}
+	child, err := decodeNestedPayload(dec, typ)
+	if err != nil {
+		return nil, err
+	}
+	if err := expectAttributeDelimiter(dec, '}'); err != nil {
+		return nil, err
+	}
+	return child, nil
+}
+
+func decodeNestedPayload(dec *json.Decoder, typ string) (*pb.DynamoAttributeValue, error) {
+	switch typ {
+	case "L":
+		return decodeAVList(dec)
+	case "M":
+		return decodeAVMap(dec)
+	default:
+		var leaf json.RawMessage
+		if err := dec.Decode(&leaf); err != nil {
+			return nil, errors.Wrap(ErrDDBEncodeInvalidItem, "invalid attribute payload")
 		}
-		child, err := publicToAttributeValue(m)
+		return decodePublicAV(typ, leaf)
+	}
+}
+
+func decodeAVList(dec *json.Decoder) (*pb.DynamoAttributeValue, error) {
+	if err := expectAttributeDelimiter(dec, '['); err != nil {
+		return nil, err
+	}
+	out := make([]*pb.DynamoAttributeValue, 0)
+	for dec.More() {
+		child, err := decodeNestedAttribute(dec)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, child)
 	}
+	if err := expectAttributeDelimiter(dec, ']'); err != nil {
+		return nil, err
+	}
 	return &pb.DynamoAttributeValue{Value: &pb.DynamoAttributeValue_L{L: &pb.DynamoAttributeValueList{Values: out}}}, nil
 }
 
-func decodeAVMap(v any) (*pb.DynamoAttributeValue, error) {
-	m, ok := v.(map[string]any)
-	if !ok {
-		return nil, errors.Wrap(ErrDDBEncodeInvalidItem, "M value is not an object")
+func decodeAVMap(dec *json.Decoder) (*pb.DynamoAttributeValue, error) {
+	if err := expectAttributeDelimiter(dec, '{'); err != nil {
+		return nil, err
 	}
-	out := make(map[string]*pb.DynamoAttributeValue, len(m))
-	for name, child := range m {
-		cm, ok := child.(map[string]any)
-		if !ok {
-			return nil, errors.Wrapf(ErrDDBEncodeInvalidItem, "M[%q] is not an object", name)
+	out := make(map[string]*pb.DynamoAttributeValue)
+	for dec.More() {
+		name, err := attributeKey(dec)
+		if err != nil {
+			return nil, err
 		}
-		av, err := publicToAttributeValue(cm)
+		av, err := decodeNestedAttribute(dec)
 		if err != nil {
 			return nil, errors.Wrapf(err, "M[%q]", name)
 		}
 		out[name] = av
 	}
+	if err := expectAttributeDelimiter(dec, '}'); err != nil {
+		return nil, err
+	}
 	return &pb.DynamoAttributeValue{Value: &pb.DynamoAttributeValue_M{M: &pb.DynamoAttributeValueMap{Values: out}}}, nil
 }
 
-// stringSliceFromAny coerces a JSON array of strings (SS / NS). An empty
+// decodeStringSet coerces a JSON array of strings (SS / NS). An empty
 // array is preserved (not rejected): the decoder intentionally serializes
 // nil/empty sets as [] to avoid dropping the attribute, so the encoder
 // must round-trip that structural case rather than fail recovery of a
 // legacy/drifted snapshot.
-func stringSliceFromAny(v any) ([]string, error) {
-	arr, ok := v.([]any)
+func decodeStringSet(v json.RawMessage) ([]string, error) {
+	arr, ok := decodeAttributePayload[[]json.RawMessage](v)
 	if !ok {
 		return nil, errors.Wrap(ErrDDBEncodeInvalidItem, "set value is not an array")
 	}
 	out := make([]string, 0, len(arr))
 	for _, e := range arr {
-		s, ok := e.(string)
+		s, ok := decodeAttributePayload[string](e)
 		if !ok {
 			return nil, errors.Wrap(ErrDDBEncodeInvalidItem, "set element is not a string")
 		}
@@ -526,11 +658,11 @@ func stringSliceFromAny(v any) ([]string, error) {
 	return out, nil
 }
 
-// base64StdFromAny decodes a JSON base64 string into bytes. encoding/json
+// decodeBinaryString decodes a JSON base64 string into bytes. encoding/json
 // renders []byte as standard-base64 strings, so B / BS values round-trip
 // through StdEncoding.
-func base64StdFromAny(v any) ([]byte, error) {
-	s, ok := v.(string)
+func decodeBinaryString(v json.RawMessage) ([]byte, error) {
+	s, ok := decodeAttributePayload[string](v)
 	if !ok {
 		return nil, errors.Wrap(ErrDDBEncodeInvalidItem, "binary value is not a base64 string")
 	}

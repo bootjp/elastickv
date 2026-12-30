@@ -20,6 +20,7 @@ func (e *Engine) attachAuthenticatedStoragePipeline(cfg OpenConfig, snapshot *ra
 	if err != nil {
 		return err
 	}
+	p.observeApply = e.phases.PipelineApply
 	e.storagePipeline = p
 	p.applyCursor = e.applied
 	e.initPipelineSnapshotFiles()
@@ -354,7 +355,7 @@ func (e *Engine) flushHeldSnapshotDisk() error {
 		}
 		receiving := p.receiving
 		p.receiving = nil
-		err := e.completePipelineDisk(completion)
+		err := e.finishPipelineDisk(completion)
 		p.receiving = receiving
 		if err != nil {
 			p.heldSnapshotDisk = append(p.heldSnapshotDisk, held[i+1:]...)
@@ -384,7 +385,7 @@ func (e *Engine) flushPublishedSnapshotDisk() error {
 	held := p.heldSnapshotDisk
 	p.heldSnapshotDisk = nil
 	for i, completion := range held {
-		if err := e.completePipelineDisk(completion); err != nil {
+		if err := e.finishPipelineDisk(completion); err != nil {
 			p.heldSnapshotDisk = append(p.heldSnapshotDisk, held[i+1:]...)
 			return err
 		}

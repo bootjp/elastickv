@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bootjp/elastickv/adapter"
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/distribution/autosplit"
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
@@ -32,39 +31,27 @@ func TestComputeTransferAndSplit(t *testing.T) {
 	for _, k := range [][]byte{other, wrapped} {
 		require.Eventually(t, func() bool { return rawPutWithTimeout(clients[source], k, []byte("before")) == nil }, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
 	}
-	get := func(k []byte) string {
-		return string(adapter.RedisComputeCommand(t.Context(), compute, [][]byte{[]byte("GET"), k}))
-	}
-	check := func(k []byte, want string) {
-		t.Helper()
-		var reply string
-		require.Eventually(t, func() bool {
-			reply = get(k)
-			return !strings.HasPrefix(reply, "-TRYAGAIN ")
-		}, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
-		require.Equal(t, want, reply, "key %q", k)
-	}
 	const before = "$6\r\nbefore\r\n"
-	check(key, before)
-	check(other, before)
+	requireComputeGET(t, compute, key, before)
+	requireComputeGET(t, compute, other, before)
 	target := (source + 1) % len(nodes)
 	admin, ok := ingress.engineForGroup(1).(raftengine.Admin)
 	require.True(t, ok)
-	checkComputeDuringTransition(t, func() string { return get(key) }, before, func() {
+	checkComputeDuringTransition(t, func() string { return computeTestGET(t, compute, key) }, before, func() {
 		ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2ERPCRequestTimeout)
 		err := admin.TransferLeadershipToServer(ctx, endpoints[target].id, endpoints[target].raftAddrs[1])
 		cancel()
 		require.NoError(t, err)
 		waitForGroupLeaderOnNode(t, nodes, 1, target, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
-		check(key, before)
+		requireComputeGET(t, compute, key, before)
 		waitComputeCutover(t, nodes[target])
 	})
 	assertBootstrapSplitMigrationDataMoved(t, nodes, wrapped, []byte("before"))
-	check(key, before)
+	requireComputeGET(t, compute, key, before)
 	group2 := waitForGroupLeader(t, nodes, 2, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
 	require.Eventually(t, func() bool { return rawPutWithTimeout(clients[group2], wrapped, []byte("after")) == nil }, bootstrapE2EWaitTimeout, bootstrapE2EWaitInterval)
-	check(key, "$5\r\nafter\r\n")
-	check(other, before)
+	requireComputeGET(t, compute, key, "$5\r\nafter\r\n")
+	requireComputeGET(t, compute, other, before)
 }
 
 func startComputeIngress(t *testing.T, node *bootstrapE2ENode) pb.ComputeReadClient {
