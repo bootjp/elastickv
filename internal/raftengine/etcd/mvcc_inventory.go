@@ -136,13 +136,15 @@ func inspectWALGeneration(ctx context.Context, image *baselineWALImage, snapshot
 	if err := validateInventoryMarker(image, snapshot); err != nil {
 		return nil, err
 	}
-	hash, _, err := boundaryFromWALImage(ctx, image, meta.GetIndex(), meta.GetTerm(), base, mvccWALCommittedHash{}, nil)
-	if err != nil {
-		return nil, err
-	}
+	// Read membership before boundaryFromWALImage retains only the suffix
+	// after the snapshot. The prefix can prove the configuration index.
 	state, index, err := inventoryConfiguration(image, snapshot)
 	if err != nil || len(state.GetVoters()) == 0 {
 		return nil, errors.Join(errors.New("missing committed membership"), err)
+	}
+	hash, _, err := boundaryFromWALImage(ctx, image, meta.GetIndex(), meta.GetTerm(), base, mvccWALCommittedHash{}, nil)
+	if err != nil {
+		return nil, err
 	}
 	b := hash.boundary
 	return &OfflineMVCCWAL{
