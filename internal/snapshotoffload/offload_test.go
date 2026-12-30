@@ -68,6 +68,10 @@ func TestPublishAndRestorePhysicalSnapshotRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(len(payload)), result.PayloadBytes)
 	require.Equal(t, manifest.Payload.SHA256, result.PayloadSHA256)
+	required, err := raftbootstrap.DynamoReceiptFence(restoreDataDir)
+	require.NoError(t, err)
+	require.False(t, required)
+	require.NoError(t, raftbootstrap.NewStore(restoreDataDir).RequireDynamoReceipts(nil))
 
 	export, ok, err := etcdraftengine.OpenPersistedSnapshotExport(restoreDataDir)
 	require.NoError(t, err)
@@ -548,10 +552,14 @@ func TestPutManifestReusesExistingManifestAfterCreateConflict(t *testing.T) {
 
 	candidate = existing
 	candidate.CreatedAt = time.Unix(401, 0).UTC()
+	candidate.DynamoReceipts = true
 	racingStore := &headMissOnceStore{PublishStore: store, key: key}
 	require.NoError(t, putManifest(ctx, racingStore, &candidate, true, nil))
 	require.Equal(t, existing.CreatedAt.Add(time.Nanosecond), candidate.CreatedAt)
 	require.NotEmpty(t, candidate.ManifestSHA256)
+	reused, err := LoadManifest(ctx, store, key)
+	require.NoError(t, err)
+	require.True(t, reused.DynamoReceipts)
 }
 
 func TestDecodeManifestRejectsInvalidConfStateMembership(t *testing.T) {

@@ -178,11 +178,14 @@ func seedExternalSnapshotRestoreWithOrigin(ctx context.Context, tempDir string, 
 	if err := writeExternalRestoreOrigin(tempDir, opts, crc); err != nil {
 		return err
 	}
+	// A prepared restore already has a WAL when startup enrolls an
+	// ordinary group. Publish its base marker for both restore paths.
+	marker := "etcd\n"
 	if opts.requiredFeatures != (raftengine.RequiredFeatures{}) {
-		marker := raftengine.EtcdDirectoryMarker{RequiredFeatures: opts.requiredFeatures}.FencedMarker()
-		if err := writeAndSyncFile(filepath.Join(tempDir, raftbootstrap.MarkerFile), []byte(marker)); err != nil {
-			return err
-		}
+		marker = raftengine.EtcdDirectoryMarker{RequiredFeatures: opts.requiredFeatures}.FencedMarker()
+	}
+	if err := writeAndSyncFile(filepath.Join(tempDir, raftbootstrap.MarkerFile), []byte(marker)); err != nil {
+		return err
 	}
 	return seedExternalSnapshotRestoreDir(ctx, tempDir, opts, token)
 }

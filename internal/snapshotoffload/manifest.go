@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
 	raftpb "go.etcd.io/raft/v3/raftpb"
 )
@@ -76,8 +76,8 @@ type Manifest struct {
 	ManifestSHA256 string            `json:"manifest_sha256,omitempty"`
 }
 
-func (m Manifest) requiredFeatures() raftbootstrap.RequiredFeatures {
-	return raftbootstrap.RequiredFeatures{DynamoReceipts: m.DynamoReceipts, TxnOwners: m.TxnOwners}
+func (m Manifest) requiredFeatures() raftengine.RequiredFeatures {
+	return raftengine.RequiredFeatures{DynamoReceipts: m.DynamoReceipts, TxnOwners: m.TxnOwners}
 }
 
 type ManifestConfState struct {
@@ -146,7 +146,7 @@ func validateManifestIdentity(manifest Manifest) error {
 		return errors.Wrapf(ErrInvalidOptions, "unsupported manifest schema version %d", manifest.SchemaVersion)
 	case manifest.GroupID == 0 && strings.TrimSpace(manifest.SourceCluster) == "":
 		return errors.Wrap(ErrInvalidOptions, "source cluster is required for group 0 manifests")
-	case manifest.GroupID == 0 && manifest.requiredFeatures() != (raftbootstrap.RequiredFeatures{}):
+	case manifest.GroupID == 0 && manifest.requiredFeatures() != (raftengine.RequiredFeatures{}):
 		return errors.Wrap(ErrInvalidOptions, "the TSO group cannot require a data group transaction format")
 	case manifest.CreatedAt.IsZero():
 		return errors.Wrap(ErrInvalidOptions, "manifest creation time is required")

@@ -1778,11 +1778,13 @@ func TestSendSnapshotReaderChunksTrailingPartialChunk(t *testing.T) {
 // (3) is the real acceptance criterion — (1) and (2) are stepping stones.
 func TestStreamFSMSnapshotOverGRPCRestoresFollowerFSM(t *testing.T) {
 	t.Parallel()
-	t.Run("legacy", func(t *testing.T) { checkFileSnapshotRestore(t, 0) })
-	t.Run("required", func(t *testing.T) { checkFileSnapshotRestore(t, 7) })
+	t.Run("legacy", func(t *testing.T) { checkFileSnapshotRestore(t, 0, false, false) })
+	t.Run("required", func(t *testing.T) { checkFileSnapshotRestore(t, 7, false, false) })
+	t.Run("required with routes", func(t *testing.T) { checkFileSnapshotRestore(t, 7, true, false) })
+	t.Run("required buffered", func(t *testing.T) { checkFileSnapshotRestore(t, 7, true, true) })
 }
 
-func checkFileSnapshotRestore(t *testing.T, group uint64) {
+func checkFileSnapshotRestore(t *testing.T, group uint64, withRoutes, buffered bool) {
 	t.Helper()
 	// Seed a sender-side state machine with known entries and serialize it
 	// through its own Snapshot() codec so the payload format matches what
@@ -1818,6 +1820,7 @@ func checkFileSnapshotRestore(t *testing.T, group uint64) {
 	recvTransport := NewGRPCTransport(nil)
 	recvTransport.snapshotChunkSize = chunkSize
 	recvTransport.protocol = groupProtocol{group: group, required: raftbootstrap.RequiredFeatures{DynamoReceipts: group != 0}}
+	recvTransport.setSnapshotRoutesRequired(withRoutes)
 	recvTransport.SetSpoolDir(t.TempDir())
 
 	receiverFSM := &testStateMachine{}
@@ -1839,6 +1842,7 @@ func checkFileSnapshotRestore(t *testing.T, group uint64) {
 	sendTransport := NewGRPCTransport([]Peer{{NodeID: 2, Address: lis.Addr().String()}})
 	sendTransport.snapshotChunkSize = chunkSize
 	sendTransport.protocol = groupProtocol{group: group, required: raftbootstrap.RequiredFeatures{DynamoReceipts: group != 0}}
+	sendTransport.setSnapshotRoutesRequired(withRoutes)
 	t.Cleanup(func() { require.NoError(t, sendTransport.Close()) })
 
 	openFn := func(index uint64) (io.ReadCloser, error) {
@@ -1851,7 +1855,12 @@ func checkFileSnapshotRestore(t *testing.T, group uint64) {
 			Metadata: testSnapshotMetadata(77, 5, nil),
 		},
 	}
-	require.NoError(t, sendTransport.streamFSMSnapshot(context.Background(), msg, openFn))
+	if buffered {
+		msg.Snapshot.Data = payload
+		require.NoError(t, sendTransport.sendSnapshot(t.Context(), msg))
+	} else {
+		require.NoError(t, sendTransport.streamFSMSnapshot(t.Context(), msg, openFn))
+	}
 
 	restoreErr := testutil.Recv(t, restoredCh, 5*time.Second, "receiver never ran Restore")
 	require.NoError(t, restoreErr,

@@ -969,6 +969,11 @@ func itemStorageDelta(
 	nextItem map[string]attributeValue,
 	current *dynamoItemLocation,
 ) ([][]byte, [][]byte, error) {
+	if current != nil && !bytes.Equal(current.key, targetKey) {
+		if err := validateItemMigrationLocations(targetSchema, targetKey, nextItem, current); err != nil {
+			return nil, nil, err
+		}
+	}
 	oldKeys, err := itemStorageKeys(current)
 	if err != nil {
 		return nil, nil, err
@@ -995,6 +1000,25 @@ func itemStorageDelta(
 		putKeys = append(putKeys, raw)
 	}
 	return delKeys, putKeys, nil
+}
+
+// The legacy and ordered codecs use different physical keys for the same
+// item. Verify the location pair while the producer has both schemas.
+func validateItemMigrationLocations(
+	target *dynamoTableSchema, targetKey []byte, item map[string]attributeValue, source *dynamoItemLocation,
+) error {
+	canonicalTarget, err := target.itemKeyFromAttributes(item)
+	if err != nil {
+		return err
+	}
+	canonicalSource, err := source.schema.itemKeyFromAttributes(item)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(canonicalTarget, targetKey) || !bytes.Equal(canonicalSource, source.key) {
+		return errors.New("DynamoDB migration locations must refer to the same item")
+	}
+	return nil
 }
 
 func itemStorageKeys(current *dynamoItemLocation) ([][]byte, error) {

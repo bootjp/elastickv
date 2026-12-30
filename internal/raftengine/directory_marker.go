@@ -1,8 +1,17 @@
 package raftengine
 
-import "github.com/bootjp/elastickv/internal/raftbootstrap"
+import (
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/cockroachdb/errors"
+)
 
 type RequiredFeatures = raftbootstrap.RequiredFeatures
+
+// ReadRequiredFeatures reports the persisted protocol requirements for backup export.
+func ReadRequiredFeatures(dir string) (RequiredFeatures, error) {
+	required, err := raftbootstrap.ReadRequiredFeatures(dir)
+	return required, errors.WithStack(err)
+}
 
 // EtcdDirectoryMarker describes the fences on an unprotected etcd
 // directory. Protected markers always require a matching bootstrap intent

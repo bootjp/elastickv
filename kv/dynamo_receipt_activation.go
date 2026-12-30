@@ -125,7 +125,7 @@ func (g *ShardGroup) canForwardRecoveredReceipt(ctx context.Context, group uint6
 // The owner revalidates its own certificate before admitting that attempt.
 func (s *ShardStore) CanForwardDynamoTableReceipt(ctx context.Context, primary []byte) (bool, error) {
 	_, g, version, ok := s.routeAndGroupForKeyWithVersion(primary)
-	if !ok || g == nil || g.Store == nil || !g.RequiresDynamoItemReceipts() {
+	if !ok || g == nil || g.Store == nil || g.Engine == nil {
 		return false, nil
 	}
 	if g.Engine.State() != raftengine.StateFollower {

@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bootjp/elastickv/internal/raftbootstrap"
+	"github.com/bootjp/elastickv/internal/raftengine"
 	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/cockroachdb/errors"
 )
@@ -144,9 +144,9 @@ func buildManifest(
 	if createdAt.IsZero() {
 		createdAt = time.Now().UTC()
 	}
-	var required raftbootstrap.RequiredFeatures
+	var required raftengine.RequiredFeatures
 	if opts.GroupID != 0 {
-		required, err = raftbootstrap.ReadRequiredFeatures(opts.DataDir)
+		required, err = raftengine.ReadRequiredFeatures(opts.DataDir)
 		if err != nil {
 			return nil, errors.Wrap(err, "read source format fences")
 		}
@@ -232,7 +232,7 @@ func verifyPublishLeadership(ctx context.Context, verify func(context.Context) e
 // manifest while preserving its canonical bytes. The manifest is small, and
 // the refresh makes a retention scan taken before this publish skip the object
 // after it acquires the shared claim and revalidates the listed state.
-func refreshExistingManifest(ctx context.Context, store PublishStore, manifest *Manifest, required raftbootstrap.RequiredFeatures) error {
+func refreshExistingManifest(ctx context.Context, store PublishStore, manifest *Manifest, required raftengine.RequiredFeatures) error {
 	// Enrollment can follow publication of the same snapshot. Its durable
 	// fence is monotonic across subsequent publishes of the same payload.
 	required = manifest.requiredFeatures().With(required)
