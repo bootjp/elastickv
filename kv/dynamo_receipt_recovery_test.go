@@ -34,7 +34,7 @@ func receiptCutFrames(t *testing.T, key []byte) [][]byte {
 
 func TestDynamoReceiptSnapshotsAcrossCut(t *testing.T) {
 	t.Parallel()
-	key := []byte(DynamoItemPrefix + "table|1|a")
+	key := []byte(DynamoItemPrefix + "table|1|a\x00\x01")
 	frames := receiptCutFrames(t, key)
 	for cut := 0; cut <= len(frames); cut++ {
 		original := dynamoReceiptFixture(t)
@@ -124,7 +124,7 @@ func seedReceiptWAL(t *testing.T, dir string, key []byte) {
 func TestDynamoReceiptWALRestart(t *testing.T) {
 	dir := t.TempDir()
 	requireDynamoTestDir(t, dir)
-	key := []byte(DynamoItemPrefix + "table|1|a")
+	key := []byte(DynamoItemPrefix + "table|1|a\x00\x01")
 	seedReceiptWAL(t, dir, key)
 	f := dynamoReceiptFixture(t)
 	g, stop := openItemReceiptEngine(t, dir, f)
@@ -145,7 +145,7 @@ func TestDynamoReceiptWALRestart(t *testing.T) {
 }
 
 func TestDynamoReceiptBeforeActivation(t *testing.T) {
-	key := []byte(DynamoItemPrefix + "table|1|a")
+	key := []byte(DynamoItemPrefix + "table|1|a\x00\x01")
 	frames := receiptCutFrames(t, key)
 	st, err := store.NewPebbleStore(t.TempDir())
 	require.NoError(t, err)
@@ -174,7 +174,7 @@ func TestDynamoReceiptRejectDifferentConfigurationAtApply(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	f := newKVFSMWithHLC(st, NewHLC(), WithRouteHistory(nil, 1))
-	frames := receiptCutFrames(t, []byte(DynamoItemPrefix+"table|1|a"))
+	frames := receiptCutFrames(t, []byte(DynamoItemPrefix+"table|1|a\x00\x01"))
 	for i, frame := range frames[:2] {
 		f.SetApplyIndex(uint64(i + 1))
 		require.Nil(t, f.Apply(frame))
@@ -194,7 +194,7 @@ func TestDynamoReceiptPreservesUnrelatedOnlineMigration(t *testing.T) {
 	for _, sealed := range []bool{false, true} {
 		f, st := onlineRegressionFSM(t, sealed)
 		ctx := t.Context()
-		key := []byte(DynamoItemPrefix + "aaa|1|item")
+		key := []byte(DynamoItemPrefix + "aaa|1|item\x00\x01")
 		n := raftengine.NativeConfiguration{Index: 9, Voters: []uint64{1}}
 		f.SetApplyIndex(12)
 		require.Nil(t, f.Apply(attemptMarker(1, n)))
@@ -213,7 +213,7 @@ func TestDynamoReceiptPreservesUnrelatedOnlineMigration(t *testing.T) {
 
 func TestDynamoReceiptInvalidatesOverlappingOnlineMigration(t *testing.T) {
 	ctx := t.Context()
-	key := []byte(DynamoItemPrefix + "aaa|1|item")
+	key := []byte(DynamoItemPrefix + "aaa|1|item\x00\x01")
 	session := onlineRegressionSession()
 	session.RouteStart = dynamoRouteKey(key)
 	session.RouteEnd = store.PrefixScanEnd(session.RouteStart)

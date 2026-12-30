@@ -10,7 +10,7 @@ import (
 
 func TestResolveDynamoAttemptHistory(t *testing.T) {
 	t.Parallel()
-	primary := []byte(DynamoItemPrefix + "table|1|one")
+	primary := []byte(DynamoItemPrefix + "table|1|one\x00\x01")
 	req := &OperationGroup[OP]{
 		IsTxn: true, StartTS: 10, TxnAttemptID: []byte("original-attempt"),
 		Elems: []*Elem[OP]{{Op: Put, Key: primary, Value: []byte("ours")}},
@@ -60,7 +60,7 @@ func TestResolveDynamoAttemptCompactedDowngrade(t *testing.T) {
 	st, err := store.NewPebbleStore(t.TempDir())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
-	key := []byte(DynamoItemPrefix + "table|1|one")
+	key := []byte(DynamoItemPrefix + "table|1|one\x00\x01")
 	req := &OperationGroup[OP]{IsTxn: true, StartTS: 10, TxnAttemptID: []byte("original-attempt"), Elems: []*Elem[OP]{{Op: Put, Key: key, Value: []byte("appended once")}}}
 	// First dispatch lost its response after a V4 downgrade. A later write
 	// supersedes the primary. Neither entry carries an attempt receipt.
@@ -83,7 +83,7 @@ func TestResolveDynamoAttemptMiddleProof(t *testing.T) {
 	for _, item := range []bool{false, true} {
 		st := store.NewMVCCStore()
 		t.Cleanup(func() { require.NoError(t, st.Close()) })
-		key := []byte(DynamoItemPrefix + "table|1|a")
+		key := []byte(DynamoItemPrefix + "table|1|a\x00\x01")
 		req := &OperationGroup[OP]{IsTxn: true, StartTS: 10, PrimaryKey: key, DynamoItemReceipt: item, TxnAttemptID: []byte("original-attempt"), Elems: []*Elem[OP]{{Op: Put, Key: key, Value: []byte("ours")}}}
 		for _, v := range []struct {
 			ts uint64
@@ -120,7 +120,7 @@ func TestResolveDynamoAttemptDoesNotUseLateBarrier(t *testing.T) {
 	st := store.NewMVCCStore()
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	ctx := t.Context()
-	key := []byte(DynamoItemPrefix + "table|1|a")
+	key := []byte(DynamoItemPrefix + "table|1|a\x00\x01")
 	req := &OperationGroup[OP]{IsTxn: true, StartTS: 10, PrimaryKey: key, DynamoItemReceipt: true, TxnAttemptID: []byte("original-attempt"), Elems: []*Elem[OP]{{Op: Put, Key: key, Value: []byte("pending")}}}
 	meta := TxnMeta{PrimaryKey: key, DynamoItemReceipt: true, CommitTS: 20, AttemptID: req.TxnAttemptID}
 	receipt, err := meta.AttemptReceiptMutation()

@@ -6,6 +6,7 @@ import (
 
 	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
+	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 )
@@ -236,4 +237,15 @@ func (f *kvFSM) applyDynamoReceiptFrame(ctx context.Context, data []byte) any {
 func validDynamoIndexTail(tail []byte) bool {
 	name, data, ok := bytes.Cut(tail, []byte("|"))
 	return ok && len(name) > 0 && len(data) > 0
+}
+
+func validDynamoPhysicalTail(prefix, tail []byte) bool {
+	switch {
+	case bytes.Equal(prefix, dynamoItemPrefixBytes):
+		return store.ValidDynamoItemKeySuffix(tail)
+	case bytes.Equal(prefix, dynamoGSIPrefixBytes):
+		return validDynamoIndexTail(tail)
+	default:
+		return false
+	}
 }

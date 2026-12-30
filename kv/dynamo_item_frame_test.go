@@ -18,7 +18,7 @@ func itemReceiptRequest(key []byte, start, commit, prev uint64, v string) *pb.Re
 
 func TestDynamoItemRejectUnframed(t *testing.T) {
 	t.Parallel()
-	key := []byte(DynamoItemPrefix + "table|1|a")
+	key := []byte(DynamoItemPrefix + "table|1|a\x00\x01")
 	req := itemReceiptRequest(key, 10, 20, 0, "x")
 	single, err := proto.Marshal(req)
 	require.NoError(t, err)
@@ -38,8 +38,8 @@ func TestDynamoItemRejectUnframed(t *testing.T) {
 
 func TestDynamoItemFrameShape(t *testing.T) {
 	t.Parallel()
-	key := []byte(DynamoItemPrefix + "table|2|a")
-	other := []byte(DynamoItemPrefix + "table|1|b")
+	key := []byte(DynamoItemPrefix + "table|2|a\x00\x01")
+	other := []byte(DynamoItemPrefix + "table|1|b\x00\x01")
 	index := []byte(DynamoGSIPrefix + "table|2|idx|a")
 	valid := itemReceiptRequest(key, 10, 20, 0, "v")
 	valid.Mutations = append(valid.Mutations, &pb.Mutation{Op: pb.Op_DEL, Key: other}, &pb.Mutation{Op: pb.Op_PUT, Key: index, Value: key})
@@ -59,16 +59,16 @@ func TestDynamoItemFrameShape(t *testing.T) {
 		"duplicate GSI":    func(r *pb.Request) { r.Mutations = append(r.Mutations, proto.CloneOf(r.Mutations[3])) },
 		"duplicate":        func(r *pb.Request) { r.Mutations[2].Key = key },
 		"two puts":         func(r *pb.Request) { r.Mutations[2].Op = pb.Op_PUT },
-		"same generation":  func(r *pb.Request) { r.Mutations[2].Key = []byte(DynamoItemPrefix + "table|2|c") },
-		"newer generation": func(r *pb.Request) { r.Mutations[2].Key = []byte(DynamoItemPrefix + "table|3|c") },
+		"same generation":  func(r *pb.Request) { r.Mutations[2].Key = []byte(DynamoItemPrefix + "table|2|c\x00\x01") },
+		"newer generation": func(r *pb.Request) { r.Mutations[2].Key = []byte(DynamoItemPrefix + "table|3|c\x00\x01") },
 		"two sources": func(r *pb.Request) {
-			r.Mutations = append(r.Mutations, &pb.Mutation{Op: pb.Op_DEL, Key: []byte(DynamoItemPrefix + "table|1|c")})
+			r.Mutations = append(r.Mutations, &pb.Mutation{Op: pb.Op_DEL, Key: []byte(DynamoItemPrefix + "table|1|c\x00\x01")})
 		},
 		"index delimiter":   func(r *pb.Request) { r.Mutations[3].Key = []byte(DynamoGSIPrefix + "table|2|idx") },
 		"index name":        func(r *pb.Request) { r.Mutations[3].Key = []byte(DynamoGSIPrefix + "table|2||a") },
 		"index data":        func(r *pb.Request) { r.Mutations[3].Key = []byte(DynamoGSIPrefix + "table|2|idx|") },
 		"malformed index":   func(r *pb.Request) { r.Mutations[3].Key = []byte(DynamoGSIPrefix + "table|") },
-		"foreign source":    func(r *pb.Request) { r.Mutations[2].Key = []byte(DynamoItemPrefix + "other|1|b") },
+		"foreign source":    func(r *pb.Request) { r.Mutations[2].Key = []byte(DynamoItemPrefix + "other|1|b\x00\x01") },
 		"foreign index":     func(r *pb.Request) { r.Mutations[3].Key = []byte(DynamoGSIPrefix + "other|2|idx|a") },
 		"older index put":   func(r *pb.Request) { r.Mutations[3].Key = []byte(DynamoGSIPrefix + "table|1|idx|a") },
 		"newer index put":   func(r *pb.Request) { r.Mutations[3].Key = []byte(DynamoGSIPrefix + "table|3|idx|a") },
@@ -104,9 +104,25 @@ func TestDynamoItemKeyShape(t *testing.T) {
 	}
 }
 
+func TestDynamoItemKeySuffix(t *testing.T) {
+	t.Parallel()
+	for _, tail := range []string{"hash\x00\x01", "hash\x00\xffkey\x00\x01range\x00\x01", "aGFzaA|", "aGFzaA|cmFuZ2U"} {
+		req := itemReceiptRequest([]byte(DynamoItemPrefix+"dGFibGU|1|"+tail), 10, 20, 0, "value")
+		_, err := marshalDynamoItemFrame(req)
+		require.NoError(t, err, "%q", tail)
+	}
+	for _, tail := range []string{"hash", "hash\x00", "hash\x00\x00", "hash\x00\x01trailing", "a\x00\x01b\x00\x01c\x00\x01", "aGFzaB|", "aGFz\naA|", "aGFzaA||"} {
+		req := itemReceiptRequest([]byte(DynamoItemPrefix+"dGFibGU|1|"+tail), 10, 20, 0, "value")
+		_, err := DecodeTxnMeta(req.Mutations[0].Value)
+		require.ErrorIs(t, err, ErrTxnInvalidMeta, "%q", tail)
+		_, err = marshalDynamoItemFrame(req)
+		require.ErrorIs(t, err, ErrInvalidRequest, "%q", tail)
+	}
+}
+
 func TestDynamoItemRejectLocalBatch(t *testing.T) {
-	first := itemReceiptRequest([]byte(DynamoItemPrefix+"t|1|a"), 10, 20, 0, "a")
-	second := itemReceiptRequest([]byte(DynamoItemPrefix+"t|1|b"), 10, 30, 0, "b")
+	first := itemReceiptRequest([]byte(DynamoItemPrefix+"t|1|a\x00\x01"), 10, 20, 0, "a")
+	second := itemReceiptRequest([]byte(DynamoItemPrefix+"t|1|b\x00\x01"), 10, 30, 0, "b")
 	ordinary := onePhaseReq(10, 20, 0, []byte("ordinary"), []byte("x"))
 	for _, batch := range [][]*pb.Request{{first, second}, {first, ordinary}, {ordinary, second}} {
 		p := &fakeProposer{resp: &raftengine.ProposalResult{CommitIndex: 12}}
@@ -120,7 +136,7 @@ func TestDynamoItemIndexedDelete(t *testing.T) {
 	ctx := t.Context()
 	f := dynamoReceiptFixture(t)
 	activateItemTestFSM(t, f)
-	key := []byte(DynamoItemPrefix + "table|2|a")
+	key := []byte(DynamoItemPrefix + "table|2|a\x00\x01")
 	index := []byte(DynamoGSIPrefix + "table|2|idx|a")
 	seed := itemReceiptRequest(key, 10, 20, 0, "v")
 	seed.Mutations = append(seed.Mutations, &pb.Mutation{Op: pb.Op_PUT, Key: index, Value: key})
@@ -158,8 +174,8 @@ func TestDynamoItemMigrationTombstonesSource(t *testing.T) {
 	ctx := t.Context()
 	fsm := dynamoReceiptFixture(t)
 	activateItemTestFSM(t, fsm)
-	source := []byte(DynamoItemPrefix + "table|1|a")
-	target := []byte(DynamoItemPrefix + "table|2|a")
+	source := []byte(DynamoItemPrefix + "table|1|a\x00\x01")
+	target := []byte(DynamoItemPrefix + "table|2|a\x00\x01")
 	require.NoError(t, applyItemAttempt(t, fsm, itemReceiptRequest(source, 10, 20, 0, "before")))
 	migration := itemReceiptRequest(target, 21, 30, 0, "after")
 	migration.Mutations = append(migration.Mutations, &pb.Mutation{Op: pb.Op_DEL, Key: source})
@@ -175,7 +191,7 @@ func TestDynamoItemMigrationTombstonesSource(t *testing.T) {
 }
 
 func TestDynamoItemPreviousCommitBounds(t *testing.T) {
-	key := []byte(DynamoItemPrefix + "table|1|a")
+	key := []byte(DynamoItemPrefix + "table|1|a\x00\x01")
 	for _, prev := range []uint64{0, 9, 10, 11, 19, 20, 21} {
 		req := itemReceiptRequest(key, 10, 20, prev, "v")
 		want := prev == 0 || prev > 10 && prev < 20
