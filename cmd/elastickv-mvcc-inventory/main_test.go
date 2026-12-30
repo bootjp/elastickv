@@ -90,6 +90,7 @@ func TestInventorySuccessOutput(t *testing.T) {
 			Declared bool `json:"format_marker"`
 		} `json:"files"`
 		WAL struct {
+			BaseDigest         string   `json:"base_sha256"`
 			CommittedDigest    string   `json:"committed_sha256"`
 			PhysicalDigest     string   `json:"wal_sha256"`
 			Term               string   `json:"term"`
@@ -115,6 +116,8 @@ func TestInventorySuccessOutput(t *testing.T) {
 	require.Equal(t, "9007199254740993", report.WAL.Term)
 	reference := clusterbootstrap.InspectStoppedMVCC(t.Context(), dir)
 	require.NotNil(t, reference.WAL)
+	require.Len(t, report.WAL.BaseDigest, 64)
+	require.Equal(t, reference.WAL.BaseDigest, report.WAL.BaseDigest)
 	require.NotEmpty(t, report.WAL.CommittedDigest)
 	require.NotEqual(t, report.WAL.CommittedDigest, report.WAL.PhysicalDigest)
 	require.Equal(t, reference.WAL.CommittedDigest, report.WAL.CommittedDigest)

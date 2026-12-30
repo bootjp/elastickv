@@ -106,8 +106,14 @@ func (r *MVCCInventory) inspectLocked(ctx context.Context, dir string, owner io.
 	wal, err := etcd.InspectOfflineMVCCWAL(ctx, dir, owner, func(payload io.Reader, minimum, index uint64) (string, error) {
 		return r.inspectSnapshot(ctx, payload, minimum, index)
 	})
+	if errors.Is(err, store.ErrInventorySnapshotProtection) {
+		r.block("verify_protection")
+	}
 	if errors.Is(err, store.ErrInventorySnapshotEncryption) {
 		r.block("verify_encryption")
+		return
+	}
+	if errors.Is(err, store.ErrInventorySnapshotProtection) {
 		return
 	}
 	if errors.Is(err, etcd.ErrOfflineMVCCSnapshotPending) {

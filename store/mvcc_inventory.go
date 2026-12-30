@@ -272,9 +272,12 @@ func InspectMVCCSnapshotRange(ctx context.Context, input io.Reader, minimum, ind
 // independent encryption checks even if the outer header is absent.
 var ErrInventorySnapshotEncryption = errors.New("snapshot contains encryption evidence")
 
+// ErrInventorySnapshotProtection indicates policy or preparation records in a snapshot.
+var ErrInventorySnapshotProtection = errors.New("snapshot contains protection evidence")
+
 func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, minimum, index uint64) error {
 	var applied uint64
-	encrypted := false
+	var encrypted, protection bool
 
 	key := pebbleMemComparableKeys.meta(metaAppliedIndexBytes)
 	err := verifyBaselineBody(ctx, input, watermark, func(raw, value []byte) error {
@@ -286,6 +289,7 @@ func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, mi
 			return err
 		}
 		encrypted = encrypted || protected
+		protection = protection || inventoryProtectedKey(raw)
 		if bytes.Equal(raw, key) {
 			applied, err = baselineUint64(value)
 			return err
@@ -299,15 +303,27 @@ func verifyInventorySnapshot(ctx context.Context, input io.Reader, watermark, mi
 		return errors.New("snapshot payload does not match Raft index")
 	}
 	if encrypted {
-		return ErrInventorySnapshotEncryption
+		err = ErrInventorySnapshotEncryption
 	}
-	return nil
+	if protection {
+		err = errors.Join(err, ErrInventorySnapshotProtection)
+	}
+	return err
 }
 
 func (s *pebbleStore) inspectInventoryActivation(out *OfflineMVCCInventory, format MemComparableMigrationResult, record *mvccStartupReplayRecord, commit uint64) error {
 	a, found, err := s.readMVCCActivation(s.db)
 	if err != nil {
 		return err
+	}
+	// Route activation is separate from logical format activation.
+	if _, err := s.routeControlReader(s.db)(routeActivationKey); !errors.Is(err, ErrKeyNotFound) {
+		if err != nil {
+			return err
+		}
+		if _, err := s.verifyRecoveredRoute(s.db, out.AppliedIndex); err != nil {
+			return err
+		}
 	}
 	if !found && format.requiresActivation() {
 		return errors.New("migrated FSM has no durable activation")
@@ -358,7 +374,7 @@ func inventoryProtectedKey(key []byte) bool {
 // Check every retained key, even after finding an encryption registry.
 // Protection records may sort after the registry in the same database.
 func (s *pebbleStore) inventoryRowEvidence(ctx context.Context, out *OfflineMVCCInventory) (found bool, err error) {
-	it, err := s.db.NewIterWithContext(ctx, nil)
+	it, err := s.db.NewIterWithContext(ctx, &pebble.IterOptions{KeyTypes: pebble.IterKeyTypePointsAndRanges})
 	if err != nil {
 		return false, errors.WithStack(err)
 	}
@@ -368,12 +384,12 @@ func (s *pebbleStore) inventoryRowEvidence(ctx context.Context, out *OfflineMVCC
 		if err := ctx.Err(); err != nil {
 			return false, errors.WithStack(err)
 		}
+		if err := validateInventoryPoint(it); err != nil {
+			return false, err
+		}
 		value, err := it.ValueAndErr()
 		if err != nil {
 			return false, errors.WithStack(err)
-		}
-		if _, err := validateMemComparableSnapshotKey(nil, it.Key()); err != nil {
-			return false, err
 		}
 		out.ProtectedEvidence = out.ProtectedEvidence || inventoryProtectedKey(it.Key())
 		if bytes.Equal(it.Key(), checkpoint) {
@@ -390,4 +406,12 @@ func (s *pebbleStore) inventoryRowEvidence(ctx context.Context, out *OfflineMVCC
 
 func validInventoryApplied(applied, minimum, index uint64) bool {
 	return applied != 0 && minimum != 0 && applied >= minimum && applied <= index
+}
+
+func validateInventoryPoint(it *pebble.Iterator) error {
+	if _, hasRange := it.HasPointAndRange(); hasRange {
+		return errors.New("unexpected MVCC range key")
+	}
+	_, err := validateMemComparableSnapshotKey(nil, it.Key())
+	return err
 }

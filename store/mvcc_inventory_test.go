@@ -408,3 +408,22 @@ func TestMVCCInventoryMixedPhysicalKeys(t *testing.T) {
 	_, err = InspectOfflineMVCC(t.Context(), s.dir, s.db, 2)
 	require.Error(t, err)
 }
+
+func TestMVCCInventoryInvalidControls(t *testing.T) {
+	for _, kind := range []string{"route", "range"} {
+		t.Run(kind, func(t *testing.T) {
+			s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+			require.NoError(t, s.SetDurableAppliedIndex(2))
+			if kind == "route" {
+				key := s.keys.meta([]byte(RaftControlMetadataPrefix + routeActivationKey))
+				require.NoError(t, s.db.Set(key, encodeValue([]byte("partial"), false, 0, encStateCleartext), pebble.Sync))
+				_, err := s.loadMVCCActivationIndex()
+				require.Error(t, err)
+			} else {
+				require.NoError(t, s.db.RangeKeySet([]byte("a"), []byte("b"), nil, []byte("range"), pebble.Sync))
+			}
+			_, err := InspectOfflineMVCC(t.Context(), s.dir, s.db, 2)
+			require.Error(t, err)
+		})
+	}
+}
