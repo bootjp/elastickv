@@ -47,6 +47,11 @@ func TestDynamoReceiptRollingUpgrade(t *testing.T) {
 	for j := 1; j <= len(c.nodes); j++ {
 		i := (leader + j) % len(c.nodes)
 		c.stop(i)
+		if j == 1 {
+			// Match a copied legacy marker while exercising normal Raft startup.
+			marker := filepath.Join(c.dir, c.nodes[i].id, raftbootstrap.MarkerFile)
+			require.NoError(t, os.Chmod(marker, 0o640))
+		}
 		c.start(i, "", false)
 		c.waitApplied(i, c.status(c.waitLeader()).GetCommitIndex())
 		if j == 1 {
