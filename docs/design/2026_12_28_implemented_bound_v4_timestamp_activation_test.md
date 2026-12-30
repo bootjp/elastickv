@@ -142,9 +142,12 @@ in that interval would make the outcome ambiguous. After a definite
 refusal, an allocation during backoff supplies the next lower bound.
 A disconnect, cancellation or timeout without an allocator response can
 return before the log entry applies. If the end advances before the next
-attempt, keep the original error and do not issue that attempt. This
-compares the two observed ends and cannot exclude an entry that is still
-in flight at the second sample. An explicit lost proposal receipt stays
+attempt, keep the original error and do not issue that attempt. Keep
+checking against the first interrupted call across subsequent refusals.
+A refusal proves only that its own request did not append. Conversely,
+an allocation that predates the disconnect is already part of its
+baseline. Comparing observed ends cannot exclude an entry still in
+flight at the latest sample. An explicit lost proposal receipt stays
 terminal even before its entry becomes visible. Test disconnects on the
 first and later attempts so a stale admission cannot mask a later loss.
 

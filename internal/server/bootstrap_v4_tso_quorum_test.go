@@ -208,20 +208,21 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 	ctx, cancel := context.WithTimeout(parent, v4ReservationBudget(phaseD))
 	defer cancel()
 	deadline, _ := ctx.Deadline()
-	var last error
-	var failedAt uint64
+	var retries v4ReservationRetries
 	for {
 		if err := v4ReservationContextError(ctx); err != nil {
-			return 0, errors.Join(err, last)
+			return 0, errors.Join(err, retries.last)
 		}
 		// The RPC itself can advance the leader's applied floor. Sample
 		// it first so a replay cannot validate against its own fields.
 		generation := caller.sessionGeneration()
 		applied := leader.state.AllocationFloor()
-		if err := v4ReservationDispatchError(ctx, last, failedAt, applied); err != nil {
+		if err := retries.dispatchError(ctx, applied); err != nil {
 			return 0, err
 		}
-		response, err, terminal := callV4DedicatedTimestamp(ctx, caller, leader, phaseD)
+		attempt, stop := context.WithTimeout(ctx, enablementE2EWait)
+		response, err, terminal := callV4DedicatedTimestamp(ctx, attempt, caller, leader, phaseD)
+		stop()
 		if terminal != nil {
 			return 0, terminal
 		}
@@ -232,12 +233,12 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 		// as a preflight check. This fixture expects one reservation at a
 		// time. If the window advanced during the failed RPC, fail closed.
 		if end := leader.state.AllocationFloor(); end > applied {
-			return 0, errors.Wrapf(err, "allocation advanced during failed reservation (before=%d, end=%d)", applied, end)
+			return 0, errors.Wrapf(errors.Join(retries.interrupted, err), "allocation advanced during failed reservation (before=%d, end=%d)", applied, end)
 		}
 		if !caller.retryV4Reservation(err, phaseD, generation) {
 			return 0, errors.WithStack(err)
 		}
-		last, failedAt = err, applied
+		retries.record(err, applied)
 		select {
 		case <-ctx.Done():
 		case <-time.After(min(v4ReservationRetryInterval, time.Until(deadline))):
@@ -247,9 +248,7 @@ func requestV4DedicatedTimestamp(parent context.Context, caller, leader v4Dedica
 
 // A failed RPC may qualify for a retry. A late success must never be
 // replayed, even when the overall reservation still has time left.
-func callV4DedicatedTimestamp(ctx context.Context, caller, leader v4DedicatedTSOPeer, phaseD bool) (response *pb.GetTimestampResponse, rpcErr, terminal error) {
-	attempt, cancel := context.WithTimeout(ctx, enablementE2EWait)
-	defer cancel()
+func callV4DedicatedTimestamp(ctx, attempt context.Context, caller, leader v4DedicatedTSOPeer, phaseD bool) (response *pb.GetTimestampResponse, rpcErr, terminal error) {
 	if ended := v4ReservationContextError(attempt); ended != nil {
 		return nil, nil, ended
 	}
@@ -270,19 +269,31 @@ func callV4DedicatedTimestamp(ctx context.Context, caller, leader v4DedicatedTSO
 	return response, err, nil
 }
 
-// A disconnect can return before a submitted entry applies. Compare the
-// last attempt's baseline with the sample used for the next request.
-// A definite admission refusal leaves the later allocation independent.
-func v4ReservationDispatchError(ctx context.Context, last error, before, current uint64) error {
+// A rejected retry says nothing about a prior disconnect. Keep the first
+// unresolved call and its allocation floor until the reservation ends.
+type v4ReservationRetries struct {
+	last        error
+	interrupted error
+	before      uint64
+}
+
+func (r *v4ReservationRetries) record(err error, applied uint64) {
+	if r.interrupted == nil && v4ReservationInterrupted(err) {
+		r.interrupted, r.before = err, applied
+	}
+	r.last = err
+}
+
+func (r v4ReservationRetries) dispatchError(ctx context.Context, current uint64) error {
 	// Reading the session generation takes the owner lock. The caller's
 	// deadline can expire there even before cancellation is delivered.
 	if err := v4ReservationContextError(ctx); err != nil {
-		return errors.Join(err, last)
+		return errors.Join(err, r.last)
 	}
-	if last == nil || current <= before || !v4ReservationInterrupted(last) {
+	if r.interrupted == nil || current <= r.before {
 		return nil
 	}
-	return errors.Wrapf(last, "allocation advanced after disconnect (before=%d, end=%d)", before, current)
+	return errors.Wrapf(r.interrupted, "allocation advanced after disconnect (before=%d, end=%d)", r.before, current)
 }
 
 func v4ReservationInterrupted(err error) bool {
@@ -588,6 +599,11 @@ func TestV4ReservationFailsSplitOnInvalidSuccess(t *testing.T) {
 						reserveV4DedicatedTimestamp(failure, t.Context(), caller, leader, phaseD)
 					})
 					require.Contains(t, failure.message, tc.want)
+					var elapsed time.Duration
+					if tc.late {
+						elapsed = 15 * time.Second
+					}
+					require.Contains(t, failure.message, fmt.Sprintf("caller -> owner phaseD=%t elapsed=%s leaderState=%v", phaseD, elapsed, raftengine.StateLeader))
 					require.Equal(t, 1, calls)
 				})
 			}
@@ -1572,6 +1588,95 @@ func checkV4LateApply(t *testing.T, phaseD bool, refusal error, interrupted int,
 	require.Zero(t, floor)
 	require.Equal(t, interrupted, calls)
 	require.Equal(t, uint64(11), state.AllocationFloor())
+}
+
+func TestV4ReservationInterruptedAcrossRefusals(t *testing.T) {
+	lost := status.Error(codes.Unavailable, "transport is closing")
+	refused := raftadmission.ErrStale
+	for _, tc := range []struct {
+		name         string
+		failures     []error
+		advanceAfter int
+		stop         bool
+	}{
+		{"apply after refusal", []error{lost, refused}, 2, true},
+		{"apply after two refusals", []error{lost, refused, kv.ErrTSONotLeader}, 3, true},
+		{"apply after two disconnects", []error{lost, context.Canceled}, 2, true},
+		{"apply before disconnect", []error{refused, lost}, 1, false},
+		{"apply before disconnect then refuse", []error{refused, lost, refused}, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, phaseD := range []bool{false, true} {
+				synctest.Test(t, func(t *testing.T) {
+					checkV4InterruptedRetries(t, phaseD, tc.failures, tc.advanceAfter, tc.stop)
+				})
+			}
+		})
+	}
+}
+
+func checkV4InterruptedRetries(t *testing.T, phaseD bool, failures []error, advanceAfter int, stop bool) {
+	t.Helper()
+	state := newV4ReservationState(t, phaseD)
+	applyV4ReservationEnd(t, state, 10)
+	applied := make(chan any, 1)
+	calls := 0
+	floor, err := runV4ReservationWithState(t, t.Context(), phaseD, state, func(_ context.Context, r *pb.GetTimestampResponse) (bool, error) {
+		calls++
+		if calls == advanceAfter {
+			// Commit halfway through the selected backoff. Only a disconnect
+			// that predates this allocation makes its outcome ambiguous.
+			time.AfterFunc(50*time.Millisecond, func() {
+				applied <- state.Apply(binary.BigEndian.AppendUint64([]byte("\x07TSOF\x01"), 11))
+			})
+		}
+		if calls <= len(failures) {
+			return true, failures[calls-1]
+		}
+		r.PreviousAllocationFloor, r.Timestamp = 11, 12
+		applyV4ReservationEnd(t, state, 12)
+		return true, nil
+	})
+	select {
+	case result := <-applied:
+		require.Nil(t, result)
+	default:
+		t.Fatal("allocation did not apply between attempts")
+	}
+	if stop {
+		require.ErrorIs(t, err, failures[0])
+		require.Zero(t, floor)
+		require.Equal(t, len(failures), calls)
+		require.Equal(t, uint64(11), state.AllocationFloor())
+		return
+	}
+	require.NoError(t, err)
+	require.Equal(t, len(failures)+1, calls)
+	require.Equal(t, state.PhaseDFloor(), floor)
+	require.Equal(t, uint64(12), state.AllocationFloor())
+}
+
+func TestV4ReservationPendingAttemptDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		window, cancel := context.WithTimeout(t.Context(), 46300*time.Millisecond)
+		defer cancel()
+		attempt := v4PendingDeadline{Context: window, at: time.Now().Add(15 * time.Second)}
+		state := newV4ReservationState(t, true)
+		calls := 0
+		caller, leader := newV4ReservationPeers(t, true, state, func(ctx context.Context, _ *pb.GetTimestampResponse) (bool, error) {
+			calls++
+			applyV4ReservationEnd(t, state, 10)
+			time.Sleep(time.Until(attempt.at))
+			require.NoError(t, ctx.Err())
+			return true, nil
+		})
+		response, rpcErr, terminal := callV4DedicatedTimestamp(window, attempt, caller, leader, true)
+		require.ErrorIs(t, terminal, context.DeadlineExceeded)
+		require.Nil(t, response)
+		require.NoError(t, rpcErr)
+		require.NoError(t, window.Err())
+		require.Equal(t, 1, calls)
+	})
 }
 
 func TestV4ReservationRefreshesAppliedWindow(t *testing.T) {
