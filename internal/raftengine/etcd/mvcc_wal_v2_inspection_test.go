@@ -289,6 +289,7 @@ func TestMVCCWALV2InspectionMovingHeadRetainsDeadline(t *testing.T) {
 	require.NoError(t, s.beginTestScanAndAppend(t, w))
 	require.NoError(t, s.finishScanLocked(false))
 	require.Equal(t, start, w.lastVerified)
+	require.Nil(t, w.takeFirstScanLocked(), "interrupted tail check cannot qualify the replica")
 	require.Equal(t, before.LastSegment, j.current.Boundary.LastSegment)
 	require.EqualValues(t, j.current.Boundary.LastRecordEnd-before.LastRecordEnd, w.debt)
 	expected := j.current

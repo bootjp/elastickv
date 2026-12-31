@@ -3,7 +3,6 @@ package etcd
 import (
 	"context"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -264,16 +263,26 @@ func TestMVCCWALV2QuarantineAtReceiptRename(t *testing.T) {
 	before, err := os.ReadFile(path)
 	require.NoError(t, err)
 	fault := errors.New("failed while syncing temporary receipt")
-	err = replaceGuardedFile(path, func(dst io.Writer) error {
-		_, err := dst.Write([]byte("replacement"))
-		return err
-	}, func(rename func() error) error {
-		s.scrub.notifyFailure(fault)
-		return s.scrub.mutateDirectory(rename)
-	})
-	require.ErrorIs(t, err, fault)
+	// Hold the publication gate until the real receipt has reached its
+	// temporary file. Latch the fault under the same gate as notifyFailure.
+	w := s.scrub
+	done := make(chan error, 1)
+	func() {
+		w.publication.Lock()
+		defer w.publication.Unlock()
+		go func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			done <- j.publishReceipt(mvccWALPreparation{Sequence: j.current.Sequence + 1, After: j.current.Boundary.logical()}, j.current.Boundary)
+		}()
+		require.Eventually(t, func() bool {
+			names, err := filepath.Glob(path + ".tmp-*")
+			return err == nil && len(names) == 1
+		}, 5*time.Second, time.Millisecond)
+		w.fault.Store(&walV2Quarantine{err: fault})
+	}()
+	require.ErrorIs(t, <-done, fault)
 	require.ErrorIs(t, authorizeMVCCApply(s, i-1, data), fault)
-	require.ErrorIs(t, j.publishReceipt(mvccWALPreparation{Sequence: j.current.Sequence + 1, After: j.current.Boundary.logical()}, j.current.Boundary), fault)
 	after, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Equal(t, before, after)

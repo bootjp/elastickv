@@ -174,11 +174,19 @@ func checkWALJournalConversionRejections(t *testing.T, f provisionedMVCCGroupFix
 
 	check(f.id, "", "explicit --unencrypted", canonical)
 	check("wrong-replica", "--unencrypted", "different Raft group or replica", canonical)
-	sidecar := filepath.Join(f.dir, "encryption", "keys.json")
-	require.NoError(t, os.MkdirAll(filepath.Dir(sidecar), 0o700))
-	require.NoError(t, os.WriteFile(sidecar, []byte("{}"), 0o600))
-	check(f.id, "--unencrypted", "local encryption sidecar", canonical)
-	require.NoError(t, os.Remove(sidecar))
+	for _, name := range []string{"keys.json", "keys.json.tmp", "encryption/keys.json", "encryption/keys.json.tmp"} {
+		sidecar := filepath.Join(f.dir, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(sidecar), 0o700))
+		require.NoError(t, os.WriteFile(sidecar, []byte("{}"), 0o600))
+		check(f.id, "--unencrypted", "local encryption sidecar", canonical)
+		require.NoError(t, os.Remove(sidecar))
+	}
+	marker := filepath.Join(f.dir, "raft-engine")
+	require.NoError(t, os.Rename(marker, marker+".saved"))
+	require.NoError(t, os.Symlink("raft-engine.saved", marker))
+	check(f.id, "--unencrypted", "server-readable engine marker", canonical)
+	require.NoError(t, os.Remove(marker))
+	require.NoError(t, os.Rename(marker+".saved", marker))
 
 	stage := filepath.Join(f.dir, ".mvcc-received-wal")
 	require.NoError(t, os.Mkdir(stage, 0o700))

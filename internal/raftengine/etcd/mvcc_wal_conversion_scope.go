@@ -46,8 +46,11 @@ func verifyWALConversionFiles(dir string) error {
 			return errors.Join(errors.New("WAL journal v2 cannot operate with a snapshot generation exchange"), err)
 		}
 	}
-	for _, name := range []string{encryption.SidecarFilename, encryption.SidecarTmpFilename} {
-		if _, err := atomicdir.Lstat(filepath.Join(dir, "encryption", name)); !errors.Is(err, os.ErrNotExist) {
+	for _, name := range []string{
+		encryption.SidecarFilename, encryption.SidecarTmpFilename,
+		filepath.Join("encryption", encryption.SidecarFilename), filepath.Join("encryption", encryption.SidecarTmpFilename),
+	} {
+		if _, err := atomicdir.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
 			return errors.Join(errors.New("WAL journal v2 does not support a local encryption sidecar"), err)
 		}
 	}
@@ -220,6 +223,11 @@ func verifyPlainWALConversionEntry(entry *raftpb.Entry) error {
 const maxWALEngineMarkerBytes = 4096
 
 func verifyPlainWALEngineMarker(dir string) (err error) {
+	// Use the same file and feature validation as server startup before
+	// interpreting the base marker for conversion.
+	if _, err := raftbootstrap.ReadRequiredFeatures(dir); err != nil {
+		return errors.Wrap(err, "WAL conversion requires a server-readable engine marker")
+	}
 	file, err := atomicdir.OpenFile(filepath.Join(dir, raftbootstrap.MarkerFile), os.O_RDONLY, 0)
 	if err != nil {
 		return errors.Wrap(err, "WAL conversion requires an existing native Raft engine marker")
