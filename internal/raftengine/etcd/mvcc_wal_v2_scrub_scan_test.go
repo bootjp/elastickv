@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/server/v3/storage/wal"
 	"go.etcd.io/raft/v3/raftpb"
+	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -118,6 +119,24 @@ func TestMVCCWALV2PinnedScrubRechecksLiveTailLength(t *testing.T) {
 			require.True(t, pin.paddingVerified)
 		})
 	}
+}
+
+func TestMVCCWALV2PinnedScrubChargesPaddingBytes(t *testing.T) {
+	j, s := openObservedJournal(t)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	boundary := j.current.Boundary
+	path := filepath.Join(j.dir, walDirName, boundary.LastSegment)
+	require.NoError(t, os.Truncate(path, boundary.LastRecordEnd+mvccWALFrameHeader))
+	pin, err := pinMVCCWALV2(t.Context(), j)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, pin.close()) })
+	require.NoError(t, pin.scan(t.Context(), math.MaxInt64))
+
+	// The single initial burst covers the tail without relying on elapsed time.
+	pin.limiter = rate.NewLimiter(0, int(mvccWALFrameHeader))
+	require.NoError(t, pin.scanActiveTail(s))
+	require.True(t, pin.paddingVerified)
+	require.Zero(t, pin.limiter.Tokens())
 }
 
 func TestMVCCWALV2PinnedScrubCancelsWhileWriterLocked(t *testing.T) {

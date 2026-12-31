@@ -535,6 +535,36 @@ func TestMVCCWALV2InspectionDoesNotCreditNewPadding(t *testing.T) {
 	require.Empty(t, failed)
 }
 
+func TestMVCCWALV2InspectionCreditsAnAppendAtEOF(t *testing.T) {
+	j, s := openObservedJournal(t)
+	failed := make(chan error, 1)
+	policy := walV2InspectionPolicy{maxAge: time.Minute, rate: 32 << 20, maxBytes: 32 << 20}
+	w := installManualWALV2Inspection(t, j, s, policy, failed)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	before := j.current
+	path := filepath.Join(j.dir, walDirName, before.Boundary.LastSegment)
+	require.NoError(t, os.Truncate(path, before.Boundary.LastRecordEnd))
+	require.NoError(t, s.beginTestScanAndAppend(t, w))
+	job := w.active
+	after := j.current.Boundary
+	require.Equal(t, before.Boundary.LastSegment, after.LastSegment)
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	require.Equal(t, after.LastRecordEnd, info.Size())
+	require.Greater(t, info.Size(), job.pin.active().info.Size())
+
+	require.NoError(t, s.finishScanLocked(false))
+	require.True(t, job.pin.paddingVerified)
+	require.Equal(t, job.started, w.lastVerified)
+	require.NotNil(t, w.firstScan)
+	require.Equal(t, "background", w.firstScan.mode)
+	require.Equal(t, before, w.firstScan.mvccWALRecoveryReceipt)
+	require.Positive(t, w.debt)
+	require.Equal(t, job.afterPin, w.debt)
+	require.Empty(t, failed)
+}
+
 func TestMVCCWALV2InspectionRechecksReceiptBeforeCredit(t *testing.T) {
 	j, s := openObservedJournal(t)
 	failed := make(chan error, 1)
