@@ -252,7 +252,11 @@ func (s *nativeRaftStorage) finishScanLocked(abort bool) error {
 		err = job.pin.checkLocked(s.mvccJournal)
 	}
 	job.cancel()
-	if abort && errors.Is(err, context.Canceled) {
+	// Shutdown can cancel the pin during the final path checks, even
+	// after the caller chose a normal join. Give no credit in either
+	// case. Descriptor close failures still go through quarantine below.
+	if errors.Is(err, context.Canceled) {
+		abort = true
 		err = nil
 	}
 	w.active = nil

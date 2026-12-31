@@ -649,3 +649,28 @@ func TestMVCCWALV2InspectionStopCancelsExclusiveCheck(t *testing.T) {
 	require.Nil(t, w.firstScan)
 	require.Equal(t, start, w.lastVerified)
 }
+
+func TestMVCCWALV2InspectionCancellationAtCompletion(t *testing.T) {
+	j, s := openObservedJournal(t)
+	failed := make(chan error, 1)
+	s.startInspection(walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 32 << 20, maxBytes: 32 << 20}, func(err error) { failed <- err }, func(bool) {})
+	t.Cleanup(func() { s.stopInspection(); require.NoError(t, s.Close()) })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w := s.scrub
+	require.NoError(t, s.beginTestScanAndAppend(t, w))
+	prefix, debt, start := w.bytePrefix, w.debt, w.lastVerified
+	job := w.active
+	// The worker passed its shutdown check. Close cancels the scan
+	// after the read returned, just before the final path checks.
+	job.cancel()
+	require.NoError(t, s.finishScanLocked(false))
+	require.Nil(t, w.active)
+	require.Empty(t, job.pin.segments)
+	require.Equal(t, prefix, w.bytePrefix)
+	require.Equal(t, debt, w.debt)
+	require.Equal(t, start, w.lastVerified)
+	require.Nil(t, w.firstScan)
+	require.False(t, j.pending)
+	require.Empty(t, failed)
+}
