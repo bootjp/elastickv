@@ -356,6 +356,14 @@ func TestWALJournalConvertedPreparationStartsInspection(t *testing.T) {
 	engine := &Engine{persist: native, closeCh: make(chan struct{})}
 	engine.startWALV2Scrub()
 	t.Cleanup(engine.stopWALV2Scrub)
+	func() {
+		native.mu.Lock()
+		defer native.mu.Unlock()
+		require.NotNil(t, native.scrub)
+		deadline := engine.walV2Deadline.Load()
+		require.NotNil(t, deadline, "converted startup must arm admission expiry")
+		require.Equal(t, native.scrub.lastVerified.Add(time.Minute), *deadline)
+	}()
 	require.Eventually(t, func() bool {
 		native.mu.Lock()
 		defer native.mu.Unlock()
