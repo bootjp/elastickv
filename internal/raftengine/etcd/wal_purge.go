@@ -92,13 +92,25 @@ func purgeWALAfterCheckpoint(persist etcdstorage.Storage, walDir string, keep in
 	native.mu.Lock()
 	defer native.mu.Unlock()
 	journal := native.mvccJournal
-	if native.scrub != nil && native.scrub.active != nil {
+	first := journal.current.Boundary.FirstSegment
+	if journal.pending || first == "" {
 		return nil
 	}
-	if journal.pending || journal.current.Boundary.FirstSegment == "" {
-		return nil
+	if w := native.scrub; w != nil {
+		if w.replacing || w.failure() != nil {
+			return nil
+		}
+		// A new scan may have started since Release. Protect both windows
+		// while reclaiming segments strictly older than either one.
+		if w.active != nil {
+			pinned := w.active.pin.receipt.Boundary.FirstSegment
+			if pinned == "" {
+				return nil
+			}
+			first = min(first, pinned)
+		}
 	}
-	return purgeRetainedWALFiles(walDir, keep, journal.current.Boundary.FirstSegment)
+	return purgeRetainedWALFiles(walDir, keep, first)
 }
 
 func purgeRetainedWALFiles(walDir string, keep int, protectedFrom string) error {

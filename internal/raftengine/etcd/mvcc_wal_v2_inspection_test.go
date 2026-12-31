@@ -460,3 +460,36 @@ func (s *nativeRaftStorage) beginTestScanAndAppend(t *testing.T, w *walV2Scrubbe
 	}
 	return nil
 }
+
+// A scan that starts just after Release should not postpone cleanup until
+// the next checkpoint. Keep every segment of the pinned and live windows.
+func TestMVCCWALV2InspectionAllowsRetiredSegmentPurge(t *testing.T) {
+	j, s := openObservedJournal(t)
+	original := wal.SegmentSizeBytes
+	t.Cleanup(func() { wal.SegmentSizeBytes = original })
+	wal.SegmentSizeBytes = 4 << 10
+	before := j.current.Boundary
+	last := before.Commit + 6
+	for i := before.Commit + 1; i <= last; i++ {
+		state := &raftpb.HardState{Term: new(before.Term), Vote: new(before.Vote), Commit: new(i)}
+		require.NoError(t, s.Save(state, []*raftpb.Entry{testMVCCWALEntry(i, before.Term, strings.Repeat("data", 4<<10))}))
+	}
+	snap := &raftpb.Snapshot{Metadata: testSnapshotMetadata(last, before.Term, []uint64{1}), Data: []byte("new base")}
+	require.NoError(t, s.SaveSnap(snap))
+	require.NoError(t, s.Release(snap))
+	after := j.current.Boundary
+	require.Greater(t, after.FirstSegment, before.FirstSegment)
+	failed := make(chan error, 1)
+	s.startInspection(walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 1, maxBytes: 32 << 20}, func(err error) { failed <- err }, func(bool) {})
+	t.Cleanup(func() { s.stopInspection(); require.NoError(t, s.Close()) })
+	require.True(t, s.inspectOnce(t.Context(), s.scrub, true))
+	dir := filepath.Join(j.dir, walDirName)
+	require.FileExists(t, filepath.Join(dir, before.FirstSegment))
+	require.NoError(t, purgeWALAfterCheckpoint(s, dir, 1))
+	require.NoFileExists(t, filepath.Join(dir, before.FirstSegment))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	require.NotNil(t, s.scrub.active)
+	require.NoError(t, s.scrub.active.pin.checkPaths(j))
+	require.Empty(t, failed)
+}

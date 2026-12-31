@@ -498,6 +498,9 @@ func checkMVCCReceivedSnapshotReopens(t *testing.T, async, observed bool) {
 	require.Eventually(t, func() bool {
 		return e.Status().AppliedIndex >= snapshotCrashIndex && !e.ReadinessState().Restoring
 	}, 5*time.Second, 10*time.Millisecond)
+	if observed {
+		checkReceivedWALInspection(t, e, initial.Binding)
+	}
 	require.NoError(t, e.Close())
 	require.NoError(t, st.Close())
 
@@ -517,6 +520,23 @@ func checkMVCCReceivedSnapshotReopens(t *testing.T, async, observed bool) {
 	value, err = st.GetAt(t.Context(), []byte("key"), 3)
 	require.NoError(t, err)
 	require.Equal(t, "after restart", string(value))
+}
+
+func checkReceivedWALInspection(t *testing.T, e *Engine, before mvccWALRecoveryBinding) {
+	t.Helper()
+	native, ok := nativeStorageFor(e.persist)
+	require.True(t, ok)
+	native.mu.Lock()
+	defer native.mu.Unlock()
+	w := native.scrub
+	require.NotNil(t, w)
+	current := native.mvccJournal.current
+	require.NotEqual(t, before.Generation, current.Binding.Generation)
+	w.lastVerified = time.Now().Add(-w.policy.maxAge)
+	require.NoError(t, native.checkBudgetLocked(nil))
+	require.NotNil(t, w.firstScan)
+	require.Equal(t, current.Binding.Generation, w.firstScan.Binding.Generation)
+	require.GreaterOrEqual(t, w.firstScan.Boundary.Commit, uint64(snapshotCrashIndex))
 }
 
 const mvccSnapshotCrashFixtureFile = "snapshot-generation-test-receipt.json"

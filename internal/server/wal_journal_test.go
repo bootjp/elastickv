@@ -235,11 +235,12 @@ func walJournalTestSnapshotHeader(cutover uint64, checkpoint bool) []byte {
 }
 
 type walJournalTestReceipt struct {
+	Binding  struct{ Generation [16]byte }
 	Sequence uint64
 	Boundary struct {
-		SnapshotIndex, SnapshotTerm uint64
-		LastSegment                 string
-		LastRecordEnd               int64
+		SnapshotIndex, SnapshotTerm, Commit uint64
+		LastSegment                         string
+		LastRecordEnd                       int64
 	}
 }
 
@@ -274,11 +275,13 @@ func checkWALJournalSnapshotCLIRejection(t *testing.T, dir, commit string, conve
 }
 
 type walJournalInspectionEvent struct {
-	Message  string `json:"msg"`
-	Mode     string `json:"mode"`
-	Group    uint64 `json:"group_id"`
-	Replica  uint64 `json:"replica_id"`
-	Sequence uint64 `json:"sequence"`
+	Message    string `json:"msg"`
+	Generation string `json:"generation"`
+	Commit     uint64 `json:"commit"`
+	Mode       string `json:"mode"`
+	Group      uint64 `json:"group_id"`
+	Replica    uint64 `json:"replica_id"`
+	Sequence   uint64 `json:"sequence"`
 }
 
 type walJournalInspectionLog chan walJournalInspectionEvent
@@ -309,6 +312,10 @@ func checkWALJournalInitialInspection(t *testing.T, f provisionedMVCCGroupFixtur
 		require.Equal(t, raftengine.DeriveNodeID(f.id), event.Replica)
 		require.Equal(t, "background", event.Mode)
 		_, current := readWALJournalTestReceipt(t, commit)
+		require.Equal(t, fmt.Sprintf("%x", before.Binding.Generation), event.Generation)
+		require.Positive(t, event.Commit)
+		require.GreaterOrEqual(t, event.Commit, before.Boundary.Commit)
+		require.LessOrEqual(t, event.Commit, current.Boundary.Commit)
 		require.GreaterOrEqual(t, event.Sequence, before.Sequence)
 		require.LessOrEqual(t, event.Sequence, current.Sequence)
 	case <-time.After(15 * time.Second):
