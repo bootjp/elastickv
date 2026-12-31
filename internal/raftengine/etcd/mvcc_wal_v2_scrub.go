@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -51,6 +52,8 @@ type walV2Scrubber struct {
 	fault        atomic.Pointer[walV2Quarantine]
 	replacing    bool
 	lastVerified time.Time
+	firstScan    *mvccWALRecoveryReceipt
+	reported     bool
 	debt         uint64
 }
 
@@ -89,8 +92,23 @@ func (s *nativeRaftStorage) stopInspection() {
 	}
 }
 
+func (w *walV2Scrubber) takeFirstScanLocked() *mvccWALRecoveryReceipt {
+	if w.reported || w.firstScan == nil {
+		return nil
+	}
+	w.reported = true
+	return w.firstScan
+}
+
+func (w *walV2Scrubber) reportInitialScan(ctx context.Context, first *mvccWALRecoveryReceipt) {
+	if first != nil && w.failure() == nil && ctx.Err() == nil {
+		slog.Info("WAL v2 initial background inspection completed", "group_id", first.Binding.Group, "replica_id", first.Binding.Replica, "sequence", first.Sequence, "commit", first.Boundary.Commit)
+	}
+}
+
 func (s *nativeRaftStorage) runInspection(ctx context.Context, w *walV2Scrubber) {
 	defer close(w.done)
+
 	ticker := time.NewTicker(w.policy.interval)
 	defer ticker.Stop()
 	for {
@@ -103,7 +121,9 @@ func (s *nativeRaftStorage) runInspection(ctx context.Context, w *walV2Scrubber)
 		if w.replacing || s.mvccJournal.pending {
 			due = w.policy.maxAge
 		}
+		first := w.takeFirstScanLocked()
 		s.mu.Unlock()
+		w.reportInitialScan(ctx, first)
 		deadline := time.NewTimer(due)
 		start := false
 		select {
@@ -203,11 +223,20 @@ func (s *nativeRaftStorage) finishScanLocked(abort bool) error {
 		// concurrently, or for time spent reading the pinned prefix.
 		w.debt = job.afterPin
 		// A stream of small appends cannot keep postponing a padding check.
-		if job.pin.paddingVerified {
-			w.recordVerified(job.started)
-		}
+		w.creditScanLocked(job)
 	}
 	return w.failure()
+}
+
+func (w *walV2Scrubber) creditScanLocked(job *walV2Scan) {
+	if !job.pin.paddingVerified {
+		return
+	}
+	w.recordVerified(job.started)
+	if w.firstScan == nil {
+		receipt := job.pin.receipt
+		w.firstScan = &receipt
+	}
 }
 
 func (job *walV2Scan) ready(abort bool) bool {

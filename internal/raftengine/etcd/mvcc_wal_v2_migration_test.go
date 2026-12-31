@@ -3,13 +3,16 @@ package etcd
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/bootjp/elastickv/internal/encryption"
+	"github.com/bootjp/elastickv/internal/encryption/fsmwire"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/server/v3/storage/wal"
 	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
@@ -250,4 +253,97 @@ func TestPrivateLabWALConversionRejectsMarkerLossDuringLegacyRedo(t *testing.T) 
 	require.Equal(t, legacy, old)
 	require.NoError(t, j.loadCurrentWAL(t.Context()))
 	require.FileExists(t, filepath.Join(j.dir, mvccWALPrepareFile))
+}
+
+func TestWALJournalConversionRejectsSupersededControlEntry(t *testing.T) {
+	j, s := openMVCCWALTestJournal(t, t.TempDir())
+	b := j.current.Boundary
+	index := b.Last + 1
+	old := testMVCCWALEntry(index, b.Term, "old")
+	old.Data = encodeProposalEnvelope(1, []byte{fsmwire.OpRegistration})
+	require.NoError(t, s.Save(nil, []*raftpb.Entry{old}))
+	next := testMVCCWALEntry(index, b.Term+1, "new")
+	next.Data = encodeProposalEnvelope(2, []byte("plain"))
+	require.NoError(t, s.Save(&raftpb.HardState{Term: new(b.Term + 1), Commit: &index}, []*raftpb.Entry{next}))
+	require.NoError(t, s.Close())
+	dir := filepath.Join(j.dir, walDirName)
+	image, err := readActiveMVCCWAL(dir, b.FirstSegment)
+	require.NoError(t, err)
+	require.Equal(t, next.Data, image.entries[index].Data)
+	require.NoError(t, verifyPlainWALConversionEntry(image.entries[index]))
+	_, err = readPlainWALHistory(t.Context(), dir, b.FirstSegment)
+	require.ErrorContains(t, err, "does not support encryption")
+}
+
+func TestWALJournalConvertedPreparationStartsInspection(t *testing.T) {
+	if !mvccWALV2Supported() {
+		t.Skip("native WAL observer required")
+	}
+	dir, provisionDir := t.TempDir(), t.TempDir()
+	_, initial := seedMVCCStartupReceipt(t, dir)
+	initial.Binding.Group = 7
+	var err error
+	initial.Tag, err = initial.tag(testMVCCReceiptKey)
+	require.NoError(t, err)
+	p := mvccRecoveryProvision{Key: testMVCCReceiptKey, Receipt: initial}
+	copy(p.Introduced[:], p.introductionTag())
+	provision, err := json.Marshal(p)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(mvccProvisionFile(provisionDir, initial.Binding.Group), provision, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "raft-engine"), []byte("etcd\n"), 0o600))
+	j := &mvccWALJournal{dir: dir, certificate: p.certificate()}
+	require.NoError(t, j.initialize(t.Context()))
+	require.NoError(t, j.recover(t.Context(), nil))
+
+	const datum = "prepared plaintext marker"
+	payload := encodeProposalEnvelope(123, []byte(datum))
+	index, term := initial.Boundary.Commit+1, initial.Boundary.Term+1
+	entry := testMVCCWALEntry(index, term, "unused")
+	entry.Data = payload
+	prepared, err := j.prepare(t.Context(), &raftpb.HardState{Term: new(term), Commit: new(index)}, []*raftpb.Entry{entry})
+	require.NoError(t, err)
+	require.NoError(t, writeMVCCWALJournalRecord(dir, mvccWALPrepareFile, prepared))
+
+	called := false
+	require.NoError(t, ConvertWALJournal(t.Context(), dir, provisionDir, initial.Binding.Group, initial.Binding.Replica, WALJournalUpgrade,
+		func(io.Reader) error { called = true; return nil }))
+	require.True(t, called)
+	require.NoFileExists(t, filepath.Join(dir, mvccWALPrepareFile))
+
+	owner, err := AcquireRaftDirectoryOwnership(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, owner.Close()) })
+	recovery, err := OpenMVCCRecovery(dir, provisionDir, initial.Binding.Group, initial.Binding.Replica, owner)
+	require.NoError(t, err)
+	require.NoError(t, recovery.EnableConvertedWAL(false, false))
+	j = recovery.journal
+	require.NoError(t, j.startOwnedWAL(OpenConfig{}))
+	require.False(t, j.experimentalV2)
+	require.Equal(t, mvccWALV2, j.current.Version)
+	require.Equal(t, prepared.Sequence+1, j.current.Sequence)
+	require.Equal(t, index, j.current.Boundary.Commit)
+	require.Equal(t, payload, j.log[len(j.log)-1].GetData())
+
+	native := openMVCCWALTestStorage(t, j)
+	t.Cleanup(func() { require.NoError(t, native.Close()) })
+	engine := &Engine{persist: native, closeCh: make(chan struct{})}
+	engine.startWALV2Scrub()
+	t.Cleanup(engine.stopWALV2Scrub)
+	require.Eventually(t, func() bool {
+		native.mu.Lock()
+		defer native.mu.Unlock()
+		return native.scrub != nil && native.scrub.firstScan != nil && native.scrub.firstScan.Sequence == j.current.Sequence
+	}, 25*time.Second, 25*time.Millisecond)
+	func() {
+		native.mu.Lock()
+		defer native.mu.Unlock()
+		require.NotNil(t, native.scrub)
+		damageV2Entry(t, j, datum)
+	}()
+	select {
+	case <-engine.closeCh:
+		require.ErrorContains(t, engine.walV2QuarantineError(), "WAL v2 quarantine")
+	case <-time.After(25 * time.Second):
+		t.Fatal("periodic verification did not quarantine converted WAL")
+	}
 }

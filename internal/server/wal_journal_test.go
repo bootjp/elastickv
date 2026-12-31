@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"os"
@@ -173,4 +175,35 @@ func checkWALJournalConversionRejections(t *testing.T, f provisionedMVCCGroupFix
 	require.NoError(t, os.WriteFile(commit, corrupted, 0o600))
 	check(f.id, "--unencrypted", "unexpected end of JSON input", corrupted)
 	require.NoError(t, os.WriteFile(commit, canonical, 0o600))
+}
+
+func TestWALJournalSnapshotEncryptionBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		cutover    uint64
+		checkpoint bool
+	}{
+		{name: "plaintext"},
+		{name: "cutover only", cutover: 7},
+		{name: "checkpoint only", checkpoint: true},
+		{name: "both", cutover: 7, checkpoint: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := binary.BigEndian.AppendUint64(nil, 100)
+			payload = binary.BigEndian.AppendUint64(payload, tc.cutover)
+			if tc.checkpoint {
+				payload = append(payload, "EKVENCP1"...)
+				payload = binary.BigEndian.AppendUint64(payload, 8)
+				state := [32]byte{1}
+				payload = append(payload, state[:]...)
+			}
+			header := binary.BigEndian.AppendUint16([]byte("EKVTHLC2"), uint16(len(payload)))
+			err := verifyPlainWALSnapshot(bytes.NewReader(append(header, payload...)))
+			if tc.cutover != 0 || tc.checkpoint {
+				require.ErrorContains(t, err, "does not support an encryption snapshot checkpoint")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }

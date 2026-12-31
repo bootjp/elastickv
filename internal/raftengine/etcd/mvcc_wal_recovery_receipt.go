@@ -244,7 +244,7 @@ func digestMVCCWALHardState(state *raftpb.HardState) ([sha256.Size]byte, error) 
 }
 
 func readActiveMVCCWAL(dir, first string) (*baselineWALImage, error) {
-	return readMVCCWALSegments(dir, first, nil)
+	return readMVCCWALSegments(dir, first, nil, nil)
 }
 
 // A normal save can reuse the immutable base only after the native decoder
@@ -253,7 +253,7 @@ func readActiveMVCCWAL(dir, first string) (*baselineWALImage, error) {
 func readMVCCWALSave(ctx context.Context, dir string, previous mvccWALCommittedHash, priorLog []*raftpb.Entry, p mvccWALPreparation) (mvccWALCommittedHash, []*raftpb.Entry, error) {
 	before := previous.boundary
 	readback := &mvccWALSaveReadback{prefix: previous.decoded, before: before, entries: p.Entries, state: p.State}
-	image, err := readMVCCWALSegments(dir, before.FirstSegment, readback)
+	image, err := readMVCCWALSegments(dir, before.FirstSegment, readback, nil)
 	if err != nil {
 		return mvccWALCommittedHash{}, nil, err
 	}
@@ -286,7 +286,7 @@ func (r *mvccWALSaveReadback) observeTail(record *walpb.Record, offset int64) er
 	return errors.New("synchronized WAL differs from the authenticated preparation")
 }
 
-func readMVCCWALSegments(dir, first string, readback *mvccWALSaveReadback) (*baselineWALImage, error) {
+func readMVCCWALSegments(dir, first string, readback *mvccWALSaveReadback, inspect func(*raftpb.Entry) error) (*baselineWALImage, error) {
 	names, err := scanWALSegmentNames(dir, true)
 	if err != nil {
 		return nil, err
@@ -299,6 +299,7 @@ func readMVCCWALSegments(dir, first string, readback *mvccWALSaveReadback) (*bas
 		names = names[start:]
 	}
 	image := newBaselineWALImage()
+	image.inspectEntry = inspect
 	image.keepPayloads = true
 	if readback != nil {
 		// Save readback authenticates the prefix via the physical witness.

@@ -120,14 +120,11 @@ func (j *mvccWALJournal) verifyPlainWALConversionHistory(ctx context.Context, wa
 	// Inspect retained entries as well as the selected authenticated snapshot
 	// base. Segments already purged by an ordinary checkpoint are covered by
 	// that base and the operator's explicit unencrypted deployment setting.
-	image, err := readActiveMVCCWAL(walDir, current.Boundary.FirstSegment)
+	image, err := readPlainWALHistory(ctx, walDir, current.Boundary.FirstSegment)
 	if err != nil {
 		return err
 	}
 	if err := verifyWALIdentity(image.metadata, nil); err != nil {
-		return err
-	}
-	if err := verifyPlainWALConversionEntries(ctx, image); err != nil {
 		return err
 	}
 	snapshot, err := selectBaselineSnapshot(j.dir, image)
@@ -164,16 +161,14 @@ func bindWALConversionPhysical(ctx context.Context, walDir string, version uint8
 	return err
 }
 
-func verifyPlainWALConversionEntries(ctx context.Context, image *baselineWALImage) error {
-	for _, index := range image.entryIndexes {
+// Check every retained record before the decoder truncates superseded entries.
+func readPlainWALHistory(ctx context.Context, dir, first string) (*baselineWALImage, error) {
+	return readMVCCWALSegments(dir, first, nil, func(entry *raftpb.Entry) error {
 		if err := ctx.Err(); err != nil {
 			return errors.WithStack(err)
 		}
-		if err := verifyPlainWALConversionEntry(image.entries[index]); err != nil {
-			return err
-		}
-	}
-	return nil
+		return verifyPlainWALConversionEntry(entry)
+	})
 }
 
 func verifyPlainWALConversionEntry(entry *raftpb.Entry) error {

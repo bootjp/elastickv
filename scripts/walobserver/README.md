@@ -31,7 +31,11 @@ bash scripts/walobserver/go.sh build -o "$out/elastickv" .
 
 Start with one follower. Keep a healthy majority and wait for catch-up,
 normal client latency and a completed inspection before proceeding to
-another voter. Stop on any mismatch, loss of quorum, increasing lag,
+another voter. In the logs for the new process, require a
+`WAL v2 initial background inspection completed` event for each converted
+`group_id` and `replica_id`. Its `sequence` and `commit` identify the inspected
+prefix. Check current health and replication progress separately. A startup
+read or an aborted scan cannot emit this event. Stop on any mismatch, loss of quorum, increasing lag,
 unavailable requests or unexpected leader movement. Keep the affected
 replica offline on corruption. Never clear a quarantine to continue rollout.
 
