@@ -172,14 +172,29 @@ func (j *mvccWALJournal) persistV2(ctx context.Context, v *mvccWALV2Projection, 
 
 func (j *mvccWALJournal) compareV2(ctx context.Context, expected mvccWALRecoveryBoundary) error {
 	started := time.Now()
-	observed, _, err := readJournalWAL(ctx, j.dir, filepath.Join(j.dir, walDirName), expected.FirstSegment, mvccWALV2)
+	walDir := filepath.Join(j.dir, walDirName)
+	err := compareWALV2Boundary(expected, func() (mvccWALRecoveryBoundary, error) {
+		observed, _, err := readJournalWAL(ctx, j.dir, walDir, expected.FirstSegment, mvccWALV2)
+		return observed.boundary, err
+	})
 	if j.observeReadback != nil {
 		j.observeReadback(time.Since(started).Seconds())
+	}
+	return err
+}
+
+func compareWALV2Boundary(expected mvccWALRecoveryBoundary, read func() (mvccWALRecoveryBoundary, error)) error {
+	observed, err := read()
+	var missing *os.PathError
+	if errors.Is(err, os.ErrNotExist) && errors.As(err, &missing) && filepath.Ext(missing.Path) == ".snap" {
+		// Retention may unlink an old snapshot after enumeration. Restart
+		// the independent read once, still requiring the entire selected base.
+		observed, err = read()
 	}
 	if err != nil {
 		return err
 	}
-	if observed.boundary != expected {
+	if observed != expected {
 		return errors.New("WAL v2 writer and independent readback disagree")
 	}
 	return nil

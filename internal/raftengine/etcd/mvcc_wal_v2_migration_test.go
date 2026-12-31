@@ -395,6 +395,8 @@ func TestWALJournalConvertedPreparationStartsInspection(t *testing.T) {
 		defer native.mu.Unlock()
 		require.NotNil(t, native.scrub)
 		require.EqualValues(t, 32<<20, native.scrub.policy.maxBytes)
+		require.EqualValues(t, 32<<20, native.scrub.policy.rate)
+		require.Equal(t, 10*time.Second, native.scrub.policy.interval)
 		deadline := engine.walV2Deadline.Load()
 		require.NotNil(t, deadline, "converted startup must arm admission expiry")
 		require.Equal(t, native.scrub.lastVerified.Add(time.Minute), *deadline)

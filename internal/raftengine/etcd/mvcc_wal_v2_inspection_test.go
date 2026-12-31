@@ -1,7 +1,10 @@
 package etcd
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -190,6 +193,34 @@ func TestMVCCWALV2InspectionDoesNotDependOnSnapshotListing(t *testing.T) {
 	require.NotNil(t, s.scrub.firstScan)
 	require.Equal(t, j.current, s.scrub.firstScan.mvccWALRecoveryReceipt)
 	require.Empty(t, failed)
+}
+
+func TestMVCCWALV2InspectionDeadlineStartsAtPin(t *testing.T) {
+	var deadline atomic.Pointer[time.Time]
+	w := &walV2Scrubber{policy: walV2InspectionPolicy{maxAge: time.Minute, deadline: &deadline}}
+	start := time.Now().Add(-20 * time.Second)
+	w.creditScanLocked(&walV2Scan{started: start, pin: &mvccWALV2Pin{paddingVerified: true}})
+	require.Equal(t, start, w.lastVerified)
+	require.NotNil(t, deadline.Load())
+	require.Equal(t, start.Add(time.Minute), *deadline.Load())
+}
+
+func TestMVCCWALV2InspectionReportsExclusiveModeOnce(t *testing.T) {
+	var out bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&out, nil)))
+	defer slog.SetDefault(previous)
+	w := &walV2Scrubber{}
+	w.completeInspectionLocked(mvccWALRecoveryReceipt{Sequence: 42}, "exclusive")
+	w.reportInitialScanLocked(t.Context())
+	w.reportInitialScanLocked(t.Context())
+	var event struct {
+		Mode     string
+		Sequence uint64
+	}
+	require.NoError(t, json.Unmarshal(out.Bytes(), &event))
+	require.Equal(t, "exclusive", event.Mode)
+	require.EqualValues(t, 42, event.Sequence)
 }
 
 func TestMVCCWALV2InspectionGenerationReport(t *testing.T) {
@@ -492,4 +523,45 @@ func TestMVCCWALV2InspectionAllowsRetiredSegmentPurge(t *testing.T) {
 	require.NotNil(t, s.scrub.active)
 	require.NoError(t, s.scrub.active.pin.checkPaths(j))
 	require.Empty(t, failed)
+}
+
+func TestMVCCWALV2InspectionRetriesOnlyDisappearingSnapshots(t *testing.T) {
+	base := mvccWALRecoveryBoundary{Commit: 41}
+	_, _, missing := readBaselineSnapshotCandidate(t.Context(), filepath.Join(t.TempDir(), "old.snap"), nil)
+	require.ErrorIs(t, missing, os.ErrNotExist)
+	for _, tc := range []struct {
+		name          string
+		first, second error
+		observed      mvccWALRecoveryBoundary
+		reads         int
+	}{
+		{"retention", missing, nil, base, 2},
+		{"persistent", missing, missing, base, 2},
+		{"changed base", missing, nil, mvccWALRecoveryBoundary{Commit: 42}, 2},
+		{"missing WAL", &os.PathError{Op: "open", Path: "log.wal", Err: os.ErrNotExist}, nil, base, 1},
+		{"permission", &os.PathError{Op: "open", Path: "old.snap", Err: os.ErrPermission}, nil, base, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads := 0
+			err := compareWALV2Boundary(base, func() (mvccWALRecoveryBoundary, error) {
+				reads++
+				require.LessOrEqual(t, reads, tc.reads)
+				if reads == 1 {
+					return base, tc.first
+				}
+				return tc.observed, tc.second
+			})
+			require.Equal(t, tc.reads, reads)
+			switch {
+			case tc.reads == 1:
+				require.ErrorIs(t, err, tc.first)
+			case tc.second != nil:
+				require.ErrorIs(t, err, tc.second)
+			case tc.observed != base:
+				require.ErrorContains(t, err, "disagree")
+			default:
+				require.NoError(t, err)
+			}
+		})
+	}
 }
