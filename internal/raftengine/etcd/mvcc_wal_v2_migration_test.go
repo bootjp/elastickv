@@ -264,6 +264,9 @@ func TestWALJournalConversionRejectsSupersededControlEntry(t *testing.T) {
 	require.NoError(t, s.Save(nil, []*raftpb.Entry{old}))
 	next := testMVCCWALEntry(index, b.Term+1, "new")
 	next.Data = encodeProposalEnvelope(2, []byte("plain"))
+	original := wal.SegmentSizeBytes
+	t.Cleanup(func() { wal.SegmentSizeBytes = original })
+	wal.SegmentSizeBytes = j.current.Boundary.LastRecordEnd
 	require.NoError(t, s.Save(&raftpb.HardState{Term: new(b.Term + 1), Commit: &index}, []*raftpb.Entry{next}))
 	require.NoError(t, s.Close())
 	dir := filepath.Join(j.dir, walDirName)
@@ -271,8 +274,31 @@ func TestWALJournalConversionRejectsSupersededControlEntry(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, next.Data, image.entries[index].Data)
 	require.NoError(t, verifyPlainWALConversionEntry(image.entries[index]))
+	require.NotEqual(t, b.FirstSegment, j.current.Boundary.LastSegment)
+	require.ErrorContains(t, verifyRetiredWALSegments(t.Context(), dir, j.current.Boundary.LastSegment), "does not support encryption")
 	_, err = readPlainWALHistory(t.Context(), dir, b.FirstSegment)
 	require.ErrorContains(t, err, "does not support encryption")
+}
+
+func checkPendingControlRefusal(t *testing.T, j *mvccWALJournal, provisionDir string) {
+	t.Helper()
+	b := j.current.Boundary
+	entry := testMVCCWALEntry(b.Last+1, b.Term, "unused")
+	entry.Data = encodeProposalEnvelope(1, []byte{fsmwire.OpRegistration})
+	p, err := j.prepare(t.Context(), nil, []*raftpb.Entry{entry})
+	require.NoError(t, err)
+	require.NoError(t, writeMVCCWALJournalRecord(j.dir, mvccWALPrepareFile, p))
+	before, err := os.ReadFile(filepath.Join(j.dir, mvccWALCommitFile))
+	require.NoError(t, err)
+	id := j.current.Binding
+	err = ConvertWALJournal(t.Context(), j.dir, provisionDir, id.Group, id.Replica, WALJournalUpgrade, func(io.Reader) error { return nil })
+	require.ErrorContains(t, err, "does not support encryption")
+	after, err := os.ReadFile(filepath.Join(j.dir, mvccWALCommitFile))
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	var pending mvccWALPreparation
+	require.NoError(t, readMVCCWALJournalRecord(j.dir, mvccWALPrepareFile, &pending))
+	require.Equal(t, p, pending)
 }
 
 func TestWALJournalConvertedPreparationStartsInspection(t *testing.T) {
@@ -295,6 +321,7 @@ func TestWALJournalConvertedPreparationStartsInspection(t *testing.T) {
 	require.NoError(t, j.initialize(t.Context()))
 	require.NoError(t, j.recover(t.Context(), nil))
 
+	checkPendingControlRefusal(t, j, provisionDir)
 	const datum = "prepared plaintext marker"
 	payload := encodeProposalEnvelope(123, []byte(datum))
 	index, term := initial.Boundary.Commit+1, initial.Boundary.Term+1

@@ -156,6 +156,19 @@ func TestMVCCWALV2InspectionByteLimitDetectsDamage(t *testing.T) {
 	require.Error(t, s.Save(nil, nil))
 }
 
+type walV2FrameProbe struct {
+	mvccWALV2Writer
+	probe func()
+}
+
+func (p walV2FrameProbe) SaveObservedFrom(state *raftpb.HardState, entries []*raftpb.Entry, previous *raftpb.HardState, last uint64, observe func(string, int64, int64, []byte, []byte) error) error {
+	return p.mvccWALV2Writer.SaveObservedFrom(state, entries, previous, last, func(name string, offset, typ int64, data, frame []byte) error {
+		err := observe(name, offset, typ, data, frame)
+		p.probe()
+		return err
+	})
+}
+
 func TestMVCCWALV2InspectionPausesBeforeSync(t *testing.T) {
 	j, s := openObservedJournal(t)
 	e := &Engine{closeCh: make(chan struct{})}
@@ -169,8 +182,11 @@ func TestMVCCWALV2InspectionPausesBeforeSync(t *testing.T) {
 	writer, ok := any(s.w).(mvccWALV2Writer)
 	require.True(t, ok)
 	paused := false
-	wrapped := walV2FaultDuringSync{writer, func() { paused = e.walV2AdmissionPaused() }}
+	framePaused := false
+	probe := walV2FrameProbe{writer, func() { framePaused = e.walV2AdmissionPaused() }}
+	wrapped := walV2FaultDuringSync{probe, func() { paused = e.walV2AdmissionPaused() }}
 	require.NoError(t, s.saveInspectedV2(nil, []*raftpb.Entry{testMVCCWALEntry(b.Last+2, b.Term, strings.Repeat("b", 600))}, wrapped))
+	require.True(t, framePaused)
 	require.True(t, paused)
 	require.False(t, e.walV2AdmissionPaused())
 	require.NotNil(t, s.scrub.firstScan)

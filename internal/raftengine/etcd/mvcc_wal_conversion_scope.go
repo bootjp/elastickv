@@ -66,6 +66,9 @@ func (j *mvccWALJournal) verifyOfflineWALConversionScope(ctx context.Context, ve
 		return err
 	}
 	walDir := filepath.Join(j.dir, walDirName)
+	if err := verifyRetiredWALSegments(ctx, walDir, current.Boundary.FirstSegment); err != nil {
+		return err
+	}
 	var p mvccWALPreparation
 	prepareErr := readMVCCWALJournalRecord(j.dir, mvccWALPrepareFile, &p)
 	switch {
@@ -88,6 +91,31 @@ func (j *mvccWALJournal) verifyOfflineWALConversionScope(ctx context.Context, ve
 		return prepareErr
 	}
 	return j.verifyPlainWALConversionHistory(ctx, walDir, current, verifySnapshot)
+}
+
+// Older sealed files can outlive a checkpoint. Check them in the original
+// directory before any redo stage omits them. Never include them in the
+// authenticated recovery image or require already purged files to exist.
+func verifyRetiredWALSegments(ctx context.Context, dir, first string) error {
+	names, err := scanWALSegmentNames(dir, true)
+	if err != nil {
+		return err
+	}
+	image := newBaselineWALImage()
+	image.scanContext = ctx
+	image.inspectEntry = verifyPlainWALConversionEntry
+	image.genesisAllowed = names[0] == genesisWALSegment
+	var crc uint32
+	for _, name := range names {
+		if name == first {
+			return nil
+		}
+		crc, err = readBaselineSegment(filepath.Join(dir, name), image, crc)
+		if err != nil {
+			return errors.Wrap(err, "check retained WAL before checkpoint")
+		}
+	}
+	return errors.New("authenticated WAL first segment is missing")
 }
 
 func (j *mvccWALJournal) verifyPlainWALPreparation(ctx context.Context, p mvccWALPreparation, current mvccWALRecoveryReceipt, verifySnapshot func(io.Reader) error) error {
