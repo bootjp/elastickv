@@ -776,7 +776,7 @@ func (s *nativeRaftStorage) prepareReceivedSnapshot(ctx context.Context, rd etcd
 	}
 	stamp, err := j.sealSnapshotGeneration(observed, peers, config, request)
 	if err == nil && s.scrub != nil {
-		s.scrub.replacing = true
+		s.scrub.beginReplacementLocked()
 	}
 	return stamp, err
 }

@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"context"
+	"encoding/hex"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -101,22 +102,31 @@ type walV2CompletedInspection struct {
 }
 
 func (w *walV2Scrubber) completeInspectionLocked(r mvccWALRecoveryReceipt, mode string) {
-	if w != nil && w.firstScan == nil {
+	if w != nil && !w.replacing && w.firstScan == nil {
 		w.firstScan = &walV2CompletedInspection{r, mode}
 	}
 }
 
+func (w *walV2Scrubber) beginReplacementLocked() {
+	w.replacing = true
+	w.firstScan = nil
+	w.reported = false
+}
+
 func (w *walV2Scrubber) takeFirstScanLocked() *walV2CompletedInspection {
-	if w.reported || w.firstScan == nil {
+	if w.replacing || w.reported || w.firstScan == nil {
 		return nil
 	}
 	w.reported = true
 	return w.firstScan
 }
 
-func (w *walV2Scrubber) reportInitialScan(ctx context.Context, first *walV2CompletedInspection) {
+func (w *walV2Scrubber) reportInitialScanLocked(ctx context.Context) {
+	// Serialize this once-per-generation log with generation replacement.
+	first := w.takeFirstScanLocked()
 	if first != nil && w.failure() == nil && ctx.Err() == nil {
-		slog.Info("WAL v2 initial inspection completed", "mode", first.mode, "group_id", first.Binding.Group, "replica_id", first.Binding.Replica, "sequence", first.Sequence, "commit", first.Boundary.Commit)
+		slog.Info("WAL v2 initial inspection completed", "mode", first.mode, "group_id", first.Binding.Group, "replica_id", first.Binding.Replica,
+			"generation", hex.EncodeToString(first.Binding.Generation[:]), "sequence", first.Sequence, "commit", first.Boundary.Commit)
 	}
 }
 
@@ -127,6 +137,7 @@ func (s *nativeRaftStorage) runInspection(ctx context.Context, w *walV2Scrubber)
 	defer ticker.Stop()
 	for {
 		s.mu.Lock()
+		w.reportInitialScanLocked(ctx)
 		var completed <-chan struct{}
 		if w.active != nil {
 			completed = w.active.finished
@@ -135,9 +146,7 @@ func (s *nativeRaftStorage) runInspection(ctx context.Context, w *walV2Scrubber)
 		if w.replacing || s.mvccJournal.pending {
 			due = w.policy.maxAge
 		}
-		first := w.takeFirstScanLocked()
 		s.mu.Unlock()
-		w.reportInitialScan(ctx, first)
 		deadline := time.NewTimer(due)
 		start := false
 		select {
@@ -326,8 +335,8 @@ func (s *nativeRaftStorage) resetScrubLocked() {
 
 func (w *walV2Scrubber) setRecoveredPrefix(j *mvccWALJournal) {
 	w.bytePrefix = walV2VerifiedPrefix{}
-	// Recovery, checkpoints and full inspections decode the WAL. A cursor
-	// produced by the observer alone cannot start an inspection interval.
+	// Recovery and checkpoints decode the WAL. A cursor produced by the
+	// observer alone cannot start an inspection interval.
 	if c := j.committed.v2Cursor; c != nil && c.lastWriteBytes == 0 {
 		w.bytePrefix = walV2VerifiedPrefix{j.current, c}
 	}
@@ -369,18 +378,28 @@ func (w *walV2Scrubber) pauseLocked() {
 	}
 }
 
-func (s *nativeRaftStorage) verifyByteBudgetLocked(ctx context.Context) error {
+func (s *nativeRaftStorage) verifyBudgetLocked(ctx context.Context, full bool) error {
 	w := s.scrub
 	if err := s.drainScrubLocked(); err != nil {
 		return err
 	}
 	j := s.mvccJournal
-	cursor, err := w.bytePrefix.verifySuffixLocked(ctx, j)
+	prefix := w.bytePrefix
+	if full {
+		prefix = walV2VerifiedPrefix{}
+	}
+	// Snapshot retention can run concurrently with a budget check. Verify
+	// the authenticated WAL window without enumerating snapshot files.
+	cursor, err := prefix.verifyLocked(ctx, j)
 	if err != nil {
 		return s.failInspectionLocked(err)
 	}
 	w.bytePrefix = walV2VerifiedPrefix{j.current, cursor}
 	w.debt = 0
+	if full {
+		w.recordVerified(time.Now())
+		w.completeInspectionLocked(j.current, "exclusive")
+	}
 	return nil
 }
 
@@ -398,7 +417,7 @@ func (s *nativeRaftStorage) checkBudgetLocked(observe func(float64)) error {
 	ctx := context.Background()
 	full := ageExpired || w.bytePrefix.cursor == nil
 	if !full {
-		if err := s.verifyByteBudgetLocked(ctx); err != nil {
+		if err := s.verifyBudgetLocked(ctx, false); err != nil {
 			return err
 		}
 		// Checking the suffix neither qualifies the replica nor defers its
@@ -406,10 +425,9 @@ func (s *nativeRaftStorage) checkBudgetLocked(observe func(float64)) error {
 		full = time.Since(w.lastVerified) >= w.policy.maxAge
 	}
 	if full {
-		if err := s.verifyBeforeWALChangeLocked(ctx); err != nil {
+		if err := s.verifyBudgetLocked(ctx, true); err != nil {
 			return err
 		}
-		s.resetScrubLocked()
 	}
 	w.paused = false
 	w.checking(false)

@@ -294,6 +294,12 @@ func TestWALJournalConversionRejectsSupersededControlEntry(t *testing.T) {
 	t.Cleanup(func() { wal.SegmentSizeBytes = original })
 	wal.SegmentSizeBytes = j.current.Boundary.LastRecordEnd
 	require.NoError(t, s.Save(&raftpb.HardState{Term: new(b.Term + 1), Commit: &index}, []*raftpb.Entry{next}))
+	wal.SegmentSizeBytes = original
+	checkpoint := index + 1
+	e := testMVCCWALEntry(checkpoint, b.Term+1, "plain")
+	e.Data = encodeProposalEnvelope(3, []byte("plain"))
+	require.NoError(t, s.Save(&raftpb.HardState{Term: new(b.Term + 1), Commit: &checkpoint}, []*raftpb.Entry{e}))
+	require.NoError(t, s.SaveSnap(&raftpb.Snapshot{Metadata: testSnapshotMetadata(checkpoint, b.Term+1, []uint64{1}), Data: []byte("checkpoint")}))
 	require.NoError(t, s.Close())
 	dir := filepath.Join(j.dir, walDirName)
 	image, err := readActiveMVCCWAL(dir, b.FirstSegment)
@@ -301,7 +307,9 @@ func TestWALJournalConversionRejectsSupersededControlEntry(t *testing.T) {
 	require.Equal(t, next.Data, image.entries[index].Data)
 	require.NoError(t, verifyPlainWALConversionEntry(image.entries[index]))
 	require.NotEqual(t, b.FirstSegment, j.current.Boundary.LastSegment)
-	require.ErrorContains(t, verifyRetiredWALSegments(t.Context(), dir, j.current.Boundary.LastSegment), "does not support encryption")
+	require.NotEqual(t, b.FirstSegment, j.current.Boundary.FirstSegment)
+	require.NoError(t, os.WriteFile(filepath.Join(j.dir, "raft-engine"), []byte("etcd\n"), 0o600))
+	require.ErrorContains(t, j.verifyOfflineWALConversionScope(t.Context(), func(io.Reader) error { return nil }), "does not support encryption")
 	_, err = readPlainWALHistory(t.Context(), dir, b.FirstSegment)
 	require.ErrorContains(t, err, "does not support encryption")
 }

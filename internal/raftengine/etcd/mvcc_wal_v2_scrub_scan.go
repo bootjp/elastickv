@@ -23,29 +23,37 @@ type mvccWALV2PinnedSegment struct {
 
 // This cursor comes from disk inspection, independently of the writer.
 // Continue a copy from the verified record boundary at the byte limit.
+// An empty prefix starts at the first retained segment.
 type walV2VerifiedPrefix struct {
 	receipt mvccWALRecoveryReceipt
 	cursor  *mvccWALV2Cursor
 }
 
-func (v walV2VerifiedPrefix) verifySuffixLocked(ctx context.Context, j *mvccWALJournal) (_ *mvccWALV2Cursor, err error) {
-	if err := checkMVCCWALV2ScrubContinuation(v.receipt, j.current); err != nil {
-		return nil, err
+func (v walV2VerifiedPrefix) verifyLocked(ctx context.Context, j *mvccWALJournal) (_ *mvccWALV2Cursor, err error) {
+	first := j.current.Boundary.FirstSegment
+	var cursor mvccWALV2Cursor
+	if v.cursor == nil {
+		cursor.sealed = mvccWALV2Hash(mvccWALV2ListDomain)
+	} else {
+		if err := checkMVCCWALV2ScrubContinuation(v.receipt, j.current); err != nil {
+			return nil, err
+		}
+		first = v.receipt.Boundary.LastSegment
+		cursor = *v.cursor
+		cursor.sealed, err = cloneMVCCWALV2Hash(cursor.sealed)
+		if err != nil {
+			return nil, err
+		}
+		cursor.active, err = cloneMVCCWALV2Hash(cursor.active)
+		if err != nil {
+			return nil, err
+		}
 	}
-	pin, err := pinMVCCWALV2From(ctx, j, v.receipt.Boundary.LastSegment)
+	pin, err := pinMVCCWALV2From(ctx, j, first)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { err = errors.Join(err, pin.close()) }()
-	cursor := *v.cursor
-	cursor.sealed, err = cloneMVCCWALV2Hash(cursor.sealed)
-	if err != nil {
-		return nil, err
-	}
-	cursor.active, err = cloneMVCCWALV2Hash(cursor.active)
-	if err != nil {
-		return nil, err
-	}
 	if err := pin.scanCommitted(ctx, nil, &cursor); err != nil {
 		return nil, err
 	}

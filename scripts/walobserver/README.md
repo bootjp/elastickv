@@ -37,7 +37,9 @@ another voter. In the logs for the new process, require a
 prefix. The mode is `background` for a completed pinned scan including
 padding, or `exclusive` for full inspection under the storage lock. A busy
 replica can complete the latter even when appends interrupt the padding
-check. Check current health and replication progress separately. A startup
+check. After a received snapshot replaces the local WAL, require a fresh
+inspection event with the new `generation` before continuing. Check current
+health and replication progress separately. A startup
 read or an aborted scan cannot emit this event. Stop on any mismatch,
 loss of quorum, increasing lag,
 unavailable requests or unexpected leader movement. Keep the affected
@@ -142,7 +144,10 @@ verified cursor, including any segment transitions and padding. The write
 that crosses the limit and the unused file space can bring the read above
 32 MiB. This check neither qualifies a replica nor extends the deadline
 for inspecting the full history. If a minute elapses without a full check,
-the engine pauses admission for a full verification. Client operations can
+the engine pauses admission for a full physical WAL scan. This scan checks
+the pinned files against the authenticated receipt without enumerating
+snapshots that retention can remove concurrently. Recovery and checkpoints
+still validate the snapshot base and replay the WAL. Client operations can
 return Unavailable during either pause.
 
 A failed check stops the affected engine and blocks further acknowledgments.

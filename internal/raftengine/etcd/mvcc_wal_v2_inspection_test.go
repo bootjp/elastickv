@@ -156,6 +156,66 @@ func TestMVCCWALV2InspectionByteLimitDetectsDamage(t *testing.T) {
 	require.Error(t, s.Save(nil, nil))
 }
 
+func TestMVCCWALV2InspectionByteLimitChecksPadding(t *testing.T) {
+	j, s := openObservedJournal(t)
+	failed := make(chan error, 1)
+	s.startInspection(walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 1, maxBytes: 1024}, func(err error) { failed <- err }, func(bool) {})
+	t.Cleanup(func() { s.stopInspection(); require.NoError(t, s.Close()) })
+	b := j.current.Boundary
+	f, err := os.OpenFile(filepath.Join(j.dir, walDirName, b.LastSegment), os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = f.WriteAt([]byte{1}, b.LastRecordEnd+(128<<10))
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	err = s.Save(nil, []*raftpb.Entry{testMVCCWALEntry(b.Last+1, b.Term, strings.Repeat("x", 2048))})
+	require.ErrorContains(t, err, "nonzero data after WAL end")
+	require.True(t, j.pending)
+	require.Len(t, failed, 1)
+}
+
+func TestMVCCWALV2InspectionDoesNotDependOnSnapshotListing(t *testing.T) {
+	j, s := openObservedJournal(t)
+	failed := make(chan error, 1)
+	s.startInspection(walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 1, maxBytes: 1024}, func(err error) { failed <- err }, func(bool) {})
+	t.Cleanup(func() { s.stopInspection(); require.NoError(t, s.Close()) })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Make snapshot enumeration unavailable during a periodic WAL check.
+	// Checkpoints and recovery still require these files.
+	dir := filepath.Join(j.dir, snapDirName)
+	require.NoError(t, os.Rename(dir, dir+".away"))
+	defer func() { require.NoError(t, os.Rename(dir+".away", dir)) }()
+	s.scrub.lastVerified = time.Now().Add(-s.scrub.policy.maxAge)
+	require.NoError(t, s.checkBudgetLocked(nil))
+	require.NotNil(t, s.scrub.firstScan)
+	require.Equal(t, j.current, s.scrub.firstScan.mvccWALRecoveryReceipt)
+	require.Empty(t, failed)
+}
+
+func TestMVCCWALV2InspectionGenerationReport(t *testing.T) {
+	for _, reported := range []bool{false, true} {
+		w := &walV2Scrubber{}
+		old := mvccWALRecoveryReceipt{Sequence: 42}
+		w.completeInspectionLocked(old, "exclusive")
+		if reported {
+			require.NotNil(t, w.takeFirstScanLocked())
+		}
+		w.beginReplacementLocked()
+		require.True(t, w.replacing)
+		require.Nil(t, w.takeFirstScanLocked())
+		require.Nil(t, w.firstScan)
+		w.replacing = false
+		require.Nil(t, w.takeFirstScanLocked())
+		next := mvccWALRecoveryReceipt{}
+		next.Binding.Generation[0] = 1
+		w.completeInspectionLocked(next, "background")
+		event := w.takeFirstScanLocked()
+		require.NotNil(t, event)
+		require.Equal(t, next, event.mvccWALRecoveryReceipt)
+		require.Nil(t, w.takeFirstScanLocked())
+	}
+}
+
 func TestMVCCWALV2InspectionSuffixAcrossCut(t *testing.T) {
 	j, s := openObservedJournal(t)
 	failed := make(chan error, 1)
