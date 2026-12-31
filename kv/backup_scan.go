@@ -207,7 +207,7 @@ func (s *ShardStore) planBackupLockResolutionAt(ctx context.Context, snapshot Ba
 	if len(lock.PrimaryKey) == 0 {
 		return errors.Wrapf(ErrTxnInvalidMeta, "missing txn primary key for key %s", string(userKey))
 	}
-	txnKey := lockTxnKey{startTS: lock.StartTS, primary: string(lock.PrimaryKey)}
+	txnKey := lock.cacheKey()
 	state, err := s.cachedBackupLockTxnStatusAt(ctx, snapshot, plan, lock, txnKey, ts)
 	if err != nil {
 		return err
@@ -231,7 +231,7 @@ func (s *ShardStore) cachedBackupLockTxnStatusAt(
 	if state, ok := plan.statusCache[txnKey]; ok {
 		return state, nil
 	}
-	status, commitTS, err := s.primaryTxnRecordedStatusAt(ctx, snapshot, lock.PrimaryKey, lock.StartTS, ts)
+	status, commitTS, err := s.primaryTxnRecordedStatusAt(ctx, snapshot, lock.decisionSlot(), ts)
 	if err != nil {
 		return lockTxnStatus{}, err
 	}
@@ -240,28 +240,10 @@ func (s *ShardStore) cachedBackupLockTxnStatusAt(
 	return state, nil
 }
 
-func (s *ShardStore) primaryTxnRecordedStatusAt(
-	ctx context.Context,
-	snapshot BackupRouteSnapshot,
-	primaryKey []byte,
-	startTS uint64,
-	ts uint64,
-) (txnStatus, uint64, error) {
-	commitTS, committed, err := s.txnCommitTSAt(ctx, snapshot, primaryKey, startTS, ts)
-	if err != nil {
-		return txnStatusPending, 0, err
-	}
-	if committed && commitTS <= ts {
-		return txnStatusCommitted, commitTS, nil
-	}
-	rolledBack, err := s.hasTxnRollbackAt(ctx, snapshot, primaryKey, startTS, ts)
-	if err != nil {
-		return txnStatusPending, 0, err
-	}
-	if rolledBack {
-		return txnStatusRolledBack, 0, nil
-	}
-	return txnStatusPending, 0, nil
+func (s *ShardStore) primaryTxnRecordedStatusAt(ctx context.Context, snapshot BackupRouteSnapshot, slot txnDecisionSlot, ts uint64) (txnStatus, uint64, error) {
+	return slot.recordedStatus(ctx, ts, func(ctx context.Context, key []byte, ts uint64) ([]byte, error) {
+		return s.capturedBackupGetAt(ctx, snapshot, key, ts)
+	})
 }
 
 // capturedBackupGetAt reads key through the route that owned it at the captured
@@ -328,44 +310,6 @@ func (s *ShardStore) s3BucketAuxiliaryCapturedBackupRouteForKey(
 		return distribution.Route{}, false, nil
 	}
 	return owner, true, nil
-}
-
-func (s *ShardStore) txnCommitTSAt(
-	ctx context.Context,
-	snapshot BackupRouteSnapshot,
-	primaryKey []byte,
-	startTS uint64,
-	ts uint64,
-) (uint64, bool, error) {
-	b, err := s.capturedBackupGetAt(ctx, snapshot, txnCommitKey(primaryKey, startTS), ts)
-	if err != nil {
-		if errors.Is(err, store.ErrKeyNotFound) {
-			return 0, false, nil
-		}
-		return 0, false, err
-	}
-	cts, derr := decodeTxnCommitRecord(b)
-	if derr != nil {
-		return 0, false, errors.WithStack(derr)
-	}
-	return cts, true, nil
-}
-
-func (s *ShardStore) hasTxnRollbackAt(
-	ctx context.Context,
-	snapshot BackupRouteSnapshot,
-	primaryKey []byte,
-	startTS uint64,
-	ts uint64,
-) (bool, error) {
-	_, err := s.capturedBackupGetAt(ctx, snapshot, txnRollbackKey(primaryKey, startTS), ts)
-	if err != nil {
-		if errors.Is(err, store.ErrKeyNotFound) {
-			return false, nil
-		}
-		return false, err
-	}
-	return true, nil
 }
 
 // NewBackupScannerAtSnapshot creates a value scanner from a captured route view.

@@ -8,50 +8,75 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
-const dynamoMarkerSuffix = "+ddi1\n"
-
 const legacyEtcdMarker = "etcd\n"
 
-// SplitDynamoReceiptMarker recognizes only canonical extensions. The
-// original parser must still reject a truncated or repeated suffix.
-func SplitDynamoReceiptMarker(raw string) (string, bool) {
-	prefix, ok := strings.CutSuffix(raw, dynamoMarkerSuffix)
-	if ok {
-		switch base := prefix + "\n"; base {
-		case legacyEtcdMarker, MarkerLegacyFenced, MarkerV1, MarkerV2:
-			return base, true
-		}
-	}
-	return raw, false
+// RequiredFeatures is the set of formats a group must preserve on disk
+// and negotiate on every Raft message. Both upgrades are irreversible.
+type RequiredFeatures struct {
+	DynamoReceipts bool
+	TxnOwners      bool
 }
 
-// WithDynamoReceiptMarker preserves an existing barrier when publishing a
-// different engine generation. Its input is a validated base marker.
-func WithDynamoReceiptMarker(base string, required bool) string {
-	if !required {
+func (r RequiredFeatures) With(other RequiredFeatures) RequiredFeatures {
+	return RequiredFeatures{
+		DynamoReceipts: r.DynamoReceipts || other.DynamoReceipts,
+		TxnOwners:      r.TxnOwners || other.TxnOwners,
+	}
+}
+
+// SplitFeatureMarker recognizes only canonical extensions. A truncated,
+// repeated or reordered suffix must still fail the base marker parser.
+func SplitFeatureMarker(raw string) (string, RequiredFeatures) {
+	line, ok := strings.CutSuffix(raw, "\n")
+	if !ok {
+		return raw, RequiredFeatures{}
+	}
+	line, owned := strings.CutSuffix(line, "+own1")
+	line, receipts := strings.CutSuffix(line, "+ddi1")
+	switch base := line + "\n"; base {
+	case legacyEtcdMarker, MarkerLegacyFenced, MarkerV1, MarkerV2:
+		return base, RequiredFeatures{DynamoReceipts: receipts, TxnOwners: owned}
+	default:
+		return raw, RequiredFeatures{}
+	}
+}
+
+func WithFeatureMarker(base string, required RequiredFeatures) string {
+	if required == (RequiredFeatures{}) {
 		return base
 	}
-	return strings.TrimSuffix(base, "\n") + dynamoMarkerSuffix
+	line := strings.TrimSuffix(base, "\n")
+	if required.DynamoReceipts {
+		line += "+ddi1"
+	}
+	if required.TxnOwners {
+		line += "+own1"
+	}
+	return line + "\n"
 }
 
-// DynamoReceiptFence reports the negotiated wire mode from disk. A missing
-// file is possible in a fresh engine or when using the embedded API.
-func DynamoReceiptFence(dir string) (bool, error) {
+// A missing marker is possible in a fresh engine or embedded API.
+func ReadRequiredFeatures(dir string) (RequiredFeatures, error) {
 	data, present, err := readBounded(dir, MarkerFile)
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		return RequiredFeatures{}, nil
 	}
 	if errors.Is(err, ErrInvalid) && readLegacyEngineMarker(dir) != "" {
-		return false, nil
+		return RequiredFeatures{}, nil
 	}
 	if err != nil || !present {
-		return false, errors.WithStack(err)
+		return RequiredFeatures{}, errors.WithStack(err)
 	}
-	_, required := SplitDynamoReceiptMarker(string(data))
-	if !required && bytes.Contains(data, []byte("+ddi")) {
-		return false, ErrUnsupported
+	_, required := SplitFeatureMarker(string(data))
+	if required == (RequiredFeatures{}) && (bytes.Contains(data, []byte("+ddi")) || bytes.Contains(data, []byte("+own"))) {
+		return RequiredFeatures{}, ErrUnsupported
 	}
 	return required, nil
+}
+
+func DynamoReceiptFence(dir string) (bool, error) {
+	r, err := ReadRequiredFeatures(dir)
+	return r.DynamoReceipts, err
 }
 
 // Ordinary engine markers predate the stricter receipt fence. Preserve
@@ -75,10 +100,14 @@ func readLegacyEngineMarker(dir string) string {
 	return ""
 }
 
-// RequireDynamoReceipts publishes only under the server's exclusive Raft
-// directory lock, before transport starts. It cannot create a missing base
-// marker or turn an inconsistent bootstrap pair into a valid one.
 func (s *Store) RequireDynamoReceipts(expected *Intent) error {
+	return s.RequireFeatures(expected, RequiredFeatures{DynamoReceipts: true})
+}
+
+// RequireFeatures runs only under the server's exclusive Raft directory
+// lock, before transport starts. It cannot create a missing base marker or
+// turn an inconsistent bootstrap pair into a valid one.
+func (s *Store) RequireFeatures(expected *Intent, add RequiredFeatures) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	data, present, readErr := s.readReceiptEnrollmentMarker(expected == nil)
@@ -86,11 +115,12 @@ func (s *Store) RequireDynamoReceipts(expected *Intent) error {
 	if err != nil {
 		return err
 	}
-	if err := matchDynamoReceiptDirectory(old, expected); err != nil {
+	if err := matchFeatureDirectory(old, expected); err != nil {
 		return err
 	}
-	base, required := SplitDynamoReceiptMarker(string(data))
-	if required {
+	base, existing := SplitFeatureMarker(string(data))
+	required := existing.With(add)
+	if existing == required {
 		// A previous crash or error could have followed the rename but
 		// preceded its directory sync. Complete it before advertising.
 		dir, err := s.ops.openDir(s.dir)
@@ -99,7 +129,7 @@ func (s *Store) RequireDynamoReceipts(expected *Intent) error {
 		}
 		return errors.WithStack(errors.CombineErrors(dir.Sync(), dir.Close()))
 	}
-	return s.replace(MarkerFile, []byte(WithDynamoReceiptMarker(base, true)))
+	return s.replace(MarkerFile, []byte(WithFeatureMarker(base, required)))
 }
 
 // An ordinary group may have a readable unprotected marker in a
@@ -115,7 +145,7 @@ func (s *Store) readReceiptEnrollmentMarker(ordinary bool) ([]byte, bool, error)
 	return data, present, err
 }
 
-func matchDynamoReceiptDirectory(old Inspection, expected *Intent) error {
+func matchFeatureDirectory(old Inspection, expected *Intent) error {
 	if expected == nil {
 		if old.Marker != MarkerLegacy || old.Intent != nil {
 			return ErrInconsistent

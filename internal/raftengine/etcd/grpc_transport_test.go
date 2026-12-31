@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/testutil"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/cockroachdb/errors"
@@ -1818,7 +1819,7 @@ func checkFileSnapshotRestore(t *testing.T, group uint64, withRoutes, buffered b
 
 	recvTransport := NewGRPCTransport(nil)
 	recvTransport.snapshotChunkSize = chunkSize
-	recvTransport.dynamoReceiptGroup = group
+	recvTransport.protocol = groupProtocol{group: group, required: raftbootstrap.RequiredFeatures{DynamoReceipts: group != 0}}
 	recvTransport.setSnapshotRoutesRequired(withRoutes)
 	recvTransport.SetSpoolDir(t.TempDir())
 
@@ -1840,7 +1841,7 @@ func checkFileSnapshotRestore(t *testing.T, group uint64, withRoutes, buffered b
 
 	sendTransport := NewGRPCTransport([]Peer{{NodeID: 2, Address: lis.Addr().String()}})
 	sendTransport.snapshotChunkSize = chunkSize
-	sendTransport.dynamoReceiptGroup = group
+	sendTransport.protocol = groupProtocol{group: group, required: raftbootstrap.RequiredFeatures{DynamoReceipts: group != 0}}
 	sendTransport.setSnapshotRoutesRequired(withRoutes)
 	t.Cleanup(func() { require.NoError(t, sendTransport.Close()) })
 

@@ -171,7 +171,7 @@ func twoGroupParticipantProjection(participant *pb.TwoGroupPrepareParticipant, p
 }
 
 func validTwoGroupTxnMeta(meta TxnMeta, mutations []*pb.Mutation, persistenceTS uint64) bool {
-	return meta.CommitTS == persistenceTS && meta.PrepareCommitTS == persistenceTS && meta.PrevCommitTS == 0 &&
+	return meta.Owner == (txnOwner{}) && meta.CommitTS == persistenceTS && meta.PrepareCommitTS == persistenceTS && meta.PrevCommitTS == 0 &&
 		len(meta.PrimaryKey) != 0 && len(mutations) != 0
 }
 

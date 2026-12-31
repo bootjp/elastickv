@@ -84,7 +84,7 @@ func canonicalGuardedCatalogRequest(encoded []byte, request *pb.Request) bool {
 }
 
 func validGuardedCatalogRequest(request *pb.Request) bool {
-	if !validGuardedCatalogRequestHeader(request) || !validGuardedCatalogMeta(request) {
+	if !validGuardedCatalogRequestHeader(request) || HasTxnOwnerMeta(request) || !validGuardedCatalogMeta(request) {
 		return false
 	}
 	return guardedCatalogMutationsValid(request.GetMutations()[1:]) && guardedCatalogReadKeysValid(request.GetReadKeys())

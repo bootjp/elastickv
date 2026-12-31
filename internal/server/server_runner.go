@@ -609,10 +609,11 @@ func (r *runtimeServerRunner) startTxnAttemptActivationWorkers() {
 		}
 		for id, group := range r.shardGroups {
 			if id != 0 && group != nil && group.Engine != nil {
-				probeItem := func(ctx context.Context, address string, group, member uint64) error {
-					return adapter.ProbeDynamoReceiptPeer(ctx, address, group, member, clusterbootstrap.BootstrapRuntimeDialOptions(r.runtimes))
+				features := groupFeatures(group.Engine)
+				probeFormat := func(ctx context.Context, address string, group, member uint64) error {
+					return adapter.ProbeGroupFormatPeer(ctx, address, features, group, member, clusterbootstrap.BootstrapRuntimeDialOptions(r.runtimes))
 				}
-				r.eg.Go(func() error { return group.RunAttemptActivations(r.ctx, id, hook, probe, probeItem) })
+				r.eg.Go(func() error { return group.RunAttemptActivations(r.ctx, id, hook, probe, probeFormat) })
 			}
 		}
 	})

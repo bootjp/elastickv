@@ -300,7 +300,7 @@ func (f *kvFSM) migrationResolutionKeyMatches(ctx context.Context, req *pb.Reque
 	if !found {
 		return f.migrationMissingResolutionKey(ctx, req, meta, key)
 	}
-	if lock.StartTS != req.GetTs() || !bytes.Equal(lock.PrimaryKey, meta.PrimaryKey) ||
+	if !meta.decisionSlot(req.GetTs()).matches(lock) ||
 		lock.IsPrimaryKey != bytes.Equal(key, meta.PrimaryKey) {
 		return false, nil
 	}
@@ -330,10 +330,7 @@ func (f *kvFSM) migrationMissingResolutionKey(ctx context.Context, req *pb.Reque
 }
 
 func (f *kvFSM) migrationPrimaryTerminalMatches(ctx context.Context, req *pb.Request, meta TxnMeta) (bool, error) {
-	commitTS, committed, err := f.txnCommitTS(ctx, meta.PrimaryKey, req.GetTs())
-	if err == nil && !committed {
-		commitTS, committed, err = f.stagedTxnCommitTS(ctx, meta.PrimaryKey, req.GetTs(), resolutionReadKeys(ctx, req))
-	}
+	commitTS, committed, err := f.readDecision(ctx, meta.decisionSlot(req.GetTs()), resolutionReadKeys(ctx, req), true)
 	if err != nil {
 		return false, errors.WithStack(errors.Mark(err, errTargetReadinessUnproven))
 	}
@@ -350,11 +347,7 @@ func (f *kvFSM) migrationPrimaryTerminalMatches(ctx context.Context, req *pb.Req
 }
 
 func (f *kvFSM) migrationPrimaryRollbackMatches(ctx context.Context, req *pb.Request, meta TxnMeta) (bool, error) {
-	key := txnRollbackKey(meta.PrimaryKey, req.GetTs())
-	exists, err := f.store.ExistsAt(ctx, key, ^uint64(0))
-	if err == nil && !exists {
-		exists, err = f.stagedTxnRecordExists(ctx, meta.PrimaryKey, key, resolutionReadKeys(ctx, req))
-	}
+	_, exists, err := f.readDecision(ctx, meta.decisionSlot(req.GetTs()), resolutionReadKeys(ctx, req), false)
 	if err != nil {
 		return false, errors.WithStack(errors.Mark(err, errTargetReadinessUnproven))
 	}

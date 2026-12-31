@@ -39,7 +39,7 @@ func testRemovalCommitAfterPeerTeardown(t *testing.T, group uint64) {
 	if group != 0 {
 		for _, node := range nodes {
 			node.receiptGroup = group
-			marker := raftbootstrap.WithDynamoReceiptMarker("etcd\n", true)
+			marker := raftbootstrap.WithFeatureMarker("etcd\n", raftbootstrap.RequiredFeatures{DynamoReceipts: true})
 			require.NoError(t, os.WriteFile(filepath.Join(node.dir, raftbootstrap.MarkerFile), []byte(marker), 0600))
 		}
 	}

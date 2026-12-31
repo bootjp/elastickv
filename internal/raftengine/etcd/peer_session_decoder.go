@@ -62,9 +62,9 @@ func peerDecodeRoute(group uint64, raw []byte, snapshotHeader bool, learner func
 
 func peerRouteHeader(group uint64, raw []byte, snapshotHeader bool) (*raftpb.Message, error) {
 	// The transport independently enforces whether this process is in
-	// required mode. Inspect the inner canonical route for both formats.
-	if bytes.HasPrefix(raw, []byte(receiptWireMagic)) {
-		inner, err := unframeReceiptMessage(group, raw)
+	// required mode. Inspect the inner canonical route for all supported formats.
+	if bytes.HasPrefix(raw, []byte(featureWireMagic)) {
+		inner, _, err := unframeFeatureMessage(group, raw)
 		if err != nil {
 			return nil, peersession.ErrFormat
 		}

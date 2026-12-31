@@ -85,7 +85,7 @@ func TestPublishAndRestorePhysicalSnapshotRoundTrip(t *testing.T) {
 	require.Equal(t, payload, restored.Bytes())
 }
 
-func TestPhysicalSnapshotPreservesDynamoReceiptFence(t *testing.T) {
+func TestPhysicalSnapshotPreservesRequiredFormats(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	root := t.TempDir()
@@ -94,13 +94,13 @@ func TestPhysicalSnapshotPreservesDynamoReceiptFence(t *testing.T) {
 	opts := PublishOptions{Store: objects, DataDir: source, GroupID: 7, SourceCluster: "cluster-a"}
 	first, err := PublishPersistedSnapshot(ctx, opts)
 	require.NoError(t, err)
-	require.False(t, first.DynamoReceipts)
+	require.Equal(t, raftbootstrap.RequiredFeatures{}, first.requiredFeatures())
 
 	marker := filepath.Join(source, raftbootstrap.MarkerFile)
 	require.NoError(t, os.WriteFile(marker, []byte("etcd+ddi1\n"), 0o600))
 	enrolled, err := PublishPersistedSnapshot(ctx, opts)
 	require.NoError(t, err)
-	require.True(t, enrolled.DynamoReceipts)
+	require.Equal(t, raftbootstrap.RequiredFeatures{DynamoReceipts: true}, enrolled.requiredFeatures())
 	require.Equal(t, first.ManifestKey, enrolled.ManifestKey)
 	require.Equal(t, first.Payload, enrolled.Payload)
 
@@ -112,13 +112,18 @@ func TestPhysicalSnapshotPreservesDynamoReceiptFence(t *testing.T) {
 	tsoPublish := opts
 	tsoPublish.GroupID = 0
 	_, err = PublishPersistedSnapshot(ctx, tsoPublish)
-	require.ErrorContains(t, err, "the TSO group cannot require DynamoDB item receipts")
+	require.ErrorContains(t, err, "the TSO group cannot require a data group transaction format")
+
+	require.NoError(t, os.WriteFile(marker, []byte("etcd+ddi1+own1\n"), 0o600))
+	both, err := PublishPersistedSnapshot(ctx, opts)
+	require.NoError(t, err)
+	require.Equal(t, raftbootstrap.RequiredFeatures{DynamoReceipts: true, TxnOwners: true}, both.requiredFeatures())
 
 	unfenced := seedPhysicalSnapshot(t, t.TempDir(), []byte("EKVTHLC1receipt-fence-fixture"), 17, 4, singlePeer())
 	opts.DataDir = unfenced
 	reused, err := PublishPersistedSnapshot(ctx, opts)
 	require.NoError(t, err)
-	require.True(t, reused.DynamoReceipts)
+	require.Equal(t, both.requiredFeatures(), reused.requiredFeatures())
 
 	dest := filepath.Join(root, "restored")
 	_, err = RestorePhysicalSnapshot(ctx, RestoreOptions{
@@ -130,9 +135,9 @@ func TestPhysicalSnapshotPreservesDynamoReceiptFence(t *testing.T) {
 		ExpectSourceCluster: "cluster-a",
 	})
 	require.NoError(t, err)
-	required, err := raftbootstrap.DynamoReceiptFence(dest)
+	required, err := raftbootstrap.ReadRequiredFeatures(dest)
 	require.NoError(t, err)
-	require.True(t, required)
+	require.Equal(t, both.requiredFeatures(), required)
 }
 
 func TestRestoreRejectsCorruptPayloadAndLeavesDestinationAbsent(t *testing.T) {

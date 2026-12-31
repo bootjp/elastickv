@@ -42,15 +42,15 @@ func TestDynamoReceiptQuorumAndChange(t *testing.T) {
 	assertInactive()
 	ready := func(context.Context, string) error { return nil }
 	missing := func(context.Context, string, uint64, uint64) error { return context.DeadlineExceeded }
-	require.ErrorIs(t, g.activateDynamoReceipts(ctx, missing), ErrDynamoReceiptInactive)
+	require.ErrorIs(t, dynamoFormat.activate(ctx, g, missing), ErrDynamoReceiptInactive)
 	require.NoError(t, g.activateAttempts(ctx, ready))
-	require.ErrorIs(t, g.activateDynamoReceipts(ctx, missing), context.DeadlineExceeded)
+	require.ErrorIs(t, dynamoFormat.activate(ctx, g, missing), context.DeadlineExceeded)
 	assertInactive()
 	checkV4WhileItemReceiptsPending(t, ctx, g, "other", 1, 2)
 
 	n, _, ok := g.attemptCut()
 	require.True(t, ok)
-	marker := dynamoActivationMarker(gid, n)
+	marker := dynamoFormat.marker(gid, n)
 	// Knowing the marker and the configuration cannot replace a capability probe.
 	_, err = g.Engine.Propose(raftengine.WithProposalConfigurationFence(ctx, n.Index), marker)
 	require.ErrorIs(t, err, ErrDynamoReceiptInactive)
@@ -59,14 +59,14 @@ func TestDynamoReceiptQuorumAndChange(t *testing.T) {
 		peers[node.peer.Address] = raftengine.DeriveNodeID(node.peer.ID)
 	}
 	probed := map[string]uint64{}
-	require.NoError(t, g.activateDynamoReceipts(ctx, func(_ context.Context, addr string, group, id uint64) error {
+	require.NoError(t, dynamoFormat.activate(ctx, g, func(_ context.Context, addr string, group, id uint64) error {
 		require.Equal(t, uint64(gid), group)
 		probed[addr] = id
 		return nil
 	}))
 	require.Equal(t, peers, probed)
 	for _, node := range nodes {
-		require.Eventually(t, func() bool { return requireDynamoActivation(ctx, node.group.Store, gid, &n) == nil }, 5*time.Second, 10*time.Millisecond)
+		require.Eventually(t, func() bool { return dynamoFormat.require(ctx, node.group.Store, gid, &n) == nil }, 5*time.Second, 10*time.Millisecond)
 	}
 	target := nodes[0]
 	if target == leader {
@@ -78,7 +78,7 @@ func TestDynamoReceiptQuorumAndChange(t *testing.T) {
 	require.True(t, ok)
 	require.NoError(t, transfer.TransferLeadershipToServer(ctx, target.peer.ID, target.peer.Address))
 	g = waitRedisFenceGCLeader(t, nodes, target.peer.ID).group
-	require.NoError(t, g.activateDynamoReceipts(ctx, missing), "a leader transfer alone retains the prior proof")
+	require.NoError(t, dynamoFormat.activate(ctx, g, missing), "a leader transfer alone retains the prior proof")
 	result, err := g.Engine.Propose(ctx, data)
 	require.NoError(t, err)
 	require.Nil(t, result.Response)
@@ -132,7 +132,7 @@ func checkDynamoLearnerFences(t *testing.T, ctx context.Context, g *ShardGroup, 
 	require.NotEqual(t, n.Index, old.Index)
 	require.Len(t, n.Learners, 1)
 	var probes int
-	err = g.activateDynamoReceipts(ctx, func(_ context.Context, _ string, _, id uint64) error {
+	err = dynamoFormat.activate(ctx, g, func(_ context.Context, _ string, _, id uint64) error {
 		probes++
 		if id == n.Learners[0] {
 			return context.DeadlineExceeded
@@ -144,16 +144,16 @@ func checkDynamoLearnerFences(t *testing.T, ctx context.Context, g *ShardGroup, 
 	_, err = g.Engine.Propose(ctx, data)
 	require.ErrorIs(t, err, ErrDynamoReceiptInactive)
 	// A stale private proof must not be reusable at a newer cut.
-	stale := dynamoActivationMarker(g.attemptGroupID(), old)
-	proof := context.WithValue(raftengine.WithProposalConfigurationFence(ctx, n.Index), dynamoReceiptProofKey{}, stale)
+	stale := dynamoFormat.marker(g.attemptGroupID(), old)
+	proof := context.WithValue(raftengine.WithProposalConfigurationFence(ctx, n.Index), activationProofKey(dynamoFormat.frame), stale)
 	_, err = g.Engine.Propose(proof, stale)
 	require.ErrorIs(t, err, ErrDynamoReceiptInactive)
-	require.NoError(t, g.activateDynamoReceipts(ctx, func(context.Context, string, uint64, uint64) error { return nil }))
-	require.NoError(t, requireDynamoActivation(ctx, g.Store, g.attemptGroupID(), &n))
+	require.NoError(t, dynamoFormat.activate(ctx, g, func(context.Context, string, uint64, uint64) error { return nil }))
+	require.NoError(t, dynamoFormat.require(ctx, g.Store, g.attemptGroupID(), &n))
 	active, err = shards.DynamoItemReceiptsActive(ctx, key)
 	require.NoError(t, err)
 	require.True(t, active)
-	require.ErrorIs(t, requireDynamoActivation(ctx, g.Store, g.attemptGroupID(), &old), ErrDynamoReceiptInactive)
+	require.ErrorIs(t, dynamoFormat.require(ctx, g.Store, g.attemptGroupID(), &old), ErrDynamoReceiptInactive)
 }
 
 type receiptRouteEngine struct {
@@ -181,7 +181,7 @@ func (s *receiptRouteStore) GetAt(ctx context.Context, key []byte, ts uint64) ([
 	if bytes.Equal(key, attemptControlKey) {
 		return s.prior, nil
 	}
-	if bytes.Equal(key, dynamoReceiptControlKey) {
+	if bytes.Equal(key, dynamoFormat.key) {
 		return s.marker, nil
 	}
 	return s.MVCCStore.GetAt(ctx, key, ts)
@@ -193,7 +193,7 @@ func checkDynamoReceiptRoute(t *testing.T, st store.MVCCStore, conf raftengine.N
 	require.True(t, ok)
 	_, _, err := store.ReadRoutePolicy(t.Context(), meta)
 	require.NoError(t, err)
-	wrapped := &receiptRouteStore{MVCCStore: st, RaftControlMetadataStore: meta, marker: dynamoActivationMarker(7, conf)}
+	wrapped := &receiptRouteStore{MVCCStore: st, RaftControlMetadataStore: meta, marker: dynamoFormat.marker(7, conf)}
 	g := &ShardGroup{Engine: &receiptRouteEngine{role: raftengine.StateLeader, conf: conf}, Store: wrapped}
 	key := []byte(DynamoItemPrefix + "t|1|a\x00\x01")
 	for _, floor := range []uint64{0, 15} {
@@ -201,14 +201,14 @@ func checkDynamoReceiptRoute(t *testing.T, st store.MVCCStore, conf raftengine.N
 		applyComposed1Snapshot(t, routes, 1, []distribution.RouteDescriptor{{RouteID: 3, GroupID: 7, MinWriteTSExclusive: floor}})
 		shards := NewShardStore(routes, map[uint64]*ShardGroup{7: g})
 		wrapped.prior = attemptMarker(7, conf)
-		wrapped.marker = dynamoActivationMarker(7, conf)
+		wrapped.marker = dynamoFormat.marker(7, conf)
 		require.NoError(t, g.CheckTxnAttempt(t.Context()))
 		active, err := shards.DynamoItemReceiptsActive(t.Context(), key)
 		require.NoError(t, err)
 		require.Equal(t, floor == 0, active, "write floor %d", floor)
 		prior := conf
 		prior.Index++
-		wrapped.marker = dynamoActivationMarker(7, prior)
+		wrapped.marker = dynamoFormat.marker(7, prior)
 		active, err = shards.DynamoItemReceiptsActive(t.Context(), key)
 		require.False(t, active)
 		if floor == 0 {
@@ -221,7 +221,7 @@ func checkDynamoReceiptRoute(t *testing.T, st store.MVCCStore, conf raftengine.N
 		g.leaderRead = func(context.Context) (leaseReadResult, error) {
 			return leaseReadResult{appliedIndex: 20}, nil
 		}
-		wrapped.marker = dynamoActivationMarker(7, conf)
+		wrapped.marker = dynamoFormat.marker(7, conf)
 		forward, err := shards.CanForwardDynamoItemReceipt(t.Context(), key)
 		require.NoError(t, err)
 		require.Equal(t, floor == 0, forward, "recovered follower with write floor %d", floor)
@@ -284,7 +284,7 @@ func TestDynamoReceiptUncertifiedFollowerUsesLegacyWithoutReadFence(t *testing.T
 func TestDynamoReceiptFollowerSnapshotCut(t *testing.T) {
 	ctx := t.Context()
 	n := raftengine.NativeConfiguration{Index: 5, Voters: []uint64{7, 8, 9}}
-	st := &receiptRouteStore{MVCCStore: store.NewMVCCStore(), marker: dynamoActivationMarker(7, n), prior: attemptMarker(7, n)}
+	st := &receiptRouteStore{MVCCStore: store.NewMVCCStore(), marker: dynamoFormat.marker(7, n), prior: attemptMarker(7, n)}
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	engine := &receiptRouteEngine{role: raftengine.StateFollower, conf: n}
 	engine.conf.Index = 20
@@ -357,10 +357,10 @@ func TestDynamoReceiptActivationTermChange(t *testing.T) {
 	require.NoError(t, st.PutAt(ctx, attemptControlKey, attemptMarker(7, n), 10, 0))
 	engine := &receiptFenceEngine{receiptRouteEngine: &receiptRouteEngine{role: raftengine.StateLeader, conf: n}, term: 3}
 	g := &ShardGroup{Store: st, Engine: engine}
-	err := g.activateDynamoReceipts(ctx, func(context.Context, string, uint64, uint64) error { engine.term += 2; return nil })
+	err := dynamoFormat.activate(ctx, g, func(context.Context, string, uint64, uint64) error { engine.term += 2; return nil })
 	require.ErrorIs(t, err, raftengine.ErrStaleAdmissionTerm)
 	require.Equal(t, uint64(3), engine.proposed)
-	marker, err := readDynamoActivation(ctx, st, 7)
+	marker, err := dynamoFormat.read(ctx, st, 7)
 	require.NoError(t, err)
 	require.Nil(t, marker)
 }
@@ -408,7 +408,7 @@ func TestDynamoReceiptFormatWaitsForOwnerCut(t *testing.T) {
 	shards := NewShardStore(routes, map[uint64]*ShardGroup{7: g})
 	key := []byte(DynamoItemPrefix + "t|1|a\x00\x01")
 	g.leaderRead = func(context.Context) (leaseReadResult, error) {
-		st.marker = dynamoActivationMarker(7, n)
+		st.marker = dynamoFormat.marker(7, n)
 		return leaseReadResult{appliedIndex: 20}, nil
 	}
 	active, err := shards.DynamoItemReceiptsActive(ctx, key)

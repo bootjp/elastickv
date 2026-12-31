@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"math"
 
+	"github.com/bootjp/elastickv/internal/txnrecord"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
 )
@@ -220,11 +221,9 @@ func validTxnDecisionValue(key, value []byte, version uint64, physical bool) boo
 	if physical {
 		return bytes.Equal(value, []byte(txnDecisionGCTombstone))
 	}
-	_, commit, _ := txnDecisionKeyParts(key)
-	if commit {
-		return len(value) == 1+timestampSize && value[0] == 1 && binary.BigEndian.Uint64(value[1:]) == version
-	}
-	return len(value) == 1 && value[0] == 1
+	start, commit, valid := txnDecisionKeyParts(key)
+	ts, _, ok := txnrecord.Decision(value, commit)
+	return valid && start < version && ok && (!commit || ts == version)
 }
 
 func (s *pebbleStore) StageTxnDecisionGCTombstones(ctx context.Context, candidates []InternalRecordTombstone) error {

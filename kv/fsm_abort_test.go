@@ -569,7 +569,7 @@ func TestFSMAbort_StagedRollbackRecordIsIdempotent(t *testing.T) {
 	require.NoError(t, st.PutAt(ctx, stagedRollbackKey, encodeTxnRollbackRecord(), startTS, 0))
 
 	var storeMuts []*store.KVPairMutation
-	require.NoError(t, fsm.appendRollbackRecord(ctx, primary, startTS, &storeMuts, readKeys))
+	require.NoError(t, fsm.appendRollbackRecord(ctx, TxnMeta{PrimaryKey: primary}, startTS, &storeMuts, readKeys))
 	require.Empty(t, storeMuts)
 }
 
@@ -589,7 +589,7 @@ func TestFSMAbort_RejectsStagedCommitRecord(t *testing.T) {
 	require.NoError(t, st.PutAt(ctx, stagedCommitKey, encodeTxnCommitRecord(commitTS), commitTS, 0))
 
 	var storeMuts []*store.KVPairMutation
-	err := fsm.appendRollbackRecord(ctx, primary, startTS, &storeMuts, readKeys)
+	err := fsm.appendRollbackRecord(ctx, TxnMeta{PrimaryKey: primary}, startTS, &storeMuts, readKeys)
 	require.Error(t, err)
 	require.ErrorIs(t, err, ErrTxnAlreadyCommitted)
 	require.Empty(t, storeMuts)

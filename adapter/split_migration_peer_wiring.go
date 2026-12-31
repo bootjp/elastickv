@@ -125,7 +125,7 @@ func ProbeSplitMigrationCapabilityPeerWithDial(ctx context.Context, address stri
 }
 
 func ProbeTxnAttemptCapabilityPeerWithDial(ctx context.Context, address string, providers ...kv.GRPCDialOptionsForAddress) error {
-	return probeAttemptCapabilities(ctx, address, "", providers...)
+	return probeAttemptCapabilities(ctx, address, "", nil, providers...)
 }
 
 // DynamoReceiptCapability binds the capability to a native listener and node.
@@ -133,14 +133,34 @@ func DynamoReceiptCapability(group, member uint64) string {
 	return fmt.Sprintf("cap_dynamodb_item_receipt_v1/%d/%d", group, member)
 }
 
-func ProbeDynamoReceiptPeer(ctx context.Context, address string, group, member uint64, providers ...kv.GRPCDialOptionsForAddress) error {
-	if group == 0 || member == 0 {
-		return kv.ErrDynamoReceiptInactive
+// GroupFormatCapability requires an exact match, since even a superset
+// sends an incompatible Raft envelope. Keep the original receipt-only ID.
+func GroupFormatCapability(features raftengine.RequiredFeatures, group, member uint64) string {
+	switch {
+	case features.TxnOwners && features.DynamoReceipts:
+		return fmt.Sprintf("cap_dynamodb_item_receipt_v1_txn_owner_v1/%d/%d", group, member)
+	case features.TxnOwners:
+		return fmt.Sprintf("cap_txn_owner_v1/%d/%d", group, member)
+	case features.DynamoReceipts:
+		return DynamoReceiptCapability(group, member)
+	default:
+		return ""
 	}
-	return probeAttemptCapabilities(ctx, address, DynamoReceiptCapability(group, member), providers...)
 }
 
-func probeAttemptCapabilities(ctx context.Context, address, extra string, providers ...kv.GRPCDialOptionsForAddress) error {
+func ProbeDynamoReceiptPeer(ctx context.Context, address string, group, member uint64, providers ...kv.GRPCDialOptionsForAddress) error {
+	return ProbeGroupFormatPeer(ctx, address, raftengine.RequiredFeatures{DynamoReceipts: true}, group, member, providers...)
+}
+
+func ProbeGroupFormatPeer(ctx context.Context, address string, features raftengine.RequiredFeatures, group, member uint64, providers ...kv.GRPCDialOptionsForAddress) error {
+	capability := GroupFormatCapability(features, group, member)
+	if group == 0 || member == 0 || capability == "" {
+		return errors.New("invalid group format probe")
+	}
+	return probeAttemptCapabilities(ctx, address, capability, kv.GroupFormatMismatch(features), providers...)
+}
+
+func probeAttemptCapabilities(ctx context.Context, address, extra string, mismatch error, providers ...kv.GRPCDialOptionsForAddress) error {
 	if strings.TrimSpace(address) == "" {
 		return errors.New("empty transaction attempt capability peer address")
 	}
@@ -157,7 +177,7 @@ func probeAttemptCapabilities(ctx context.Context, address, extra string, provid
 		return errors.Errorf("peer does not advertise %s", TxnAttemptCapabilityV1)
 	}
 	if extra != "" && !slices.Contains(resp.GetCapabilities(), extra) {
-		return errors.Wrapf(kv.ErrDynamoReceiptInactive, "peer does not advertise %s", extra)
+		return errors.Wrapf(mismatch, "peer does not advertise %s", extra)
 	}
 	return nil
 }

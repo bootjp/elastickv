@@ -87,8 +87,8 @@ func (g *ShardGroup) RunTxnAttemptActivation(ctx context.Context, group uint64, 
 	return g.RunAttemptActivations(ctx, group, hook, probe, nil)
 }
 
-// RunAttemptActivations certifies V4 before the optional item-format cut.
-func (g *ShardGroup) RunAttemptActivations(ctx context.Context, group uint64, hook OperationAdmission, probe func(context.Context, string) error, itemProbe DynamoReceiptProbe) error {
+// RunAttemptActivations certifies V4 before each optional group format.
+func (g *ShardGroup) RunAttemptActivations(ctx context.Context, group uint64, hook OperationAdmission, probe func(context.Context, string) error, formatProbe GroupFormatProbe) error {
 	const retryInterval, probeTimeout = 3 * time.Second, 5 * time.Second
 	ticker := time.NewTicker(retryInterval)
 	defer ticker.Stop()
@@ -99,8 +99,8 @@ func (g *ShardGroup) RunAttemptActivations(ctx context.Context, group uint64, ho
 				if err := g.activateAttempts(owned, probe); err != nil {
 					return struct{}{}, err
 				}
-				if itemProbe != nil && g.RequiresDynamoItemReceipts() {
-					return struct{}{}, g.activateDynamoReceipts(owned, itemProbe)
+				if formatProbe != nil {
+					return struct{}{}, g.activateGroupFormats(owned, formatProbe)
 				}
 				return struct{}{}, nil
 			})
@@ -172,11 +172,17 @@ func (f *kvFSM) applyAttemptActivation(ctx context.Context, data []byte) any {
 
 // ValidateAttemptProposal runs on the destination Raft owner before append.
 // It must also cover forwarded requests and bypasses of the Redis adapter.
-func (f *kvFSM) ValidateAttemptProposal(ctx context.Context, group uint64, data []byte, native func() *raftengine.NativeConfiguration) error {
+func (f *kvFSM) ValidateAttemptProposal(ctx context.Context, group uint64, data []byte, features raftengine.RequiredFeatures, native func() *raftengine.NativeConfiguration) error {
+	if raftengine.IsTxnOwnerProtocol(data) {
+		if !features.TxnOwners {
+			return ErrTxnOwnerInactive
+		}
+		return f.validateOwnerProposal(ctx, group, data, native())
+	}
 	if raftengine.IsDynamoReceiptFrame(data) {
 		return f.validateDynamoReceiptProposal(ctx, group, data, native())
 	}
-	if err := f.validateTxnAttemptProposal(ctx, group, data, native); err != nil {
+	if err := f.validateTxnAttemptProposal(ctx, group, data, features.TxnOwners, native); err != nil {
 		return err
 	}
 	if raftengine.IsGenerationOnePhaseFrame(data) {
@@ -185,7 +191,7 @@ func (f *kvFSM) ValidateAttemptProposal(ctx context.Context, group uint64, data 
 	return nil
 }
 
-func (f *kvFSM) validateTxnAttemptProposal(ctx context.Context, group uint64, data []byte, native func() *raftengine.NativeConfiguration) error {
+func (f *kvFSM) validateTxnAttemptProposal(ctx context.Context, group uint64, data []byte, owners bool, native func() *raftengine.NativeConfiguration) error {
 	if len(data) == 0 {
 		return nil
 	}
@@ -193,8 +199,8 @@ func (f *kvFSM) validateTxnAttemptProposal(ctx context.Context, group uint64, da
 		return validateAttemptMarker(ctx, group, data, native())
 	}
 	reqs, _ := decodeRaftRequests(data)
-	if hasDynamoItemAttempt(reqs) {
-		return ErrDynamoReceiptInactive
+	if err := validateUnframedTxn(reqs, owners); err != nil {
+		return err
 	}
 	if !attemptPayload(reqs) {
 		return nil

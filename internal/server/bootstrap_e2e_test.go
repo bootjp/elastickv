@@ -859,7 +859,7 @@ func bootstrapBoundGRPCOptions(rt *clusterbootstrap.GroupRuntime, raftID string,
 	var auth nodeauth.AdminGRPCInterceptors
 	if len(migration) != 0 {
 		auth = migration[0].auth
-	} else if !receiptRequired(rt.Engine) {
+	} else if groupFeatures(rt.Engine) == (raftengine.RequiredFeatures{}) {
 		return nil
 	}
 	return raftGRPCServerOptions(withRuntimeReceiptCapabilities(auth, rt, raftID))

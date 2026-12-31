@@ -122,7 +122,7 @@ type GRPCTransport struct {
 	pb.UnimplementedEtcdRaftServer
 
 	// Immutable once startup opens ingress. Zero is the legacy wire.
-	dynamoReceiptGroup uint64
+	protocol groupProtocol
 
 	mu                      sync.RWMutex
 	closed                  bool
@@ -661,7 +661,7 @@ func (t *GRPCTransport) dispatchRegular(ctx context.Context, msg raftpb.Message)
 	ctx, cancel := transportContext(ctx, defaultDispatchTimeout)
 	defer cancel()
 
-	raw, err := marshalRaftMessage(t.dynamoReceiptGroup, &msg)
+	raw, err := marshalRaftMessage(t.protocol, &msg)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -713,7 +713,7 @@ func (t *GRPCTransport) dispatchElectionReply(ctx context.Context, msg raftpb.Me
 		return err
 	}
 	peer.Address = address
-	raw, err := marshalRaftMessage(t.dynamoReceiptGroup, &msg)
+	raw, err := marshalRaftMessage(t.protocol, &msg)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -1383,7 +1383,7 @@ func (t *GRPCTransport) snapshotMessageHeader(msg raftpb.Message) ([]byte, error
 		return nil, errors.WithStack(errSnapshotMessageNil)
 	}
 	msg.Snapshot = snapshotMetadataOnly(msg.Snapshot)
-	return marshalRaftMessage(t.dynamoReceiptGroup, &msg)
+	return marshalRaftMessage(t.protocol, &msg)
 }
 
 // sendSnapshotChunk returns io.EOF unchanged when the receiver has already

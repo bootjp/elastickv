@@ -8,7 +8,7 @@ import (
 )
 
 type attemptProposalValidator interface {
-	ValidateAttemptProposal(context.Context, uint64, []byte, func() *raftengine.NativeConfiguration) error
+	ValidateAttemptProposal(context.Context, uint64, []byte, raftengine.RequiredFeatures, func() *raftengine.NativeConfiguration) error
 }
 
 func (e *Engine) authorizeGroupProposal(req proposalRequest) error {
@@ -28,7 +28,7 @@ func (e *Engine) authorizeGroupProposal(req proposalRequest) error {
 	if !ok {
 		return nil
 	}
-	return errors.WithStack(validator.ValidateAttemptProposal(req.ctx, e.groupID, data, func() *raftengine.NativeConfiguration {
+	return errors.WithStack(validator.ValidateAttemptProposal(req.ctx, e.groupID, data, e.protocol.required, func() *raftengine.NativeConfiguration {
 		if e.rawNode == nil || e.nativeConfigurationIndex == 0 || !e.proposalConfigurationMatches(e.nativeConfigurationIndex) || e.ttlInlineSnapshotPending() {
 			return nil
 		}
@@ -39,13 +39,28 @@ func (e *Engine) authorizeGroupProposal(req proposalRequest) error {
 func (e *Engine) AttemptGroupID() uint64 { return e.groupID }
 
 func (e *Engine) authorizeReceiptWire(data []byte, hasValidator bool) error {
-	if !raftengine.IsDynamoReceiptFrame(data) {
-		return nil
+	marker := false
+	switch {
+	case raftengine.IsTxnOwnerProtocol(data):
+		if !hasValidator || !e.RequiresTxnOwners() {
+			return errors.WithStack(errReceiptWire)
+		}
+		marker = !raftengine.IsTxnOwnerFrame(data)
+	case raftengine.IsDynamoReceiptFrame(data):
+		if !hasValidator || !e.RequiresDynamoItemReceipts() {
+			return errors.WithStack(errReceiptWire)
+		}
+		marker = !raftengine.IsDynamoItemFrame(data)
+	default:
+		if e.RequiresTxnOwners() && !hasValidator {
+			return errors.WithStack(errReceiptWire)
+		}
 	}
-	if !hasValidator || !e.RequiresDynamoItemReceipts() {
-		return errors.WithStack(errReceiptWire)
-	}
-	if !raftengine.IsDynamoItemFrame(data) && e.protectedLearnerCandidate != nil {
+	return e.authorizeFeatureMarker(marker)
+}
+
+func (e *Engine) authorizeFeatureMarker(marker bool) error {
+	if marker && e.protectedLearnerCandidate != nil {
 		// Do not put a new capability between a protected learner
 		// reservation and its corresponding configuration change.
 		if _, err := e.protectedLearnerProposalSlot(); err != nil {

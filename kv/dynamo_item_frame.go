@@ -222,13 +222,13 @@ func validItemIndex(item, index *pb.Mutation, generation, indexGen uint64) bool 
 
 func (f *kvFSM) applyDynamoReceiptFrame(ctx context.Context, data []byte) any {
 	if !raftengine.IsDynamoItemFrame(data) {
-		return f.applyDynamoActivation(ctx, data)
+		return dynamoFormat.applyMarker(ctx, f, data)
 	}
 	req, err := DecodeDynamoItemRaftPayload(data)
 	if err != nil {
 		return haltErr(err)
 	}
-	if err := requireDynamoActivation(ctx, f.store, f.shardGroupID, nil); err != nil {
+	if err := dynamoFormat.require(ctx, f.store, f.shardGroupID, nil); err != nil {
 		return haltErr(err)
 	}
 	return f.applyDecodedRaftData(ctx, data, []*pb.Request{req})

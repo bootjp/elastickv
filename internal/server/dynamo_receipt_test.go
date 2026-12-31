@@ -32,18 +32,18 @@ func TestDynamoReceiptDirectoryStartup(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, owner.Close()) })
 	recovery := dataGroupMVCCStartup{owner: owner}
-	require.Error(t, recovery.prepareDynamoReceipts(dir, "1"))
+	require.Error(t, recovery.prepareGroupFormats(dir, "1", ""))
 	require.NoError(t, noderuntime.PrepareFreshRaftEngineMarkerFence(dir))
 	path := filepath.Join(dir, raftbootstrap.MarkerFile)
 	read := func() string { raw, err := os.ReadFile(path); require.NoError(t, err); return string(raw) }
-	require.NoError(t, recovery.prepareDynamoReceipts(dir, ""))
+	require.NoError(t, recovery.prepareGroupFormats(dir, "", ""))
 	require.Equal(t, raftbootstrap.MarkerLegacyFenced, read())
-	require.Error(t, recovery.prepareDynamoReceipts(dir, "typo"))
-	require.Error(t, (dataGroupMVCCStartup{}).prepareDynamoReceipts(dir, "1"))
+	require.Error(t, recovery.prepareGroupFormats(dir, "typo", ""))
+	require.Error(t, (dataGroupMVCCStartup{}).prepareGroupFormats(dir, "1", ""))
 	require.Equal(t, raftbootstrap.MarkerLegacyFenced, read())
-	require.NoError(t, recovery.prepareDynamoReceipts(dir, "1"))
+	require.NoError(t, recovery.prepareGroupFormats(dir, "1", ""))
 	require.Equal(t, "etcd+m1b+ddi1\n", read())
-	require.NoError(t, recovery.prepareDynamoReceipts(dir, "0"))
+	require.NoError(t, recovery.prepareGroupFormats(dir, "0", ""))
 	require.Equal(t, "etcd+m1b+ddi1\n", read())
 }
 
@@ -144,6 +144,54 @@ func TestDynamoReceiptKeepsCatalogServer(t *testing.T) {
 		default:
 			t.Fatal("startup gate did not run")
 		}
+	}
+}
+
+type ownerModeTestEngine struct{ receiptTestEngine }
+
+func (ownerModeTestEngine) RequiresTxnOwners() bool { return true }
+
+func TestTxnOwnerRejectsReceiptOnlyMembership(t *testing.T) {
+	t.Parallel()
+	dist := adapter.NewDistributionServer(distribution.NewEngine(), nil)
+	id := raftengine.DeriveNodeID("n1")
+	for _, alsoDynamo := range []bool{false, true} {
+		engine := ownerModeTestEngine{receiptTestEngine{required: alsoDynamo}}
+		auth := withReceiptCapabilities(nodeauth.AdminGRPCInterceptors{}, engine, 7, "n1")
+		address := startDistributionTestServer(t, dist, raftGRPCServerOptions(auth)...)
+		require.Error(t, adapter.ProbeDynamoReceiptPeer(t.Context(), address, 7, id))
+		features := raftengine.RequiredFeatures{TxnOwners: true, DynamoReceipts: alsoDynamo}
+		require.NoError(t, adapter.ProbeGroupFormatPeer(t.Context(), address, features, 7, id))
+		require.ErrorIs(t, adapter.ProbeGroupFormatPeer(t.Context(), address, features, 8, id), kv.ErrTxnOwnerInactive)
+		require.Error(t, adapter.ProbeGroupFormatPeer(t.Context(), address, features, 7, id+1))
+		features.DynamoReceipts = !alsoDynamo
+		require.Error(t, adapter.ProbeGroupFormatPeer(t.Context(), address, features, 7, id))
+	}
+}
+
+func TestTxnOwnerMarkerMonotone(t *testing.T) {
+	t.Parallel()
+	for _, firstOwner := range []bool{false, true} {
+		dir := t.TempDir()
+		owner, err := etcdraftengine.AcquireRaftDirectoryOwnership(dir)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, owner.Close()) })
+		recovery := dataGroupMVCCStartup{owner: owner}
+		require.NoError(t, noderuntime.PrepareFreshRaftEngineMarkerFence(dir))
+		require.Error(t, recovery.prepareGroupFormats(dir, "1", "typo"))
+		path := filepath.Join(dir, raftbootstrap.MarkerFile)
+		read := func() string { data, err := os.ReadFile(path); require.NoError(t, err); return string(data) }
+		require.Equal(t, raftbootstrap.MarkerLegacyFenced, read())
+		if firstOwner {
+			require.NoError(t, recovery.prepareGroupFormats(dir, "", "1"))
+			require.Equal(t, "etcd+m1b+own1\n", read())
+			require.NoError(t, recovery.prepareGroupFormats(dir, "1", "0"))
+		} else {
+			require.NoError(t, recovery.prepareGroupFormats(dir, "1", "0"))
+			require.NoError(t, recovery.prepareGroupFormats(dir, "0", "1"))
+		}
+		require.NoError(t, recovery.prepareGroupFormats(dir, "", ""))
+		require.Equal(t, "etcd+m1b+ddi1+own1\n", read())
 	}
 }
 

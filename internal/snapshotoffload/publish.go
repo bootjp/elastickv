@@ -144,16 +144,17 @@ func buildManifest(
 	if createdAt.IsZero() {
 		createdAt = time.Now().UTC()
 	}
-	required, err := raftengine.ReadDynamoReceiptFence(opts.DataDir)
+	required, err := raftengine.ReadRequiredFeatures(opts.DataDir)
 	if err != nil {
-		return nil, errors.Wrap(err, "read source DynamoDB item receipt fence")
+		return nil, errors.Wrap(err, "read source format fences")
 	}
 	return &Manifest{
 		SchemaVersion:  ManifestSchemaVersion,
 		CreatedAt:      createdAt.UTC(),
 		SourceCluster:  stringsTrim(opts.SourceCluster),
 		GroupID:        opts.GroupID,
-		DynamoReceipts: required,
+		DynamoReceipts: required.DynamoReceipts,
+		TxnOwners:      required.TxnOwners,
 		SnapshotIndex:  metadata.Index,
 		SnapshotTerm:   metadata.Term,
 		ConfState:      manifestConfState(metadata.ConfState),
@@ -189,7 +190,7 @@ func putManifest(
 	}
 	size := int64(len(data))
 	objectSHA := hexSHA256Bytes(data)
-	required := manifest.DynamoReceipts
+	required := manifest.requiredFeatures()
 	if exists, err := verifyExistingManifest(ctx, store, manifest, reuseExistingCreatedAt); err != nil {
 		return err
 	} else if exists {
@@ -228,10 +229,12 @@ func verifyPublishLeadership(ctx context.Context, verify func(context.Context) e
 // manifest while preserving its canonical bytes. The manifest is small, and
 // the refresh makes a retention scan taken before this publish skip the object
 // after it acquires the shared claim and revalidates the listed state.
-func refreshExistingManifest(ctx context.Context, store PublishStore, manifest *Manifest, required bool) error {
+func refreshExistingManifest(ctx context.Context, store PublishStore, manifest *Manifest, required raftengine.RequiredFeatures) error {
 	// Enrollment can follow publication of the same snapshot. Its durable
 	// fence is monotonic across subsequent publishes of the same payload.
-	manifest.DynamoReceipts = manifest.DynamoReceipts || required
+	required = manifest.requiredFeatures().With(required)
+	manifest.DynamoReceipts = required.DynamoReceipts
+	manifest.TxnOwners = required.TxnOwners
 	// CreatedAt is part of schema v1's canonical self-hash. Advancing the
 	// stored value produces a distinct object version even when the
 	// contents of a previously published manifest are unchanged.
@@ -292,7 +295,7 @@ func handleManifestPutError(
 	if !errors.Is(err, ErrIntegrity) {
 		return errors.Wrap(err, "put snapshot manifest")
 	}
-	required := manifest.DynamoReceipts
+	required := manifest.requiredFeatures()
 	if exists, verifyErr := verifyExistingManifest(ctx, store, manifest, reuseExistingCreatedAt); verifyErr != nil {
 		return errors.Wrap(verifyErr, "verify conflicting snapshot manifest")
 	} else if exists {
@@ -310,14 +313,14 @@ func verifyCommittedManifest(
 	manifest *Manifest,
 	reuseExistingCreatedAt bool,
 ) error {
-	required := manifest.DynamoReceipts
+	required := manifest.requiredFeatures()
 	if exists, err := verifyExistingManifest(ctx, store, manifest, reuseExistingCreatedAt); err != nil {
 		return errors.Wrap(err, "verify committed snapshot manifest")
 	} else if !exists {
 		return errors.Wrapf(ErrIntegrity, "manifest object %s missing after put", manifest.ManifestKey)
 	}
-	if required && !manifest.DynamoReceipts {
-		return errors.Wrapf(ErrIntegrity, "manifest object %s lost the DynamoDB item receipt fence", manifest.ManifestKey)
+	if current := manifest.requiredFeatures(); current.With(required) != current {
+		return errors.Wrapf(ErrIntegrity, "manifest object %s lost a required format fence", manifest.ManifestKey)
 	}
 	return nil
 }
@@ -349,6 +352,7 @@ func verifyExistingManifest(
 
 func manifestMatchesCandidate(existing Manifest, candidate Manifest, reuseExistingCreatedAt bool) bool {
 	candidate.DynamoReceipts = existing.DynamoReceipts
+	candidate.TxnOwners = existing.TxnOwners
 	if reuseExistingCreatedAt {
 		return sameManifestExceptCreation(existing, candidate)
 	}

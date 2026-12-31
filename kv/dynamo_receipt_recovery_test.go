@@ -29,7 +29,7 @@ func receiptCutFrames(t *testing.T, key []byte) [][]byte {
 	require.NoError(t, err)
 	v5, err := marshalDynamoItemFrame(itemReceiptRequest(key, 21, 30, 0, "after"))
 	require.NoError(t, err)
-	return [][]byte{attemptMarker(1, n), v4, dynamoActivationMarker(1, n), v5}
+	return [][]byte{attemptMarker(1, n), v4, dynamoFormat.marker(1, n), v5}
 }
 
 func TestDynamoReceiptSnapshotsAcrossCut(t *testing.T) {
@@ -54,7 +54,7 @@ func TestDynamoReceiptSnapshotsAcrossCut(t *testing.T) {
 			restored.SetApplyIndex(uint64(cut + i + 1))
 			require.Nil(t, restored.Apply(data), "cut at %d, replay offset %d", cut, i)
 		}
-		require.NoError(t, requireDynamoActivation(t.Context(), restored.store, 1, nil))
+		require.NoError(t, dynamoFormat.require(t.Context(), restored.store, 1, nil))
 		verifyReceiptCut(t, restored, key)
 	}
 }
@@ -115,7 +115,7 @@ func seedReceiptWAL(t *testing.T, dir string, key []byte) {
 	before, err := g.Engine.Propose(ctx, frames[1])
 	require.NoError(t, err)
 	require.Nil(t, before.Response)
-	require.NoError(t, g.activateDynamoReceipts(ctx, func(context.Context, string, uint64, uint64) error { return nil }))
+	require.NoError(t, dynamoFormat.activate(ctx, g, func(context.Context, string, uint64, uint64) error { return nil }))
 	after, err := g.Engine.Propose(ctx, frames[3])
 	require.NoError(t, err)
 	require.Nil(t, after.Response)
@@ -180,12 +180,12 @@ func TestDynamoReceiptRejectDifferentConfigurationAtApply(t *testing.T) {
 		require.Nil(t, f.Apply(frame))
 	}
 	f.SetApplyIndex(3)
-	marker := dynamoActivationMarker(1, raftengine.NativeConfiguration{Index: 2, Voters: []uint64{1}})
+	marker := dynamoFormat.marker(1, raftengine.NativeConfiguration{Index: 2, Voters: []uint64{1}})
 	require.IsType(t, (*haltApplyResponse)(nil), f.Apply(marker))
 	idx, present := g17AppliedIndex(t, st)
 	require.True(t, present)
 	require.Equal(t, uint64(2), idx)
-	got, err := readDynamoActivation(t.Context(), st, 1)
+	got, err := dynamoFormat.read(t.Context(), st, 1)
 	require.NoError(t, err)
 	require.Nil(t, got)
 }
@@ -199,7 +199,7 @@ func TestDynamoReceiptPreservesUnrelatedOnlineMigration(t *testing.T) {
 		f.SetApplyIndex(12)
 		require.Nil(t, f.Apply(attemptMarker(1, n)))
 		f.SetApplyIndex(13)
-		require.Nil(t, f.Apply(dynamoActivationMarker(1, n)))
+		require.Nil(t, f.Apply(dynamoFormat.marker(1, n)))
 		require.NoError(t, applyItemAttempt(t, f, itemReceiptRequest(key, 20, 30, 0, "value")))
 		val, err := st.GetAt(ctx, key, 30)
 		require.NoError(t, err)
@@ -237,7 +237,7 @@ func TestDynamoReceiptInvalidatesOverlappingOnlineMigration(t *testing.T) {
 	f.SetApplyIndex(12)
 	require.Nil(t, f.Apply(attemptMarker(1, n)))
 	f.SetApplyIndex(13)
-	require.Nil(t, f.Apply(dynamoActivationMarker(1, n)))
+	require.Nil(t, f.Apply(dynamoFormat.marker(1, n)))
 
 	require.ErrorIs(t, applyItemAttempt(t, f, itemReceiptRequest(key, 20, 30, 0, "value")), ErrRouteCutoverPending)
 	_, err := st.GetAt(ctx, key, 30)

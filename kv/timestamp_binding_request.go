@@ -39,7 +39,7 @@ func timestampBindingForCreationRequest(request *pb.Request) (TimestampBinding, 
 
 func validateTimestampBindingRequest(request *pb.Request) error {
 	var operationID [16]byte
-	if request == nil || !timestampAdmissionCreation(request) ||
+	if request == nil || !timestampAdmissionCreation(request) || HasTxnOwnerMeta(request) ||
 		len(request.TimestampBindingOperationId) != len(operationID) || len(request.ProtoReflect().GetUnknown()) != 0 {
 		return errors.WithStack(ErrTimestampBindingInvalid)
 	}

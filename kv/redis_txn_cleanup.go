@@ -148,7 +148,9 @@ func readRedisTxnCleanupPair(ctx context.Context, st redisTxnCleanupStore, throu
 }
 
 func validRedisTxnCleanupLock(lock txnLock, through uint64, checkExpiry bool) bool {
-	return lock.StartTS != 0 && lock.StartTS <= through && redisTxnCleanupFamily(lock.PrimaryKey) &&
+	// This maintenance path only discards orphaned legacy artifacts.
+	// A committed V2 intent must be applied via its owner-aware resolver.
+	return lock.Owner == (txnOwner{}) && lock.StartTS != 0 && lock.StartTS <= through && redisTxnCleanupFamily(lock.PrimaryKey) &&
 		(!checkExpiry || (lock.TTLExpireAt != 0 && lock.TTLExpireAt <= through))
 }
 

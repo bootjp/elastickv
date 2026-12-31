@@ -6,6 +6,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/raft/v3/raftpb"
@@ -28,7 +29,8 @@ func TestDynamoReceiptTransportVoteAndLogBarrier(t *testing.T) {
 			require.Error(t, proto.Unmarshal(receiptWireTest(7, raw), new(raftpb.Message)))
 			for _, group := range []uint64{0, 7, 8} {
 				receiver := NewGRPCTransport(nil)
-				receiver.dynamoReceiptGroup = 7
+				receiver.protocol.group = 7
+				receiver.protocol.required.DynamoReceipts = true
 				calls := 0
 				receiver.SetHandler(func(_ context.Context, msg raftpb.Message) error {
 					require.Equal(t, kind, msg.GetType())
@@ -57,7 +59,7 @@ func TestDynamoReceiptTransportElectionReplyUsesVerifiedAddress(t *testing.T) {
 	const group = 7
 	endpoint := func() (string, <-chan raftpb.Message) {
 		receiver := NewGRPCTransport(nil)
-		receiver.dynamoReceiptGroup = group
+		receiver.protocol = groupProtocol{group: group, required: raftbootstrap.RequiredFeatures{DynamoReceipts: true}}
 		t.Cleanup(func() { require.NoError(t, receiver.Close()) })
 		replies := make(chan raftpb.Message, 1)
 		receiver.SetHandler(func(_ context.Context, message raftpb.Message) error {
@@ -69,7 +71,7 @@ func TestDynamoReceiptTransportElectionReplyUsesVerifiedAddress(t *testing.T) {
 	stale, staleReplies := endpoint()
 	moved, movedReplies := endpoint()
 	sender := NewGRPCTransport([]Peer{{NodeID: 2, ID: "n2", Address: stale}})
-	sender.dynamoReceiptGroup = group
+	sender.protocol = groupProtocol{group: group, required: raftbootstrap.RequiredFeatures{DynamoReceipts: true}}
 	t.Cleanup(func() { require.NoError(t, sender.Close()) })
 	var reply raftpb.Message
 	require.NoError(t, proto.Unmarshal(peerDecoderWire(t, raftpb.MsgVoteResp, 1, 2), &reply))
@@ -92,7 +94,9 @@ func TestDynamoReceiptSnapshotHeaders(t *testing.T) {
 	msg.Snapshot.Data = []byte("payload")
 
 	for _, group := range []uint64{0, 7} {
-		tx := &GRPCTransport{dynamoReceiptGroup: group}
+		tx := &GRPCTransport{}
+		tx.protocol.group = group
+		tx.protocol.required.DynamoReceipts = group != 0
 		want := receiptWireTest(group, raw)
 
 		streamed, err := tx.snapshotMessageHeader(msg)
@@ -113,7 +117,8 @@ func TestDynamoReceiptTransportPrejoinSnapshot(t *testing.T) {
 	for _, routes := range []bool{false, true} {
 		for _, group := range []uint64{0, 7, 8} {
 			receiver := NewGRPCTransport(nil)
-			receiver.dynamoReceiptGroup = 7
+			receiver.protocol.group = 7
+			receiver.protocol.required.DynamoReceipts = true
 			receiver.setSnapshotRoutesRequired(routes)
 			preflights := 0
 			receiver.SetSnapshotPreflight(func(_ context.Context, _ raftpb.Message) error {
@@ -160,6 +165,74 @@ func TestDynamoReceiptPeerSessionDecoder(t *testing.T) {
 	}
 }
 
+func TestTxnOwnerPeerSessionRouting(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []raftpb.MessageType{raftpb.MsgApp, raftpb.MsgSnap} {
+		original := peerDecoderWire(t, kind, 1, 2)
+		for _, version := range []byte{1, 2, 3} {
+			wire := receiptWireTest(7, original)
+			wire[5] = version
+			snapshot := kind == raftpb.MsgSnap
+			m, err := peerRouteHeader(7, wire, snapshot)
+			require.NoError(t, err)
+			require.Equal(t, kind, m.GetType())
+			_, err = peerRouteHeader(8, wire, snapshot)
+			require.Error(t, err)
+			_, err = peerRouteHeader(7, receiptWireTest(7, wire), snapshot)
+			require.Error(t, err)
+			wire[5] = 4
+			_, err = peerRouteHeader(7, wire, snapshot)
+			require.Error(t, err)
+		}
+	}
+}
+
+func TestTxnOwnerWireRequiresExactGroupAndMode(t *testing.T) {
+	t.Parallel()
+	mk := func(mode byte, group uint64) groupProtocol {
+		wire := groupProtocol{group: group}
+		wire.required.DynamoReceipts = mode&1 != 0
+		wire.required.TxnOwners = mode&2 != 0
+		return wire
+	}
+	for sender := byte(0); sender <= 3; sender++ {
+		src := mk(sender, 7)
+		for _, kind := range []raftpb.MessageType{raftpb.MsgApp, raftpb.MsgSnap, raftpb.MsgVote} {
+			raw := peerDecoderWire(t, kind, 1, 2)
+			var msg raftpb.Message
+			require.NoError(t, proto.Unmarshal(raw, &msg))
+			packet, err := marshalRaftMessage(src, &msg)
+			require.NoError(t, err)
+			if sender == 0 {
+				require.Equal(t, raw, packet)
+			} else {
+				want := receiptWireTest(7, raw)
+				want[5] = sender
+				require.Equal(t, want, packet)
+				require.Error(t, proto.Unmarshal(packet, new(raftpb.Message)))
+			}
+			if kind == raftpb.MsgSnap {
+				tx := &GRPCTransport{protocol: src}
+				msg.Snapshot.Data = []byte("payload")
+				header, err := tx.snapshotMessageHeader(msg)
+				require.NoError(t, err)
+				require.Equal(t, packet, header)
+			}
+			for target := byte(0); target <= 3; target++ {
+				for _, group := range []uint64{7, 8} {
+					rx := &GRPCTransport{protocol: mk(target, group)}
+					err = rx.decodeRaftMessage(packet, new(raftpb.Message))
+					if sender == target && (group == 7 || target == 0) {
+						require.NoError(t, err)
+					} else {
+						require.Error(t, err)
+					}
+				}
+			}
+		}
+	}
+}
+
 type activatedPipelineReceiptFSM struct {
 	testStateMachine
 	rejection error
@@ -178,7 +251,7 @@ func TestDynamoReceiptPipelineStartupRequiresMatchingWire(t *testing.T) {
 		rejection := errors.New("active item receipts require matching transport")
 		e.fsm = &activatedPipelineReceiptFSM{rejection: rejection}
 		e.groupID = 7
-		e.dynamoReceiptGroup = group
+		e.protocol = groupProtocol{group: group, required: raftbootstrap.RequiredFeatures{DynamoReceipts: group != 0}}
 		require.NoError(t, e.queuePipelineStartup(false))
 		require.Len(t, e.storagePipeline.applyDeferred, 1)
 		task := e.storagePipeline.applyDeferred[0]

@@ -355,11 +355,26 @@ func forwardStatusForReceiver(req *pb.ForwardRequest, err error, commitAttempt b
 func forwardCommitStatus(reqs []*pb.Request, err error) error {
 	phase, ok := kv.ForwardFailurePhaseForRequests(reqs)
 	if ok {
+		if reason, decision := ownerPrepareForwardVerdict(reqs, err); decision != pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_UNSPECIFIED {
+			return &forwardWireFailure{wire: kv.ForwardDecisionStatus(phase, reason, decision), cause: err}
+		}
 		if reason, definitive := indexedForwardRejection(reqs, phase, err); definitive {
 			return &forwardWireFailure{wire: kv.ForwardDecisionStatus(phase, reason, pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_DEFINITIVELY_ABORTED), cause: err}
 		}
 	}
 	return forwardUnknownStatus(reqs, err)
+}
+
+func ownerPrepareForwardVerdict(reqs []*pb.Request, err error) (pb.ForwardFailureReason, pb.ForwardDecisionClass) {
+	owned, primary := kv.ForwardOwnerPrepare(reqs)
+	switch {
+	case owned && kv.IsOwnerPrepareNotSubmitted(err):
+		return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_FENCE, pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_REJECTED_BEFORE_SUBMISSION
+	case primary && kv.IsIndexedForeignPrimaryOwnerConflict(err):
+		return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CONFLICT, pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_DEFINITIVELY_ABORTED
+	default:
+		return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_UNSPECIFIED, pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_UNSPECIFIED
+	}
 }
 
 func forwardApplyRejectionReason(reqs []*pb.Request, err error) pb.ForwardFailureReason {

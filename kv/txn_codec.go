@@ -7,6 +7,7 @@ import (
 	"math"
 	"strconv"
 
+	"github.com/bootjp/elastickv/internal/txnrecord"
 	"github.com/cockroachdb/errors"
 )
 
@@ -66,9 +67,16 @@ type TxnMeta struct {
 	// PrepareCommitTS binds a PREPARE to its chosen commit timestamp. V3 is
 	// emitted only after all replicas support durable prepare evidence.
 	PrepareCommitTS uint64
+	// Owner binds all phases of a V6 cross-shard transaction. Only
+	// PREPARE includes the ordered participant manifest.
+	Owner         txnrecord.Owner
+	OwnerManifest []byte
 }
 
 func EncodeTxnMeta(m TxnMeta) []byte {
+	if m.Owner != (txnOwner{}) || len(m.OwnerManifest) != 0 {
+		return encodeOwnerMeta(m)
+	}
 	if m.DynamoItemReceipt {
 		if !validDynamoItemMeta(m) {
 			return nil
@@ -158,15 +166,21 @@ func DecodeTxnMeta(b []byte) (TxnMeta, error) {
 	case txnMetaVersionV4:
 		return decodeTxnMetaV4(b)
 	case txnMetaVersionV5:
-		m, err := decodeTxnMetaV4(b)
-		if err != nil || !validDynamoItemMeta(m) {
-			return TxnMeta{}, errors.Join(ErrTxnInvalidMeta, err)
-		}
-		m.DynamoItemReceipt = true
-		return m, nil
+		return decodeTxnMetaV5(b)
+	case txnMetaVersionV6:
+		return decodeOwnerMeta(b)
 	default:
 		return TxnMeta{}, errors.WithStack(errors.Newf("txn meta: unsupported version %d", b[0]))
 	}
+}
+
+func decodeTxnMetaV5(b []byte) (TxnMeta, error) {
+	m, err := decodeTxnMetaV4(b)
+	if err != nil || !validDynamoItemMeta(m) {
+		return TxnMeta{}, errors.Join(ErrTxnInvalidMeta, err)
+	}
+	m.DynamoItemReceipt = true
+	return m, nil
 }
 
 func decodeTxnMetaV3(b []byte) (TxnMeta, error) {
@@ -324,6 +338,7 @@ type txnLock struct {
 	TTLExpireAt  uint64
 	PrimaryKey   []byte
 	IsPrimaryKey bool
+	Owner        txnrecord.Owner
 }
 
 func encodeTxnLock(l txnLock) []byte {
@@ -332,7 +347,11 @@ func encodeTxnLock(l txnLock) []byte {
 	if l.CommitTS != 0 {
 		size += uint64FieldSize
 	}
-	b := make([]byte, size)
+	capacity := size
+	if l.Owner != (txnOwner{}) {
+		capacity += len(l.Owner)
+	}
+	b := make([]byte, size, capacity)
 	b[0] = txnLockVersion
 	binary.BigEndian.PutUint64(b[1:], l.StartTS)
 	binary.BigEndian.PutUint64(b[9:], l.TTLExpireAt)
@@ -350,21 +369,23 @@ func encodeTxnLock(l txnLock) []byte {
 	if flags&txnLockFlagCommitTS != 0 {
 		binary.BigEndian.PutUint64(b[offset:], l.CommitTS)
 	}
-	return b
+	return txnrecord.WithOwner(b, l.Owner)
 }
 
 func decodeTxnLock(b []byte) (txnLock, error) {
 	if len(b) < 1 {
 		return txnLock{}, errors.New("txn lock: empty")
 	}
-	if b[0] != txnLockVersion {
-		return txnLock{}, errors.WithStack(errors.Newf("txn lock: unsupported version %d", b[0]))
+	b, owner, ok := txnrecord.Split(b)
+	if !ok {
+		return txnLock{}, errors.Wrap(ErrTxnInvalidMeta, "txn lock: invalid version or owner")
 	}
 	r := bytes.NewReader(b[1:])
 	lock, flags, err := decodeTxnLockRequired(r)
 	if err != nil {
 		return txnLock{}, err
 	}
+	lock.Owner = owner
 	return decodeTxnLockOptional(lock, flags, r)
 }
 
@@ -481,18 +502,11 @@ func encodeTxnCommitRecord(commitTS uint64) []byte {
 }
 
 func decodeTxnCommitRecord(b []byte) (uint64, error) {
-	if len(b) < 1 {
-		return 0, errors.New("txn commit record: empty")
+	ts, _, ok := txnrecord.Decision(b, true)
+	if !ok {
+		return 0, errors.Wrap(ErrTxnInvalidMeta, "txn commit record: malformed decision")
 	}
-	if b[0] != txnCommitVersion {
-		return 0, errors.WithStack(errors.Newf("txn commit record: unsupported version %d", b[0]))
-	}
-	r := bytes.NewReader(b[1:])
-	var commitTS uint64
-	if err := binary.Read(r, binary.BigEndian, &commitTS); err != nil {
-		return 0, errors.WithStack(err)
-	}
-	return commitTS, nil
+	return ts, nil
 }
 
 func encodeTxnRollbackRecord() []byte {

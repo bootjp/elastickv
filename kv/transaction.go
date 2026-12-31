@@ -259,13 +259,7 @@ func applyClassifiedRequests(ctx context.Context, proposer raftengine.Proposer, 
 	result, err := submitAttemptCompatible(ctx, proposer, reqs, b)
 	if err != nil {
 		recordProposalFailure(observer)
-		if rejectedBeforeProposal(err) {
-			// The etcd engine returns these before appending the entry.
-			return 0, nil, errors.WithStack(err)
-		}
-		// Once Propose has been called, a timeout or leadership change does
-		// not prove that the entry was absent from the replicated log.
-		return 0, nil, &unknownTransactionFailure{cause: err}
+		return 0, nil, classifyProposalFailure(reqs, b, err)
 	}
 	if result == nil {
 		recordProposalFailure(observer)
@@ -273,6 +267,20 @@ func applyClassifiedRequests(ctx context.Context, proposer raftengine.Proposer, 
 	}
 
 	return interpretProposalResult(result, reqs, observer)
+}
+
+func classifyProposalFailure(reqs []*pb.Request, data []byte, err error) error {
+	if raftengine.IsTxnOwnerFrame(data) && errors.Is(err, raftengine.ErrProposalAdmissionRejected) && errors.Is(err, ErrTxnOwnerInactive) {
+		if owned, _ := ForwardOwnerPrepare(reqs); owned {
+			return &ownerPrepareNotSubmitted{cause: ErrTxnOwnerInactive}
+		}
+	}
+	if rejectedBeforeProposal(err) {
+		// The etcd engine returns these before appending the entry.
+		return errors.WithStack(err)
+	}
+	// A timeout or leadership change cannot prove the proposal was absent.
+	return &unknownTransactionFailure{cause: err}
 }
 
 func rejectedBeforeProposal(err error) bool {
@@ -642,6 +650,9 @@ func combineApplyErrors(errs []error) error {
 }
 
 func (t *TransactionManager) Abort(ctx context.Context, reqs []*pb.Request) (*TransactionResponse, error) {
+	if hasTxnOwner(reqs) {
+		return abortOwnedPrimary(ctx, t, reqs)
+	}
 	if HasCASMutation(reqs) {
 		return nil, errors.WithStack(ErrInvalidRequest)
 	}
@@ -683,6 +694,15 @@ func abortRequestFor(req *pb.Request) *pb.Request {
 	if abortTS <= startTS {
 		// Overflow: can't choose an abort timestamp strictly greater than startTS.
 		return nil
+	}
+	if meta.Owner != (txnOwner{}) {
+		if !validOwnerPhase(req, meta) || !ownerContainsPrimary(req, meta.PrimaryKey) {
+			return nil
+		}
+		muts = keyMutations(muts)
+		meta.OwnerManifest = nil
+		meta.PrepareCommitTS = 0
+		meta.LockTTLms = 0
 	}
 	meta.CommitTS = abortTS
 

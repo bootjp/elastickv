@@ -397,8 +397,8 @@ func (b shardGroupBuilder) openDataGroupFSMStore(dir string, group uint64, recov
 	if err != nil {
 		return nil, err
 	}
-	if err := recovery.prepareDynamoReceipts(dir, itemReceiptOption); err != nil {
-		return nil, errors.Wrapf(err, "prepare item receipts for group %d", group)
+	if err := recovery.prepareGroupFormats(dir, itemReceiptOption, os.Getenv(txnOwnersEnv)); err != nil {
+		return nil, errors.Wrapf(err, "prepare transaction formats for group %d", group)
 	}
 	openStore := store.NewPebbleStore
 	if recovery.provision != nil {

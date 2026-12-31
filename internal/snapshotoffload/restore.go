@@ -106,7 +106,7 @@ func RestorePhysicalSnapshot(ctx context.Context, opts RestoreOptions) (*etcdraf
 		Index:                        manifest.SnapshotIndex,
 		Term:                         manifest.SnapshotTerm,
 		Peers:                        opts.Peers,
-		DynamoReceipts:               manifest.DynamoReceipts,
+		RequiredFeatures:             manifest.requiredFeatures(),
 		ExpectedPayloadSHA256:        manifest.Payload.SHA256,
 		ApprovedCatalogPayloadSHA256: opts.ApprovedCatalogPayloadSHA256,
 	})

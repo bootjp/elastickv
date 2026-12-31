@@ -354,7 +354,7 @@ func testLeaderPhysicalResultBounds(t *testing.T, reverse bool) {
 	req.Mutations = append(req.Mutations, &pb.Mutation{Op: pb.Op_PUT, Key: last, Value: []byte("last")})
 	_, err = f.groups[2].Txn.Commit(ctx, []*pb.Request{req})
 	require.NoError(t, err)
-	require.NoError(t, applyTxnResolution(ctx, f.groups[1], pb.Phase_COMMIT, 10, 20, primary, [][]byte{primary}))
+	require.NoError(t, applyTxnResolution(ctx, f.groups[1], pb.Phase_COMMIT, txnDecisionSlot{primary: primary, start: 10}, 20, [][]byte{primary}))
 	activateSnapshotTestCommitFence(t, f, 2)
 	_, err = f.shards.AdvanceReadWatermarkForGroup(ctx, 2, 30)
 	require.NoError(t, err)

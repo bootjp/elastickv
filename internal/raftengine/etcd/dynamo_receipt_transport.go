@@ -10,78 +10,125 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// A zero protobuf field number makes this header undecodable by a legacy
-// Raft peer, including an old executable started on a pre-upgrade disk.
-const receiptWireMagic = "\x00EKVR\x01"
-const receiptWireSize = len(receiptWireMagic) + 8
+// A zero field number makes the prefix invalid legacy protobuf. Each
+// combination has its own version. Requiring both must reject a peer
+// prepared for just one, even on snapshots and membership removal.
+const (
+	featureWireMagic        = "\x00EKVR"
+	receiptWireVersion byte = 1
+	ownerWireVersion   byte = 2
+	wireGroupOffset         = len(featureWireMagic) + 1
+	featureWireSize         = wireGroupOffset + 8
+)
 
-var errReceiptWire = errors.New("incompatible Raft item receipt format or group")
+var errReceiptWire = errors.New("incompatible Raft feature protocol or group")
 
-// RequireDynamoReceipts runs before any listeners are exposed.
-func (o *RaftDirectoryOwnership) RequireDynamoReceipts(dir string, expected *raftbootstrap.Intent) error {
+type groupProtocol struct {
+	group    uint64
+	required raftbootstrap.RequiredFeatures
+}
+
+func (p groupProtocol) version() byte {
+	var v byte
+	if p.required.DynamoReceipts {
+		v |= receiptWireVersion
+	}
+	if p.required.TxnOwners {
+		v |= ownerWireVersion
+	}
+	return v
+}
+
+// RequireFeatures publishes a monotonic upgrade under exclusive directory
+// ownership before any listener is exposed.
+func (o *RaftDirectoryOwnership) RequireFeatures(dir string, expected *raftbootstrap.Intent, add raftbootstrap.RequiredFeatures) error {
 	if o == nil || o.root == nil {
 		return errors.WithStack(ErrOfflineBaseline)
 	}
 	if err := o.verify(dir); err != nil {
 		return err
 	}
-	return errors.WithStack(raftbootstrap.NewStore(dir).RequireDynamoReceipts(expected))
+	return errors.WithStack(raftbootstrap.NewStore(dir).RequireFeatures(expected, add))
 }
 
-func (e *Engine) configureReceiptWire() error {
-	required, err := raftbootstrap.DynamoReceiptFence(e.dataDir)
+func (e *Engine) configureFeatureWire() error {
+	required, err := raftbootstrap.ReadRequiredFeatures(e.dataDir)
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	if required {
-		if e.groupID == 0 {
-			return errReceiptWire
-		}
-		e.dynamoReceiptGroup = e.groupID
+	if required != (raftbootstrap.RequiredFeatures{}) && e.groupID == 0 {
+		return errReceiptWire
 	}
+	e.protocol = groupProtocol{group: e.groupID, required: required}
 	return nil
 }
 
-// Check the replayed state before starting service. Restoring a newer
-// WAL or database beside an old directory marker must not reopen the old wire.
-func validateReceiptRecovery(fsm StateMachine, group uint64, required bool) error {
+// A newer snapshot, WAL or database alongside an old marker must not
+// reopen the previous wire. Both recovery paths run the same checks.
+func validateFeatureRecovery(fsm StateMachine, group uint64, required raftbootstrap.RequiredFeatures) error {
 	if v, ok := fsm.(interface{ ValidateDynamoReceiptRecovery(uint64, bool) error }); ok {
-		return errors.WithStack(v.ValidateDynamoReceiptRecovery(group, required))
+		if err := v.ValidateDynamoReceiptRecovery(group, required.DynamoReceipts); err != nil {
+			return errors.WithStack(err)
+		}
+	}
+	if v, ok := fsm.(interface{ ValidateTxnOwnerRecovery(uint64, bool) error }); ok {
+		return errors.WithStack(v.ValidateTxnOwnerRecovery(group, required.TxnOwners))
+	}
+	if required.TxnOwners {
+		return errReceiptWire
 	}
 	return nil
 }
 
 func (e *Engine) RequiresDynamoItemReceipts() bool {
-	return e != nil && e.dynamoReceiptGroup != 0
+	return e != nil && e.protocol.required.DynamoReceipts
+}
+func (e *Engine) RequiresTxnOwners() bool {
+	return e != nil && e.protocol.required.TxnOwners
 }
 
-func marshalRaftMessage(group uint64, msg *raftpb.Message) ([]byte, error) {
-	if group == 0 {
-		data, err := proto.Marshal(msg)
-		return data, errors.WithStack(err)
+func (p groupProtocol) header(extra int) []byte {
+	version := p.version()
+	if version == 0 {
+		return nil
 	}
-	data := make([]byte, receiptWireSize, receiptWireSize+proto.Size(msg))
-	copy(data, receiptWireMagic)
-	binary.BigEndian.PutUint64(data[len(receiptWireMagic):], group)
-	raw, err := (proto.MarshalOptions{}).MarshalAppend(data, msg)
+	data := make([]byte, featureWireSize, featureWireSize+extra)
+	copy(data, featureWireMagic)
+	data[len(featureWireMagic)] = version
+	binary.BigEndian.PutUint64(data[wireGroupOffset:], p.group)
+	return data
+}
+
+func marshalRaftMessage(p groupProtocol, msg *raftpb.Message) ([]byte, error) {
+	if p.version() == 0 {
+		raw, err := proto.Marshal(msg)
+		return raw, errors.WithStack(err)
+	}
+	raw, err := (proto.MarshalOptions{}).MarshalAppend(p.header(proto.Size(msg)), msg)
 	return raw, errors.WithStack(err)
 }
 
-func unframeReceiptMessage(group uint64, data []byte) ([]byte, error) {
-	if group == 0 {
-		return data, nil
+// Peer-session routing validates the group and a known wire version.
+// The transport additionally enforces exact equality with the disk mode.
+func unframeFeatureMessage(group uint64, data []byte) ([]byte, byte, error) {
+	if len(data) <= featureWireSize || !bytes.HasPrefix(data, []byte(featureWireMagic)) ||
+		group == 0 || binary.BigEndian.Uint64(data[wireGroupOffset:]) != group {
+		return nil, 0, errReceiptWire
 	}
-	if len(data) <= receiptWireSize || !bytes.HasPrefix(data, []byte(receiptWireMagic)) ||
-		binary.BigEndian.Uint64(data[len(receiptWireMagic):]) != group {
-		return nil, errReceiptWire
+	version := data[len(featureWireMagic)]
+	if version == 0 || version & ^(receiptWireVersion|ownerWireVersion) != 0 {
+		return nil, 0, errReceiptWire
 	}
-	return data[receiptWireSize:], nil
+	return data[featureWireSize:], version, nil
 }
 
 func (t *GRPCTransport) decodeRaftMessage(data []byte, msg *raftpb.Message) error {
-	raw, err := unframeReceiptMessage(t.dynamoReceiptGroup, data)
-	if err != nil {
-		return err
+	if required := t.protocol.version(); required != 0 {
+		inner, version, err := unframeFeatureMessage(t.protocol.group, data)
+		if err != nil || version != required {
+			return errReceiptWire
+		}
+		data = inner
 	}
-	return errors.WithStack(proto.Unmarshal(raw, msg))
+	return errors.WithStack(proto.Unmarshal(data, msg))
 }

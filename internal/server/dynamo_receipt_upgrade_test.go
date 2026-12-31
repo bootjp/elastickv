@@ -487,7 +487,8 @@ func testDynamoReceiptPhysicalRestore(t *testing.T, sourceRequired, restoreOptio
 	}}
 	_, err := etcdraftengine.PreparePhysicalSnapshotRestore(etcdraftengine.PhysicalSnapshotRestoreOptions{
 		Context: t.Context(), InputFSMPath: payload, DataDir: source,
-		Index: status.GetCommitIndex(), Term: status.GetTerm(), Peers: peers, DynamoReceipts: sourceRequired,
+		Index: status.GetCommitIndex(), Term: status.GetTerm(), Peers: peers,
+		RequiredFeatures: raftengine.RequiredFeatures{DynamoReceipts: sourceRequired},
 	})
 	require.NoError(t, err)
 	objects, err := snapshotoffload.NewLocalStore(filepath.Join(root, "objects"))
