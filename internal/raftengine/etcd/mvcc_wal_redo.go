@@ -116,8 +116,11 @@ func (j *mvccWALJournal) replayPreparation(ctx context.Context, p mvccWALPrepara
 	if err != nil {
 		return err
 	}
-	if observed.boundary.logical() != p.After || (expected != nil && observed.boundary != *expected) {
+	if !matchesRebuiltWAL(observed.boundary, p, expected) {
 		return errors.New("rebuilt WAL differs from the authenticated preparation")
+	}
+	if err := verifyRebuiltWALWindow(stage, j.current.Boundary, observed.boundary); err != nil {
+		return err
 	}
 	if err := baselineAtomicExchange(walDir, stage); err != nil {
 		return errors.Wrap(err, "publish rebuilt WAL")
@@ -126,6 +129,27 @@ func (j *mvccWALJournal) replayPreparation(ctx context.Context, p mvccWALPrepara
 		return err
 	}
 	return j.confirm(p, observed, entries)
+}
+
+func matchesRebuiltWAL(b mvccWALRecoveryBoundary, p mvccWALPreparation, expected *mvccWALRecoveryBoundary) bool {
+	return b.logical() == p.After && (expected == nil || b == *expected)
+}
+
+// Native open selects the last segment starting at or before the
+// checkpoint. A cut during an ordinary redo must not cause it to skip
+// the pre-existing snapshot marker, even if a full custom scan matches.
+func verifyRebuiltWALWindow(stage string, before, after mvccWALRecoveryBoundary) error {
+	if before.LastSegment == after.LastSegment || before.SnapshotIndex != after.SnapshotIndex {
+		return nil
+	}
+	first, err := checkpointFirstSegment(stage, after.FirstSegment, after.SnapshotIndex)
+	if err != nil {
+		return err
+	}
+	if first > before.LastSegment {
+		return errors.New("rebuilt WAL cut would hide the authenticated snapshot marker")
+	}
+	return nil
 }
 
 // Retire staged WALs only after canonical recovery has authenticated the
@@ -220,7 +244,7 @@ func (j *mvccWALJournal) rebuildWALUpdate(ctx context.Context, stage string, p m
 			if !ok {
 				return nil, errors.New("cannot rebuild WAL v2 without the native writer")
 			}
-			boundary, _, err := committed.writeV2(writer, p, state, update)
+			boundary, _, err := committed.writeV2(writer, p, state, update, nil)
 			return &boundary, err
 		}, err
 	}
@@ -289,6 +313,9 @@ func (journal *mvccWALJournal) startOwnedWAL(cfg OpenConfig) error {
 	if err := journal.checkStartupVersion(); err != nil {
 		return err
 	}
+	if err := journal.checkConvertedWALConfig(cfg); err != nil {
+		return err
+	}
 	ctx := context.Background()
 	journal.certificate.encryption = MVCCRecoveryEncryption{Cipher: cfg.RaftCipher, RaftCutoverIndex: orInertCutover(cfg.RaftCutoverIndex)()}
 	if journal.introduction != nil {
@@ -306,6 +333,19 @@ func (journal *mvccWALJournal) startOwnedWAL(cfg OpenConfig) error {
 	}
 	if journal.experimentalV2 && journal.current.Version == 0 {
 		return journal.transitionV2(ctx)
+	}
+	return nil
+}
+
+func (journal *mvccWALJournal) checkConvertedWALConfig(cfg OpenConfig) error {
+	if journal.allowV2 && (cfg.RaftCipher != nil || cfg.RaftCutoverIndex != nil || cfg.NativeIdentity != nil) {
+		var current mvccWALRecoveryReceipt
+		if err := readMVCCWALJournalRecord(journal.dir, mvccWALCommitFile, &current); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if current.Version == mvccWALV2 {
+			return errors.New("WAL journal v2 does not support protected or encrypted groups")
+		}
 	}
 	return nil
 }

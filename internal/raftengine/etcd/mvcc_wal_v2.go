@@ -141,7 +141,7 @@ func (j *mvccWALJournal) persistV2(ctx context.Context, v *mvccWALV2Projection, 
 	if err := writeMVCCWALJournalRecord(j.dir, mvccWALPrepareFile, p); err != nil {
 		return err
 	}
-	boundary, next, err := j.committed.writeV2(writer, p, v.state, v.entries)
+	boundary, next, err := j.committed.writeV2(writer, p, v.state, v.entries, j.inspection)
 	if err != nil {
 		return err
 	}
@@ -158,6 +158,9 @@ func (j *mvccWALJournal) persistV2(ctx context.Context, v *mvccWALV2Projection, 
 			return err
 		}
 	}
+	if err := j.inspection.failure(); err != nil {
+		return err
+	}
 	if err := j.publishReceipt(p, boundary); err != nil {
 		return err
 	}
@@ -169,14 +172,29 @@ func (j *mvccWALJournal) persistV2(ctx context.Context, v *mvccWALV2Projection, 
 
 func (j *mvccWALJournal) compareV2(ctx context.Context, expected mvccWALRecoveryBoundary) error {
 	started := time.Now()
-	observed, _, err := readJournalWAL(ctx, j.dir, filepath.Join(j.dir, walDirName), expected.FirstSegment, mvccWALV2)
+	walDir := filepath.Join(j.dir, walDirName)
+	err := compareWALV2Boundary(expected, func() (mvccWALRecoveryBoundary, error) {
+		observed, _, err := readJournalWAL(ctx, j.dir, walDir, expected.FirstSegment, mvccWALV2)
+		return observed.boundary, err
+	})
 	if j.observeReadback != nil {
 		j.observeReadback(time.Since(started).Seconds())
+	}
+	return err
+}
+
+func compareWALV2Boundary(expected mvccWALRecoveryBoundary, read func() (mvccWALRecoveryBoundary, error)) error {
+	observed, err := read()
+	var missing *os.PathError
+	if errors.Is(err, os.ErrNotExist) && errors.As(err, &missing) && filepath.Ext(missing.Path) == ".snap" {
+		// Retention may unlink an old snapshot after enumeration. Restart
+		// the independent read once, still requiring the entire selected base.
+		observed, err = read()
 	}
 	if err != nil {
 		return err
 	}
-	if observed.boundary != expected {
+	if observed != expected {
 		return errors.New("WAL v2 writer and independent readback disagree")
 	}
 	return nil
@@ -196,13 +214,17 @@ func (j *mvccWALJournal) checkStartupVersion() error {
 	if err != nil {
 		return errors.Wrap(err, "read authenticated WAL commit")
 	}
-	if disk.Version != 0 && (!j.experimentalV2 || disk.Version != mvccWALV2) {
+	if disk.Version != 0 && (disk.Version != mvccWALV2 || !j.canWriteV2()) {
 		return errors.New("WAL receipt requires an explicitly supported version")
 	}
 	return nil
 }
 
-func (c mvccWALCommittedHash) writeV2(writer mvccWALV2Writer, p mvccWALPreparation, state *raftpb.HardState, entries []*raftpb.Entry) (mvccWALRecoveryBoundary, *mvccWALV2Cursor, error) {
+func (j *mvccWALJournal) canWriteV2() bool {
+	return (j.allowV2 || j.experimentalV2) && mvccWALV2Supported()
+}
+
+func (c mvccWALCommittedHash) writeV2(writer mvccWALV2Writer, p mvccWALPreparation, state *raftpb.HardState, entries []*raftpb.Entry, inspection *walV2Scrubber) (mvccWALRecoveryBoundary, *mvccWALV2Cursor, error) {
 	cursor := c.v2Cursor
 	if cursor == nil {
 		return mvccWALRecoveryBoundary{}, nil, errors.New("missing observed WAL predecessor")
@@ -211,8 +233,32 @@ func (c mvccWALCommittedHash) writeV2(writer mvccWALV2Writer, p mvccWALPreparati
 	if err != nil {
 		return mvccWALRecoveryBoundary{}, nil, err
 	}
+	observer.inspection = inspection
 	if err := writer.SaveObservedFrom(state, entries, cursor.hardState(), c.boundary.Last, observer.observe); err != nil {
 		return mvccWALRecoveryBoundary{}, nil, errors.WithStack(err)
 	}
 	return observer.finish()
+}
+
+// EnableConvertedWAL configures a server-owned provision to accept an
+// explicitly converted receipt. V1 and fresh introductions keep writing v1.
+func (r *MVCCRecovery) EnableConvertedWAL(verifyEverySave, unsupportedScope bool) error {
+	j := r.journal
+	j.allowV2, j.verifyEverySave = true, verifyEverySave
+	if err := j.checkStartupVersion(); err != nil {
+		return err
+	}
+	var current mvccWALRecoveryReceipt
+	err := readMVCCWALJournalRecord(j.dir, mvccWALCommitFile, &current)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || current.Version != mvccWALV2 {
+		return err
+	}
+	if unsupportedScope || j.introduction.provision.Introduced == ([32]byte{}) ||
+		j.certificate.receipt.Protected != (WALIdentity{}) || j.certificate.receipt.Enrollment.Peer != 0 {
+		return errors.New("WAL journal v2 requires an unencrypted group with completed independent provision")
+	}
+	return nil
 }

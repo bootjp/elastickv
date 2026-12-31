@@ -1,0 +1,182 @@
+package etcd
+
+import (
+	"context"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/server/v3/storage/wal"
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestMVCCWALV2PinnedScrubAllowsLaterSaves(t *testing.T) {
+	for _, cut := range []bool{false, true} {
+		name := "append"
+		if cut {
+			name = "cut"
+		}
+		t.Run(name, func(t *testing.T) {
+			journal, storage := openObservedJournal(t)
+			t.Cleanup(func() { require.NoError(t, storage.Close()) })
+			pin, err := pinMVCCWALV2(t.Context(), journal)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, pin.close()) })
+
+			before := pin.receipt
+			if cut {
+				originalSize := wal.SegmentSizeBytes
+				wal.SegmentSizeBytes = before.Boundary.LastRecordEnd
+				t.Cleanup(func() { wal.SegmentSizeBytes = originalSize })
+			}
+			state := &raftpb.HardState{
+				Term: proto.Uint64(before.Boundary.Term + 1), Commit: proto.Uint64(before.Boundary.Commit),
+			}
+			require.NoError(t, storage.Save(state, nil))
+			current := journal.current
+			require.Greater(t, current.Sequence, before.Sequence)
+			require.Equal(t, cut, current.Boundary.LastSegment != before.Boundary.LastSegment)
+			require.NoError(t, pin.scan(t.Context(), math.MaxInt64))
+			require.NoError(t, pin.scanIdleTail(storage))
+			require.False(t, pin.paddingVerified)
+			require.NoError(t, pin.checkLocked(journal))
+			require.Equal(t, current, journal.current)
+		})
+	}
+}
+
+func TestMVCCWALV2PinnedScrubDetectsPayloadAndTailDamage(t *testing.T) {
+	for name, paddingOffset := range map[string]int64{
+		"prefix": 0, "quiescent padding": mvccWALFrameHeader, "third padding block": (128 << 10) + 23,
+	} {
+		dirtyTail := paddingOffset > 0
+		t.Run(name, func(t *testing.T) {
+			journal, storage := openObservedJournal(t)
+			t.Cleanup(func() { require.NoError(t, storage.Close()) })
+			boundary := journal.current.Boundary
+			offset := int64(8)
+			if dirtyTail {
+				offset = boundary.LastRecordEnd + paddingOffset
+			}
+			path := filepath.Join(journal.dir, walDirName, boundary.LastSegment)
+			file, err := os.OpenFile(path, os.O_RDWR, 0)
+			require.NoError(t, err)
+			var data [1]byte
+			_, err = file.ReadAt(data[:], offset)
+			require.NoError(t, err)
+			data[0] ^= 1
+			_, err = file.WriteAt(data[:], offset)
+			require.NoError(t, err)
+			require.NoError(t, file.Close())
+
+			pin, err := pinMVCCWALV2(t.Context(), journal)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, pin.close()) })
+			err = pin.scan(t.Context(), math.MaxInt64)
+			if dirtyTail {
+				require.NoError(t, err)
+				require.ErrorContains(t, pin.scanIdleTail(storage), "nonzero data after WAL end")
+			} else {
+				require.ErrorContains(t, err, "digest differs")
+			}
+		})
+	}
+}
+
+func TestMVCCWALV2PinnedScrubRejectsChangedIdentity(t *testing.T) {
+	journal, storage := openObservedJournal(t)
+	require.NoError(t, storage.Close())
+	pin, err := pinMVCCWALV2(t.Context(), journal)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, pin.close()) })
+	require.NoError(t, pin.scan(t.Context(), math.MaxInt64))
+
+	path := filepath.Join(journal.dir, walDirName, pin.active().name)
+	bytes, err := os.ReadFile(path)
+	require.NoError(t, err)
+	replacement := filepath.Join(t.TempDir(), "replacement.wal")
+	require.NoError(t, os.WriteFile(replacement, bytes, 0o600))
+	require.NoError(t, os.Rename(replacement, path))
+	require.ErrorContains(t, pin.checkLocked(journal), "file identity changed")
+}
+
+func TestMVCCWALV2PinnedScrubRejectsCancellationAndUnpublishedReceipt(t *testing.T) {
+	journal, storage := openObservedJournal(t)
+	t.Cleanup(func() { require.NoError(t, storage.Close()) })
+
+	pin, err := pinMVCCWALV2(t.Context(), journal)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, pin.close()) })
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, pin.scan(ctx, 1), context.Canceled)
+	require.Error(t, pin.checkLocked(journal))
+
+	disk := journal.current
+	disk.Tag[0] ^= 1
+	require.NoError(t, writeMVCCWALJournalRecord(journal.dir, mvccWALCommitFile, disk))
+	_, err = pinMVCCWALV2(t.Context(), journal)
+	require.ErrorContains(t, err, "on-disk WAL receipt differs")
+}
+
+func TestMVCCWALV2PinnedScrubVerifiesSealedPadding(t *testing.T) {
+	journal, storage := openObservedJournal(t)
+	t.Cleanup(func() { require.NoError(t, storage.Close()) })
+	before := journal.current.Boundary
+	originalSize := wal.SegmentSizeBytes
+	wal.SegmentSizeBytes = before.LastRecordEnd
+	t.Cleanup(func() { wal.SegmentSizeBytes = originalSize })
+	state := &raftpb.HardState{
+		Term: proto.Uint64(before.Term + 1), Commit: proto.Uint64(before.Commit),
+	}
+	require.NoError(t, storage.Save(state, nil))
+	require.NotEqual(t, before.LastSegment, journal.current.Boundary.LastSegment)
+
+	path := filepath.Join(journal.dir, walDirName, before.LastSegment)
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, file.Close()) })
+	// A legacy sealed file can retain preallocation beyond its last frame.
+	_, err = file.Write(make([]byte, mvccWALFrameHeader+1))
+	require.NoError(t, err)
+	clean, err := pinMVCCWALV2(t.Context(), journal)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, clean.close()) })
+	require.NoError(t, clean.scan(t.Context(), math.MaxInt64))
+	require.NoError(t, clean.scanIdleTail(storage))
+	require.True(t, clean.paddingVerified)
+	require.NoError(t, clean.checkLocked(journal))
+
+	_, err = file.Write([]byte{1})
+	require.NoError(t, err)
+	dirty, err := pinMVCCWALV2(t.Context(), journal)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, dirty.close()) })
+	require.ErrorContains(t, dirty.scan(t.Context(), math.MaxInt64), "nonzero data after sealed WAL end")
+}
+
+func TestMVCCWALV2PinnedScrubTailLengthMatchesRecovery(t *testing.T) {
+	j, s := openObservedJournal(t)
+	require.NoError(t, s.Close())
+	b := j.current.Boundary
+	file := filepath.Join(j.dir, walDirName, b.LastSegment)
+	for _, n := range []int64{0, 1, 7, 8, 9} {
+		require.NoError(t, os.Truncate(file, b.LastRecordEnd+n))
+		pin, err := pinMVCCWALV2(t.Context(), j)
+		if n == 1 || n == 7 {
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			require.Error(t, j.loadCurrentWAL(t.Context()))
+			continue
+		}
+		require.NoError(t, err)
+		require.NoError(t, pin.scan(t.Context(), math.MaxInt64))
+		require.NoError(t, pin.scanIdleTail(s))
+		require.NoError(t, pin.checkLocked(j))
+		require.NoError(t, pin.close())
+		require.NoError(t, j.loadCurrentWAL(t.Context()))
+	}
+}

@@ -453,6 +453,9 @@ type Engine struct {
 	snapshotRestoring          atomic.Bool
 	statusObservedMonoNs       atomic.Int64
 	readinessFailed            atomic.Bool
+	walV2Fault                 atomic.Pointer[walV2Quarantine]
+	walV2Checking              atomic.Bool
+	walV2Deadline              atomic.Pointer[time.Time]
 	// The Raft owner can publish a leadership change while applying a Ready.
 	// Only the normal refresh boundary may fail the remaining requests.
 	leadershipLossPending bool
@@ -862,6 +865,7 @@ func Open(ctx context.Context, cfg OpenConfig) (*Engine, error) {
 	engine.warnIfLeaseReadDisabled()
 
 	guard.transferred = true
+	engine.startWALV2Scrub()
 	go engine.run()
 
 	return waitForOpen(ctx, engine, len(prepared.peers) == 1)
@@ -1477,7 +1481,7 @@ func (e *Engine) ReadinessState() raftengine.ReadinessState {
 		return raftengine.ReadinessState{Stopped: true}
 	}
 	state := raftengine.ReadinessState{
-		Restoring: e.snapshotRestoring.Load() || e.snapshotTransition.Load() || e.awaitingMVCCLearner.Load() != nil,
+		Restoring: e.walV2AdmissionPaused() || e.snapshotRestoring.Load() || e.snapshotTransition.Load() || e.awaitingMVCCLearner.Load() != nil,
 		Failed:    e.readinessFailed.Load(), Stopped: e.isClosing(),
 	}
 	select {
@@ -1602,11 +1606,8 @@ func (e *Engine) proposeWithTTLInlineCut(ctx context.Context, data []byte, cut *
 }
 
 func (e *Engine) proposeWithTermAndTTLInlineCut(ctx context.Context, term uint64, data []byte, cut *ttlInlineProposalCut) (*raftengine.ProposalResult, error) {
-	if err := contextErr(ctx); err != nil {
+	if err := e.checkWALV2ClientAdmission(ctx); err != nil {
 		return nil, err
-	}
-	if e == nil {
-		return nil, errors.WithStack(errNilEngine)
 	}
 	permit, err := e.reserveProposalPayload(uint64(len(data)))
 	if err != nil {
@@ -1635,13 +1636,16 @@ func (e *Engine) proposeWithTermAndTTLInlineCut(ctx context.Context, term uint64
 		e.cancelPendingProposal(req.id)
 		return nil, errors.WithStack(ctx.Err())
 	case res := <-req.done:
-		return e.nativeProposalResult(req.ctx, res)
+		return e.finishWALV2Proposal(req.ctx, res)
 	}
 }
 
 func (e *Engine) State() raftengine.State {
 	if e == nil {
 		return raftengine.StateUnknown
+	}
+	if e.walV2Fault.Load() != nil {
+		return raftengine.StateShutdown
 	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -1668,6 +1672,9 @@ func (e *Engine) CheckServing(ctx context.Context) error {
 	}
 	if e == nil {
 		return errors.WithStack(errNilEngine)
+	}
+	if err := e.walV2AdmissionError(); err != nil {
+		return err
 	}
 	if e.State() != raftengine.StateLeader {
 		return errors.WithStack(errNotLeader)
@@ -1751,7 +1758,7 @@ func (e *Engine) LastQuorumAck() monoclock.Instant {
 	// sneaks past recordQuorumAck (or a tracker entry that survived a
 	// brief step-down/step-up window) could leak stale liveness into
 	// the caller's fast-path validation.
-	if !e.isLeader.Load() || e.configurationTransition.Load() || e.snapshotTransition.Load() {
+	if e.walV2AdmissionPaused() || e.walV2Fault.Load() != nil || !e.isLeader.Load() || e.configurationTransition.Load() || e.snapshotTransition.Load() {
 		return monoclock.Zero
 	}
 	if ns := e.singleNodeLeaderAckMonoNs.Load(); ns != 0 {
@@ -2103,11 +2110,8 @@ func (e *Engine) submitRead(ctx context.Context, waitApplied bool) (uint64, erro
 }
 
 func (e *Engine) submitReadRequest(ctx context.Context, waitApplied, recovery bool) (uint64, error) {
-	if err := contextErr(ctx); err != nil {
+	if err := e.checkWALV2ClientAdmission(ctx); err != nil {
 		return 0, err
-	}
-	if e == nil {
-		return 0, errors.WithStack(errNilEngine)
 	}
 	req := readRequest{
 		phaseStart:  monoclock.Now(),
@@ -2137,6 +2141,9 @@ func (e *Engine) submitReadRequest(ctx context.Context, waitApplied, recovery bo
 		if err := e.validateNativeResult(ctx); err != nil {
 			return 0, err
 		}
+		if err := e.walV2AdmissionError(); err != nil {
+			return 0, err
+		}
 		return res.index, nil
 	}
 }
@@ -2148,6 +2155,10 @@ func (e *Engine) Status() raftengine.Status {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	status := e.status
+	if e.walV2Fault.Load() != nil {
+		status.State = raftengine.StateShutdown
+		status.PerPeer = nil
+	}
 	status.PerPeer = maps.Clone(status.PerPeer)
 	return status
 }
@@ -2293,6 +2304,9 @@ func (e *Engine) submitAdminEx(ctx context.Context, req adminRequest) (adminResu
 	if e == nil {
 		return adminResult{}, errors.WithStack(errNilEngine)
 	}
+	if err := e.walV2AdmissionError(); err != nil {
+		return adminResult{}, err
+	}
 	req.ctx = ctx
 	req.id = e.nextID()
 	req.done = make(chan adminResult, 1)
@@ -2328,10 +2342,20 @@ func (e *Engine) finishAdminRequest(ctx context.Context, req adminRequest, res a
 			return adminResult{}, err
 		}
 	}
+	if err := e.walV2ResultError(); err != nil {
+		return adminResult{}, err
+	}
 	return res, nil
 }
 
-func (e *Engine) waitForLeadershipTransfer(ctx context.Context, target Peer) error {
+func (e *Engine) waitForLeadershipTransfer(ctx context.Context, target Peer) (err error) {
+	// Once submitted, a transfer can complete remotely even if local
+	// quarantine interrupts polling or leaves a stale leader in Status.
+	defer func() {
+		if fault := e.walV2ResultError(); fault != nil {
+			err = fault
+		}
+	}()
 	if target.NodeID == 0 {
 		return errors.WithStack(errLeadershipTransferTarget)
 	}
@@ -2370,6 +2394,9 @@ func (e *Engine) checkLeadershipTransfer(ctx context.Context, target Peer, sawPe
 		return false, err
 	}
 	status := e.Status()
+	if err := e.walV2QuarantineError(); err != nil {
+		return false, err
+	}
 	if status.State != raftengine.StateLeader {
 		if status.Leader.ID == target.ID {
 			return true, nil
@@ -2679,6 +2706,10 @@ func (e *Engine) postReliableDispatchReport(report dispatchReport) {
 }
 
 func (e *Engine) handleProposal(req proposalRequest) {
+	if err := e.walV2AdmissionError(); err != nil {
+		req.done <- proposalResult{err: err}
+		return
+	}
 	if err := contextErr(req.ctx); err != nil {
 		req.done <- proposalResult{err: err}
 		return
@@ -2760,6 +2791,9 @@ func (e *Engine) handleRead(req readRequest) {
 }
 
 func (e *Engine) checkReadAdmission(recovery bool) error {
+	if err := e.walV2AdmissionError(); err != nil {
+		return err
+	}
 	if !e.readRoleAllowed(recovery) {
 		return errors.WithStack(errNotLeader)
 	}
@@ -2772,6 +2806,10 @@ func (e *Engine) checkReadAdmission(recovery bool) error {
 }
 
 func (e *Engine) handleAdmin(req adminRequest) {
+	if err := e.walV2AdmissionError(); err != nil {
+		req.done <- adminResult{err: err}
+		return
+	}
 	if err := contextErr(req.ctx); err != nil {
 		req.done <- adminResult{err: err}
 		return
@@ -3064,6 +3102,9 @@ func (e *Engine) checkGatedTransferTarget(req adminRequest, target Peer) error {
 }
 
 func (e *Engine) drainReady() error {
+	if err := e.walV2QuarantineError(); err != nil {
+		return err
+	}
 	defer func() { e.snapshotRoutes = nil }()
 	if !e.rawNode.HasReady() {
 		// Contacts and transfer state can change without emitting a Ready.
@@ -3097,6 +3138,9 @@ func (e *Engine) persistAndAdvanceReady(rd etcdraft.Ready) error {
 		return err
 	}
 	if err := e.persistReady(rd); err != nil {
+		return err
+	}
+	if err := e.walV2QuarantineError(); err != nil {
 		return err
 	}
 	e.releaseIgnoredReceivedFSMSnapshotSteps(rd)
@@ -3372,6 +3416,9 @@ func isFollowerResponse(t raftpb.MessageType) bool {
 
 func (e *Engine) sendMessages(messages []raftpb.Message) error {
 	for _, msg := range messages {
+		if err := e.walV2QuarantineError(); err != nil {
+			return err
+		}
 		if e.skipDispatchMessage(msg) {
 			continue
 		}
@@ -5171,6 +5218,10 @@ func (e *Engine) publishShutdown(err error) bool {
 }
 
 func (e *Engine) shutdown() {
+	if err := e.walV2QuarantineError(); err != nil {
+		e.fail(err)
+		return
+	}
 	e.publishShutdown(nil)
 	e.finishShutdown(errors.WithStack(errClosed))
 }
@@ -5178,6 +5229,7 @@ func (e *Engine) shutdown() {
 // finishShutdown joins existing transport/snapshot workers and closes storage.
 // A storage pipeline must drain its own actors before entering this phase.
 func (e *Engine) finishShutdown(err error) {
+	e.stopWALV2Scrub()
 	e.stopDispatchWorkers()
 	e.stopSnapshotWorker()
 	_ = closePersist(e.persist)
@@ -5193,6 +5245,9 @@ func (e *Engine) finishShutdown(err error) {
 }
 
 func (e *Engine) fail(err error) {
+	if fault := e.walV2QuarantineError(); fault != nil {
+		err = fault
+	}
 	// Idempotency guard: fail can be invoked from handleStep, which runs inside
 	// the main run loop and does not return on error. Without this guard a
 	// persistent step error would re-enter fail on every loop iteration,
@@ -5217,11 +5272,16 @@ func (e *Engine) fail(err error) {
 func (e *Engine) failPending(err error) {
 	proposals, reads, configs := e.drainPending()
 	e.failPendingProtectedBatchEvent(err)
-	for _, req := range proposals {
-		req.done <- proposalResult{err: err}
-	}
 	for _, req := range reads {
 		req.done <- readResult{err: err}
+	}
+	// Only pending mutations have reached Raft. A rejected
+	// pre-admission request keeps its original, definitive error.
+	if fault := e.walV2ResultError(); fault != nil {
+		err = errors.Join(err, fault)
+	}
+	for _, req := range proposals {
+		req.done <- proposalResult{err: err}
 	}
 	for _, req := range configs {
 		req.done <- adminResult{err: err}
@@ -5340,12 +5400,18 @@ func (e *Engine) drainPending() ([]proposalRequest, []readRequest, []adminReques
 }
 
 func (e *Engine) currentError() error {
+	if fault := e.walV2QuarantineError(); fault != nil {
+		return fault
+	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.runErr
 }
 
 func (e *Engine) currentErrorOrClosed() error {
+	if fault := e.walV2QuarantineError(); fault != nil {
+		return fault
+	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	if e.runErr != nil {
@@ -5849,6 +5915,9 @@ func (e *Engine) enqueueBlockingStep(ctx context.Context, ch chan raftpb.Message
 }
 
 func (e *Engine) handleTransportMessage(ctx context.Context, msg raftpb.Message) error {
+	if fault := e.walV2QuarantineError(); fault != nil {
+		return fault
+	}
 	if msg.GetType() == raftpb.MsgProp {
 		return errors.WithStack(errPeerProposalForbidden)
 	}
@@ -5863,6 +5932,9 @@ func (e *Engine) handleTransportMessage(ctx context.Context, msg raftpb.Message)
 }
 
 func (e *Engine) preflightTransportSnapshot(ctx context.Context, msg raftpb.Message) error {
+	if fault := e.walV2QuarantineError(); fault != nil {
+		return fault
+	}
 	select {
 	case <-ctx.Done():
 		return errors.WithStack(ctx.Err())
@@ -6110,6 +6182,9 @@ func (e *Engine) handleDispatchRequest(ctx context.Context, req dispatchRequest)
 		}
 	}
 	dispatchErr := e.dispatchTransport(ctx, req)
+	if e.walV2Fault.Load() != nil {
+		return
+	}
 	if req.snapshotContext != nil && req.snapshotContext.Err() != nil {
 		return
 	}
@@ -6590,6 +6665,9 @@ func dispatchErrorCodeOf(err error) string {
 }
 
 func (e *Engine) dispatchTransport(ctx context.Context, req dispatchRequest) error {
+	if err := e.walV2QuarantineError(); err != nil {
+		return err
+	}
 	var replyAddress string
 	if a := e.peerMVCCAuth; a != nil {
 		if req.msg.GetType() == raftpb.MsgPreVoteResp || req.msg.GetType() == raftpb.MsgVoteResp {
@@ -6612,6 +6690,15 @@ func (e *Engine) dispatchTransport(ctx context.Context, req dispatchRequest) err
 		if err != nil {
 			return err
 		}
+	}
+	return e.handoffDispatch(ctx, req, replyAddress)
+}
+
+func (e *Engine) handoffDispatch(ctx context.Context, req dispatchRequest, replyAddress string) error {
+	// Signing a pinned snapshot can outlive admission. Fence the actual
+	// handoff too, without waiting for the Ready owner to stop the lanes.
+	if err := e.walV2QuarantineError(); err != nil {
+		return err
 	}
 	if e.dispatchFn != nil {
 		return e.dispatchFn(ctx, req)

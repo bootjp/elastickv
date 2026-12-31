@@ -56,6 +56,10 @@ func RecoverSelectedSnapshotEncryption(ctx context.Context, dir, provisionDir st
 }
 
 func (j *mvccWALJournal) recoverSnapshotEncryption(ctx context.Context, sidecarPath string, kek encryption.KEKUnwrapper) error {
+	// Sidecar recovery can publish a selected generation before Engine.Open.
+	if err := j.checkStartupVersion(); err != nil {
+		return err
+	}
 	var g mvccSnapshotGeneration
 	if err := readMVCCWALJournalRecord(filepath.Join(j.dir, "fsm.db"), atomicdir.SnapshotGenerationFile, &g); err != nil {
 		return err

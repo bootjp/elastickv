@@ -26,8 +26,7 @@ func (s *nativeRaftStorage) saveMVCCJournalSnapshot(snapshot *raftpb.Snapshot) e
 	// A checkpoint may release the old interval. Verify it before writing
 	// a new marker, including any bytes the new window would no longer cover.
 	if j.current.Version == mvccWALV2 {
-		if err := j.loadCurrentWAL(context.Background()); err != nil {
-			j.pending = true
+		if err := s.verifyBeforeWALChangeLocked(context.Background()); err != nil {
 			return err
 		}
 	}
@@ -39,7 +38,11 @@ func (s *nativeRaftStorage) saveMVCCJournalSnapshot(snapshot *raftpb.Snapshot) e
 	if err != nil {
 		return err
 	}
-	return j.applyPreparation(ctx, p, func() error { return s.writeRaftSnapshotMarker(snapshot) }, s.Storage.Sync)
+	if err := j.applyPreparation(ctx, p, func() error { return s.writeRaftSnapshotMarker(snapshot) }, s.Storage.Sync); err != nil {
+		return err
+	}
+	s.resetScrubLocked()
+	return nil
 }
 
 func mvccCheckpointOffset(before mvccWALRecoveryBoundary, entries []*raftpb.Entry, snapshot *raftpb.Snapshot) (uint64, error) {

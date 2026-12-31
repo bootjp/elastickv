@@ -41,6 +41,7 @@ type nativeRaftStorage struct {
 	logger             *zap.Logger
 	snapDir            string
 	mvccJournal        *mvccWALJournal
+	scrub              *walV2Scrubber
 	verifiedRouteState *walVerifiedRouteState
 }
 
@@ -160,10 +161,10 @@ func (s *nativeRaftStorage) saveLocked(state *raftpb.HardState, entries []*raftp
 	if s.mvccJournal != nil {
 		if s.mvccJournal.current.Version == mvccWALV2 {
 			writer, ok := any(s.w).(mvccWALV2Writer)
-			if !ok || s.w == nil || !s.mvccJournal.experimentalV2 {
+			if !ok || s.w == nil || !s.mvccJournal.canWriteV2() {
 				return errors.New("WAL v2 requires an explicitly enabled native observer")
 			}
-			return s.mvccJournal.saveV2(state, entries, writer)
+			return s.saveInspectedV2(state, entries, writer)
 		}
 		return s.mvccJournal.save(state, entries, s.Storage.Save, s.Storage.Sync)
 	}
@@ -193,10 +194,20 @@ func (s *nativeRaftStorage) Release(snapshot *raftpb.Snapshot) error {
 func (s *nativeRaftStorage) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.Storage == nil {
-		return nil
+	defer s.detachJoinedInspectorLocked()
+	return closePersist(s.Storage)
+}
+
+func (s *nativeRaftStorage) detachJoinedInspectorLocked() {
+	// The factory can reuse the journal for offline redo. Detach only this
+	// storage's joined worker. Its fault remains latched on the old engine.
+	if s.scrub != nil && s.mvccJournal != nil && s.mvccJournal.inspection == s.scrub {
+		select {
+		case <-s.scrub.done:
+			s.mvccJournal.inspection = nil
+		default:
+		}
 	}
-	return errors.WithStack(s.Storage.Close())
 }
 
 type diskState struct {

@@ -341,6 +341,9 @@ func (b shardGroupBuilder) prepareDataGroupMVCC(dir string, group uint64, spec *
 	if err != nil {
 		return result, errors.Wrapf(err, "load MVCC recovery provision for group %d", group)
 	}
+	if err = b.enableDataGroupConvertedWAL(result.provision, spec); err != nil {
+		return result, err
+	}
 	if err = result.prepareProtectedRecovery(auth); err != nil {
 		return result, err
 	}
@@ -348,6 +351,14 @@ func (b shardGroupBuilder) prepareDataGroupMVCC(dir string, group uint64, spec *
 		result.factory = native.WithMVCCRecovery(result.provision)
 	}
 	return result, nil
+}
+
+func (b shardGroupBuilder) enableDataGroupConvertedWAL(provision *etcdraftengine.MVCCRecovery, spec *clusterbootstrap.GroupBootstrapSpec) error {
+	if provision == nil {
+		return nil
+	}
+	unsupported := spec != nil || b.sidecarPath != "" || b.encWiring.Cipher != nil
+	return errors.WithStack(provision.EnableConvertedWAL(walV2VerifyEverySave(), unsupported))
 }
 
 func (r *dataGroupMVCCStartup) prepareProtectedRecovery(auth *etcdraftengine.MVCCPeerAuthentication) error {

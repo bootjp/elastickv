@@ -81,7 +81,7 @@ jobs:
           mkdir -p "$GOCACHE" /tmp/go-tmp
           export GOCACHE GOTMPDIR=/tmp/go-tmp
           go mod download
-          go build -o /tmp/elastickv-bin .
+          bash scripts/walobserver/go.sh build -o /tmp/elastickv-bin .
           go build -o /tmp/elastickv-admin-bin ./cmd/elastickv-admin
           go build -o /tmp/elastickv-raftadmin-bin ./cmd/raftadmin
           go build -o /tmp/jepsen-grpc-client ./cmd/jepsen-grpc-client

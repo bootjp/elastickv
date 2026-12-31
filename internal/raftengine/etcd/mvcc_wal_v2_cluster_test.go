@@ -2,6 +2,10 @@ package etcd
 
 import (
 	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -25,6 +29,14 @@ func TestMVCCWALV2ThreeVoterRestart(t *testing.T) {
 
 func checkObservedVoterRestart(t *testing.T, async bool) {
 	t.Helper()
+	cluster, replicas := openInspectedCluster(t)
+	cluster.reopenWALV2TestStores()
+	cluster.openWALV2TestEngines(replicas, async)
+	checkVoterWritesAndRestart(t, cluster, replicas, async)
+}
+
+func openInspectedCluster(t *testing.T) (*v2MVCCCluster, []mvccWALV2ClusterReplica) {
+	t.Helper()
 	cluster := newV2MVCCCluster(t, 1)
 	cluster.withActivation = true
 	cluster.open(true, store.MVCCActivation{}, [32]byte{})
@@ -43,14 +55,20 @@ func checkObservedVoterRestart(t *testing.T, async bool) {
 		owner, err := AcquireRaftDirectoryOwnership(node.dir)
 		require.NoError(t, err)
 		replicas[i].owner = owner
-		t.Cleanup(func() { require.NoError(t, owner.Close()) })
+		t.Cleanup(func() {
+			if replicas[i].owner != nil {
+				require.NoError(t, replicas[i].owner.Close())
+			}
+		})
 		require.NoError(t, ProvisionMVCCRecovery(t.Context(), node.dir, replicas[i].provision, owner,
 			cluster.groupID, node.peer.NodeID, activation.Lineage, activationEntry, MVCCRecoveryEncryption{}))
 	}
 	t.Cleanup(cluster.close)
+	return cluster, replicas
+}
 
-	cluster.reopenWALV2TestStores()
-	cluster.openWALV2TestEngines(replicas, async)
+func checkVoterWritesAndRestart(t *testing.T, cluster *v2MVCCCluster, replicas []mvccWALV2ClusterReplica, async bool) {
+	t.Helper()
 	first := cluster.requireLeader(0)
 	firstCommit := proposeWALV2TestValue(t, first.engine, 2, "first v2 write")
 	cluster.waitForAllApplied(firstCommit)
@@ -65,7 +83,7 @@ func checkObservedVoterRestart(t *testing.T, async bool) {
 	cluster.openWALV2TestEngines(replicas, async)
 	cluster.requireWALV2TestValue(2, "first v2 write")
 	cluster.requireWALV2TestValue(3, "after leadership transfer")
-	leader = waitForLeaderNode(t, cluster.nodes)
+	leader := waitForLeaderNode(t, cluster.nodes)
 	afterReopen := proposeWALV2TestValue(t, leader.engine, 4, "after reopen")
 	cluster.waitForAllApplied(afterReopen)
 	cluster.requireWALV2TestValue(4, "after reopen")
@@ -74,10 +92,11 @@ func checkObservedVoterRestart(t *testing.T, async bool) {
 }
 
 type mvccWALV2ClusterReplica struct {
-	provision string
-	owner     *RaftDirectoryOwnership
-	journal   *mvccWALJournal
-	readbacks int
+	provision           string
+	owner               *RaftDirectoryOwnership
+	journal             *mvccWALJournal
+	readbacks           int
+	useConvertedStartup bool
 }
 
 func (c *v2MVCCCluster) reopenWALV2TestStores() {
@@ -100,7 +119,13 @@ func (c *v2MVCCCluster) openWALV2TestEngines(replicas []mvccWALV2ClusterReplica,
 				return err
 			}
 			replica.journal = recovery.journal
-			replica.journal.experimentalV2 = true
+			if replica.useConvertedStartup {
+				if err := recovery.EnableConvertedWAL(false, false); err != nil {
+					return err
+				}
+			} else {
+				replica.journal.experimentalV2 = true
+			}
 
 			verify := kv.WithAuthenticatedMVCCStartup(func(_ context.Context, a store.MVCCActivation, commit uint64) ([32]byte, error) {
 				return recovery.VerifyStartup(a.Group, a.Index, a.Term, commit, a.Lineage, a.EntryDigest)
@@ -144,9 +169,20 @@ func proposeWALV2TestValue(t *testing.T, engine *Engine, timestamp uint64, value
 		Mutations: []*pb.Mutation{{Op: pb.Op_PUT, Key: []byte("wal-v2"), Value: []byte(value)}},
 	}}})
 	require.NoError(t, err)
-	result, err := engine.Propose(ctx, payload)
-	require.NoError(t, err)
-	return result.CommitIndex
+	// The async voter can win an election while reservePipelineProposal
+	// still refuses bulk work. Retry only that pre-enqueue refusal.
+	for {
+		result, err := engine.Propose(ctx, payload)
+		if !errors.Is(err, errStorageWorkBackpressure) {
+			require.NoError(t, err)
+			return result.CommitIndex
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("proposal admission did not resume: %v: %v", ctx.Err(), err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 }
 
 func requireWALV2TestCommits(t *testing.T, replicas []mvccWALV2ClusterReplica, minCommit uint64) {
@@ -156,5 +192,72 @@ func requireWALV2TestCommits(t *testing.T, replicas []mvccWALV2ClusterReplica, m
 		require.GreaterOrEqual(t, replica.journal.current.Boundary.Commit, minCommit, "replica %d", i+1)
 		require.Positive(t, replica.journal.current.Sequence, "replica %d", i+1)
 		require.Zero(t, replica.readbacks, "ordinary save invoked readback on replica %d", i+1)
+	}
+}
+
+func TestMVCCWALV2MixedVoterRestart(t *testing.T) {
+	if !mvccWALV2Supported() {
+		t.Skip("requires the native WAL writer -overlay")
+	}
+	cluster, replicas := openInspectedCluster(t)
+	for i := range replicas {
+		replicas[i].useConvertedStartup = true
+	}
+	cluster.reopenWALV2TestStores()
+	cluster.openWALV2TestEngines(replicas, true)
+	cluster.requireLeader(0)
+	cluster.close()
+	requireMixedWALVoterCommits(t, replicas, -1, 1)
+
+	const converted = 1
+	convertMixedWALVoter(t, cluster, replicas, converted)
+	cluster.reopenWALV2TestStores()
+	cluster.openWALV2TestEngines(replicas, true)
+	v1Leader := cluster.requireLeader(0)
+	cluster.waitForAllApplied(proposeWALV2TestValue(t, v1Leader.engine, 2, "v1 leader"))
+	v2Leader := cluster.requireLeader(converted)
+	index := proposeWALV2TestValue(t, v2Leader.engine, 3, "v2 leader")
+	cluster.waitForAllApplied(index)
+	cluster.requireWALV2TestValue(3, "v2 leader")
+	cluster.close()
+	requireMixedWALVoterCommits(t, replicas, converted, index)
+
+	cluster.reopenWALV2TestStores()
+	cluster.openWALV2TestEngines(replicas, true)
+	cluster.requireWALV2TestValue(2, "v1 leader")
+	cluster.requireWALV2TestValue(3, "v2 leader")
+	leader := cluster.requireLeader(2)
+	index = proposeWALV2TestValue(t, leader.engine, 4, "after mixed restart")
+	cluster.waitForAllApplied(index)
+	cluster.requireWALV2TestValue(4, "after mixed restart")
+	cluster.close()
+	requireMixedWALVoterCommits(t, replicas, converted, index)
+}
+
+func convertMixedWALVoter(t *testing.T, cluster *v2MVCCCluster, replicas []mvccWALV2ClusterReplica, index int) {
+	t.Helper()
+	replica, node := &replicas[index], cluster.nodes[index]
+	// The transport fixture opens the engine directly. Add the same marker
+	// that the server installs before opening a native group.
+	require.NoError(t, os.WriteFile(filepath.Join(node.dir, "raft-engine"), []byte("etcd\n"), 0o600))
+	require.NoError(t, replica.owner.Close())
+	replica.owner = nil
+	require.NoError(t, ConvertWALJournal(t.Context(), node.dir, replica.provision,
+		cluster.groupID, node.peer.NodeID, WALJournalUpgrade, func(io.Reader) error { return nil }))
+	owner, err := AcquireRaftDirectoryOwnership(node.dir)
+	require.NoError(t, err)
+	replica.owner = owner
+}
+
+func requireMixedWALVoterCommits(t *testing.T, replicas []mvccWALV2ClusterReplica, converted int, minCommit uint64) {
+	t.Helper()
+	for i, replica := range replicas {
+		version := uint8(0)
+		if i == converted {
+			version = mvccWALV2
+		}
+		require.False(t, replica.journal.experimentalV2)
+		require.Equal(t, version, replica.journal.current.Version, "replica %d", i)
+		require.GreaterOrEqual(t, replica.journal.current.Boundary.Commit, minCommit, "replica %d", i)
 	}
 }

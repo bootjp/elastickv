@@ -35,9 +35,12 @@ func (f *Flags) RecordExplicitFlags(fs *flag.FlagSet) {
 	f.listeners.redisAddress, f.listeners.dynamoAddress = redis, dynamo
 }
 
-// DispatchBootstrapOperator runs an `elastickv bootstrap ...` operator
-// command when args name one. handled is false for a normal server start.
+// DispatchBootstrapOperator handles bootstrap and offline WAL commands
+// before normal server startup.
 func DispatchBootstrapOperator(args []string, w io.Writer) (bool, error) {
+	if len(args) > 0 && args[0] == "wal-journal" {
+		return true, dispatchWALJournalOperator(args[1:], w)
+	}
 	handled, err := clusterbootstrap.DispatchBootstrapOperator(args, w)
 	return handled, errors.WithStack(err)
 }

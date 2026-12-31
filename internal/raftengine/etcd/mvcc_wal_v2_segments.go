@@ -57,14 +57,15 @@ func cloneMVCCWALV2Hash(h hash.Hash) (hash.Hash, error) {
 }
 
 type mvccWALV2Cursor struct {
-	boundary mvccWALRecoveryBoundary
-	sealed   hash.Hash
-	active   hash.Hash
-	segment  string
-	end      int64
-	crc      uint32
-	metadata []byte
-	state    *raftpb.HardState
+	lastWriteBytes uint64
+	boundary       mvccWALRecoveryBoundary
+	sealed         hash.Hash
+	active         hash.Hash
+	segment        string
+	end            int64
+	crc            uint32
+	metadata       []byte
+	state          *raftpb.HardState
 }
 
 func (c *mvccWALV2Cursor) foldActive(h hash.Hash) {
@@ -342,6 +343,8 @@ func (c *mvccWALV2Cursor) verifyHardState(b mvccWALRecoveryBoundary) error {
 }
 
 type mvccWALV2Observer struct {
+	inspection  *walV2Scrubber
+	written     uint64
 	cursor      mvccWALV2Cursor
 	preparation mvccWALPreparation
 	entry       int
@@ -409,6 +412,8 @@ func (o *mvccWALV2Observer) observeFrame(segment string, offset int64, typ int64
 	}
 	_, _ = c.active.Write(frame)
 	c.end += int64(len(frame))
+	o.written += uint64(len(frame))
+	o.inspection.observeBytesLocked(o.written)
 	return nil
 }
 
@@ -547,6 +552,7 @@ func (o *mvccWALV2Observer) finish() (mvccWALRecoveryBoundary, *mvccWALV2Cursor,
 		return mvccWALRecoveryBoundary{}, nil, err
 	}
 	o.cursor.boundary = after
+	o.cursor.lastWriteBytes = o.written
 	o.finished = true
 	return after, &o.cursor, nil
 }

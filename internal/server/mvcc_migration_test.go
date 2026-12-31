@@ -40,7 +40,44 @@ func TestMVCCProvisionedGroupMigratesOnServerStartup(t *testing.T) {
 	}
 }
 
+type provisionedMVCCGroupFixture struct {
+	id, root, dir, provisionDir string
+	group                       noderuntime.GroupSpec
+}
+
 func checkMVCCProvisionedGroupStartup(t *testing.T) {
+	t.Helper()
+	f := seedProvisionedMVCCGroup(t, true)
+	id, root, dir, group := f.id, f.root, f.dir, f.group
+	fsmDir := filepath.Join(dir, "fsm.db")
+	for _, async := range []string{"0", "1"} {
+		t.Setenv("ELASTICKV_MVCC_ASYNC_STORAGE", async)
+		factory, err := newRaftFactory(noderuntime.RaftEngineEtcd, nil)
+		require.NoError(t, err)
+		runtimes, _, err := buildShardGroups(id, root, []noderuntime.GroupSpec{group}, false, false,
+			noderuntime.BootstrapConfig{}, factory, nil, kv.NewHLC(), nil, nil, nil, "", encryptionwiring.WriteWiring{}, nil)
+		require.NoError(t, err)
+		require.Len(t, runtimes, 1)
+		require.FileExists(t, filepath.Join(fsmDir, "ELASTICKV-MVCC-FORMAT"))
+		value, err := runtimes[0].Store.GetAt(t.Context(), []byte("persisted-key"), 55)
+		require.NoError(t, err)
+		require.Equal(t, "persisted-value", string(value))
+		runtimes[0].Close()
+	}
+
+	commit := filepath.Join(dir, "mvcc-wal.commit")
+	recovered := commit + ".preserved"
+	require.NoError(t, os.Rename(commit, recovered))
+	factory, err := newRaftFactory(noderuntime.RaftEngineEtcd, nil)
+	require.NoError(t, err)
+	_, _, err = buildShardGroups(id, root, []noderuntime.GroupSpec{group}, false, false,
+		noderuntime.BootstrapConfig{}, factory, nil, kv.NewHLC(), nil, nil, nil, "", encryptionwiring.WriteWiring{}, nil)
+	require.ErrorContains(t, err, "read authenticated WAL commit")
+	require.NoFileExists(t, commit)
+	require.FileExists(t, recovered)
+}
+
+func seedProvisionedMVCCGroup(t *testing.T, checkHistory bool) provisionedMVCCGroupFixture {
 	t.Helper()
 	// Even at the shortest checkpoint interval, initial provisioning needs
 	// the original activation entry in the WAL.
@@ -48,13 +85,17 @@ func checkMVCCProvisionedGroupStartup(t *testing.T) {
 	root := t.TempDir()
 	provisionDir := t.TempDir()
 	activationDir := t.TempDir()
-	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = listener.Close() })
-	group := noderuntime.GroupSpec{ID: 7, Address: listener.Addr().String()}
+	group := noderuntime.GroupSpec{ID: 7, Address: "127.0.0.1:12345"}
+	var listener net.Listener
+	if checkHistory {
+		var err error
+		listener, err = (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = listener.Close() })
+		group.Address = listener.Addr().String()
+	}
 	const id = "n1"
 	dir := noderuntime.GroupDataDir(root, id, group.ID, false)
-	fsmDir := filepath.Join(dir, "fsm.db")
 	pub, key, err := ed25519.GenerateKey(nil)
 	require.NoError(t, err)
 	member := raftengine.DeriveNodeID(id)
@@ -81,7 +122,9 @@ func checkMVCCProvisionedGroupStartup(t *testing.T) {
 	require.True(t, ok)
 	native, _, authoritative := configuration.NativeConfigurationSnapshot()
 	require.True(t, authoritative)
-	checkNativeCleanupDuringHistoryHold(t, runtime, native.Index)
+	if checkHistory {
+		checkNativeCleanupDuringHistoryHold(t, runtime, native.Index)
+	}
 	cmd := kv.MVCCActivationCommand{Group: group.ID, Lineage: trust.Lineage, Configuration: native}
 	writeArtifact("group-7.request.json", cmd)
 	issued, err := submitMVCCActivation(t.Context(), runtime, runtime.Engine, activationDir, &trust)
@@ -99,7 +142,9 @@ func checkMVCCProvisionedGroupStartup(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, exists)
 	require.NotZero(t, activation.Index)
-	checkMVCCHistoryRoundTrip(t, runtime, listener)
+	if checkHistory {
+		checkMVCCHistoryRoundTrip(t, runtime, listener)
+	}
 	require.Less(t, runtime.Engine.Status().LastSnapshotIndex, activation.Index)
 	require.NoError(t, runtime.Store.PutAt(t.Context(), []byte("persisted-key"), []byte("persisted-value"), 55, 0))
 	runtime.Close()
@@ -111,31 +156,7 @@ func checkMVCCProvisionedGroupStartup(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, output.Bytes())
 	t.Setenv(mvccRecoveryProvisionDirEnv, provisionDir)
-	for _, async := range []string{"0", "1"} {
-		t.Setenv("ELASTICKV_MVCC_ASYNC_STORAGE", async)
-		factory, err := newRaftFactory(noderuntime.RaftEngineEtcd, nil)
-		require.NoError(t, err)
-		runtimes, _, err := buildShardGroups(id, root, []noderuntime.GroupSpec{group}, false, false,
-			noderuntime.BootstrapConfig{}, factory, nil, kv.NewHLC(), nil, nil, nil, "", encryptionwiring.WriteWiring{}, nil)
-		require.NoError(t, err)
-		require.Len(t, runtimes, 1)
-		require.FileExists(t, filepath.Join(fsmDir, "ELASTICKV-MVCC-FORMAT"))
-		value, err := runtimes[0].Store.GetAt(t.Context(), []byte("persisted-key"), 55)
-		require.NoError(t, err)
-		require.Equal(t, "persisted-value", string(value))
-		runtimes[0].Close()
-	}
-
-	commit := filepath.Join(dir, "mvcc-wal.commit")
-	recovered := commit + ".preserved"
-	require.NoError(t, os.Rename(commit, recovered))
-	factory, err = newRaftFactory(noderuntime.RaftEngineEtcd, nil)
-	require.NoError(t, err)
-	_, _, err = buildShardGroups(id, root, []noderuntime.GroupSpec{group}, false, false,
-		noderuntime.BootstrapConfig{}, factory, nil, kv.NewHLC(), nil, nil, nil, "", encryptionwiring.WriteWiring{}, nil)
-	require.ErrorContains(t, err, "read authenticated WAL commit")
-	require.NoFileExists(t, commit)
-	require.FileExists(t, recovered)
+	return provisionedMVCCGroupFixture{id, root, dir, provisionDir, group}
 }
 
 func checkNativeCleanupDuringHistoryHold(t *testing.T, runtime *clusterbootstrap.GroupRuntime, configuration uint64) {

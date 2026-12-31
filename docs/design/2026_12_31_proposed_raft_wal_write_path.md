@@ -199,7 +199,14 @@ Compare against the pinned receipt even if the head advanced. A mismatch
 in the active generation latches failure, stops new admissions, invalidates
 read authority and quarantines the replica. Set a maximum uninspected age
 and byte budget before rollout. On overrun stop new admissions and perform
-an exclusive check rather than letting inspection fall behind indefinitely.
+an exclusive check. Separate the byte limit from the full inspection deadline.
+At the byte limit, resume a verified physical digest from the last checked
+record end. Read all subsequent frames and check padding across segment
+cuts. Compare the result to the current authenticated receipt before
+clearing the byte debt. A write may overshoot the limit by one batch.
+A suffix check cannot discover later damage to an older prefix. It must
+never advance the full inspection deadline or qualify a replica for rollout.
+At the age limit, verify the full interval even under continuous writes.
 
 Assume reliable sync and directory ordering, exclusive writer ownership,
 correctly authorized Raft updates and independently protected keys. Existing

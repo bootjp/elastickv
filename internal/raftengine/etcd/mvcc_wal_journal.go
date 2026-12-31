@@ -41,11 +41,13 @@ type mvccWALPreparation struct {
 }
 
 type mvccWALJournal struct {
-	// Only selected by the isolated WAL experiment. Never infer a format
-	// change from async storage, a new binary, or the MVCC key version.
+	// experimentalV2 requests automatic conversion in laboratory fixtures.
+	// allowV2 accepts only an explicitly converted journal at startup.
 	experimentalV2  bool
+	allowV2         bool
 	verifyEverySave bool
 	observeReadback func(float64)
+	inspection      *walV2Scrubber
 	dir             string
 	certificate     mvccStartupCertificate
 	current         mvccWALRecoveryReceipt
@@ -308,10 +310,13 @@ func (j *mvccWALJournal) publishReceipt(p mvccWALPreparation, observed mvccWALRe
 	if err != nil {
 		return err
 	}
-	if err := writeMVCCWALJournalRecord(j.dir, mvccWALCommitFile, next); err != nil {
+	if err := j.inspection.writeRecord(j.dir, mvccWALCommitFile, next); err != nil {
 		return err
 	}
-	if err := removeMVCCWALPreparation(j.dir); err != nil {
+	if err := j.inspection.removePreparation(j.dir); err != nil {
+		return err
+	}
+	if err := j.inspection.failure(); err != nil {
 		return err
 	}
 	j.current = next
@@ -345,17 +350,31 @@ func authorizeMVCCApply(persist etcdstorage.Storage, applied uint64, entries []*
 			return errors.New("Raft apply differs from the next authenticated WAL entry")
 		}
 	}
-	return nil
+	return j.inspection.failure()
 }
 
 func removeMVCCWALPreparation(dir string) error {
-	if err := atomicdir.Remove(filepath.Join(dir, mvccWALPrepareFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	return (*walV2Scrubber)(nil).removePreparation(dir)
+}
+
+func (w *walV2Scrubber) removePreparation(dir string) error {
+	if err := w.mutateDirectory(func() error {
+		err := atomicdir.Remove(filepath.Join(dir, mvccWALPrepareFile))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return errors.WithStack(err)
+	}); err != nil {
 		return errors.WithStack(err)
 	}
 	return syncDir(dir)
 }
 
 func writeMVCCWALJournalRecord(dir, name string, record any) error {
+	return (*walV2Scrubber)(nil).writeRecord(dir, name, record)
+}
+
+func (w *walV2Scrubber) writeRecord(dir, name string, record any) error {
 	raw, err := json.Marshal(record)
 	if err != nil {
 		return errors.WithStack(err)
@@ -363,7 +382,10 @@ func writeMVCCWALJournalRecord(dir, name string, record any) error {
 	if len(raw) > maxMVCCWALJournalBytes {
 		return errors.New("WAL recovery record exceeds size limit")
 	}
-	return writeAndSyncFile(filepath.Join(dir, name), raw)
+	return replaceGuardedFile(filepath.Join(dir, name), func(dst io.Writer) error {
+		_, err := dst.Write(raw)
+		return errors.WithStack(err)
+	}, w.mutateDirectory)
 }
 
 func readMVCCWALJournalRecord(dir, name string, record any) (err error) {
