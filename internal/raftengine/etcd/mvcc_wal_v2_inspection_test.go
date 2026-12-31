@@ -258,7 +258,7 @@ func TestMVCCWALV2InspectionSuffixAcrossCut(t *testing.T) {
 	w := installManualWALV2Inspection(t, j, s, policy, failed)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	require.NoError(t, s.beginTestScanAndAppend(t, w))
+	require.NoError(t, s.beginTestScanAndAppend(t, w, "concurrent append"))
 	require.NoError(t, s.finishScanLocked(false))
 	require.Positive(t, w.debt)
 	b := j.current.Boundary
@@ -439,7 +439,7 @@ func TestMVCCWALV2InspectionMovingHeadChecksPaddingWithoutCreditingAppends(t *te
 	defer s.mu.Unlock()
 	start := w.lastVerified
 	before := j.current.Boundary
-	require.NoError(t, s.beginTestScanAndAppend(t, w))
+	require.NoError(t, s.beginTestScanAndAppend(t, w, "concurrent append"))
 	pinnedAt := w.active.started
 	require.True(t, pinnedAt.After(start))
 	require.NoError(t, s.finishScanLocked(false))
@@ -465,35 +465,46 @@ func TestMVCCWALV2InspectionMovingHeadChecksPaddingWithoutCreditingAppends(t *te
 }
 
 func TestMVCCWALV2InspectionLateMovingHeadCannotClearDeadline(t *testing.T) {
-	for _, damaged := range []bool{false, true} {
-		name := "intact"
-		if damaged {
-			name = "damaged append"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		damaged, reported bool
+	}{
+		{name: "intact"},
+		{name: "damaged append", damaged: true},
+		{name: "damaged append after first report", damaged: true, reported: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			j, s := openObservedJournal(t)
 			failed := make(chan error, 1)
 			e := &Engine{}
 			policy := walV2InspectionPolicy{maxAge: time.Minute, rate: 32 << 20, maxBytes: 32 << 20, deadline: &e.walV2Deadline}
 			w := installManualWALV2Inspection(t, j, s, policy, failed)
 			w.checking = e.walV2Checking.Store
+			var first *walV2CompletedInspection
 			s.mu.Lock()
 			func() {
 				defer s.mu.Unlock()
-				require.NoError(t, s.beginTestScanAndAppend(t, w))
+				if tc.reported {
+					require.NoError(t, s.beginTestScanAndAppend(t, w, "initial append"))
+					require.NoError(t, s.finishScanLocked(false))
+					first = w.takeFirstScanLocked()
+					require.NotNil(t, first)
+					require.Equal(t, "background", first.mode)
+				}
+				require.NoError(t, s.beginTestScanAndAppend(t, w, "concurrent append"))
 				require.True(t, w.active.pin.paddingVerified)
 				require.Less(t, w.active.afterPin, policy.maxBytes)
-				if damaged {
+				if tc.damaged {
 					damageV2Entry(t, j, "concurrent append")
 				}
 				w.recordVerified(time.Now().Add(-policy.maxAge))
 				require.True(t, e.walV2AdmissionPaused())
 			}()
-			if damaged {
+			if tc.damaged {
 				require.False(t, s.inspectOnce(t.Context(), w, false))
 				require.True(t, j.pending)
 				require.True(t, e.walV2AdmissionPaused())
-				require.Nil(t, w.firstScan)
+				require.Same(t, first, w.firstScan)
 				require.Len(t, failed, 1)
 				return
 			}
@@ -518,7 +529,7 @@ func TestMVCCWALV2InspectionDoesNotCreditNewPadding(t *testing.T) {
 	defer s.mu.Unlock()
 	previousVerification := w.lastVerified
 	previousDeadline := *e.walV2Deadline.Load()
-	require.NoError(t, s.beginTestScanAndAppend(t, w))
+	require.NoError(t, s.beginTestScanAndAppend(t, w, "concurrent append"))
 	job := w.active
 	require.True(t, job.pin.paddingVerified)
 	require.Positive(t, job.afterPin)
@@ -545,7 +556,7 @@ func TestMVCCWALV2InspectionCreditsAnAppendAtEOF(t *testing.T) {
 	before := j.current
 	path := filepath.Join(j.dir, walDirName, before.Boundary.LastSegment)
 	require.NoError(t, os.Truncate(path, before.Boundary.LastRecordEnd))
-	require.NoError(t, s.beginTestScanAndAppend(t, w))
+	require.NoError(t, s.beginTestScanAndAppend(t, w, "concurrent append"))
 	job := w.active
 	after := j.current.Boundary
 	require.Equal(t, before.Boundary.LastSegment, after.LastSegment)
@@ -572,7 +583,7 @@ func TestMVCCWALV2InspectionRechecksReceiptBeforeCredit(t *testing.T) {
 	w := installManualWALV2Inspection(t, j, s, policy, failed)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	require.NoError(t, s.beginTestScanAndAppend(t, w))
+	require.NoError(t, s.beginTestScanAndAppend(t, w, "concurrent append"))
 	tampered := j.current
 	tampered.Tag[0] ^= 1
 	require.NoError(t, writeMVCCWALJournalRecord(j.dir, mvccWALCommitFile, tampered))
@@ -598,12 +609,12 @@ func installManualWALV2Inspection(t *testing.T, j *mvccWALJournal, s *nativeRaft
 	return w
 }
 
-func (s *nativeRaftStorage) beginTestScanAndAppend(t *testing.T, w *walV2Scrubber) error {
+func (s *nativeRaftStorage) beginTestScanAndAppend(t *testing.T, w *walV2Scrubber, value string) error {
 	t.Helper()
 	require.True(t, s.beginScanLocked(t.Context(), w))
 	job := w.active
 	b := s.mvccJournal.current.Boundary
-	require.NoError(t, s.saveLocked(nil, []*raftpb.Entry{testMVCCWALEntry(b.Last+1, b.Term, "concurrent append")}))
+	require.NoError(t, s.saveLocked(nil, []*raftpb.Entry{testMVCCWALEntry(b.Last+1, b.Term, value)}))
 	s.mu.Unlock()
 	defer s.mu.Lock()
 	select {
@@ -777,7 +788,7 @@ func TestMVCCWALV2InspectionCancellationAtCompletion(t *testing.T) {
 	w := installManualWALV2Inspection(t, j, s, policy, failed)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	require.NoError(t, s.beginTestScanAndAppend(t, w))
+	require.NoError(t, s.beginTestScanAndAppend(t, w, "concurrent append"))
 	prefix, debt, start := w.bytePrefix, w.debt, w.lastVerified
 	job := w.active
 	// The worker passed its shutdown check. Close cancels the scan
