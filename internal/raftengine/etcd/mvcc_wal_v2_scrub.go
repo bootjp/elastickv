@@ -275,7 +275,9 @@ func (s *nativeRaftStorage) finishScanLocked(abort bool) error {
 }
 
 func (w *walV2Scrubber) creditScanLocked(job *walV2Scan) {
-	if !job.pin.paddingVerified {
+	// After expiry, admission can already be closed. A late pin only verifies
+	// its old receipt, so leave the deadline in place for an exclusive check.
+	if !job.pin.paddingVerified || time.Since(w.lastVerified) >= w.policy.maxAge {
 		return
 	}
 	w.recordVerified(job.started)

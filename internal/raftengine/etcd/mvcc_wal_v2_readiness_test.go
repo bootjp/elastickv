@@ -26,14 +26,12 @@ func TestMVCCWALV2ReadinessUnderContinuousAppend(t *testing.T) {
 	leader := cluster.requireLeader(0).engine
 	cluster.waitForAllApplied(proposeWALV2TestValue(t, leader, 2, "before readiness sampling"))
 
-	servers := make([]*httptest.Server, len(cluster.nodes))
-	storages := make([]*nativeRaftStorage, len(cluster.nodes))
+	voters := make([]*walV2ReadinessVoter, len(cluster.nodes))
 	for i, node := range cluster.nodes {
 		engine := node.engine
 		native, ok := nativeStorageFor(engine.persist)
 		require.True(t, ok)
 		require.NotNil(t, native.scrub)
-		storages[i] = native
 		probe := runtimehealth.New(node.peer.ID)
 		probe.SetSources([]runtimehealth.Source{{GroupID: cluster.groupID, Engine: func() runtimehealth.Engine { return engine }}})
 		probe.MarkServing()
@@ -41,44 +39,62 @@ func TestMVCCWALV2ReadinessUnderContinuousAppend(t *testing.T) {
 		server := httptest.NewServer(probe.Handler())
 		server.Client().Timeout = 2 * time.Second
 		t.Cleanup(server.Close)
-		servers[i] = server
+		voter := &walV2ReadinessVoter{server: server, storage: native}
+		voters[i] = voter
+		native.mu.Lock()
+		checking := native.scrub.checking
+		native.scrub.checking = func(paused bool) {
+			if paused {
+				voter.pauses++
+			}
+			checking(paused)
+		}
+		native.mu.Unlock()
 		require.Eventually(t, func() bool {
 			return probe.Current(t.Context()).Ready
 		}, 5*time.Second, 20*time.Millisecond)
 	}
 
-	window := storages[0].scrub.policy.maxAge + 5*time.Second
-	runWALV2ReadinessWindow(t, leader, servers, storages, window, 3, true)
+	window := voters[0].storage.scrub.policy.maxAge + 5*time.Second
+	runWALV2ReadinessWindow(t, leader, voters, window, 3, true)
 	follower := cluster.nodes[2]
 	require.Equal(t, raftengine.StateFollower, follower.engine.State())
 	follower.server.Stop()
 	require.NoError(t, follower.engine.Close())
 	follower.adminEngine.Store(nil)
 	follower.engine = nil
-	runWALV2ReadinessWindow(t, leader, servers[:2], storages[:2], window, 10000, false)
+	runWALV2ReadinessWindow(t, leader, voters[:2], window, 10000, false)
 }
 
-func runWALV2ReadinessWindow(t *testing.T, leader *Engine, servers []*httptest.Server, storages []*nativeRaftStorage, window time.Duration, firstTS uint64, stallFollower bool) {
+type walV2ReadinessVoter struct {
+	server  *httptest.Server
+	storage *nativeRaftStorage
+	pauses  int // protected by storage.mu
+}
+
+func runWALV2ReadinessWindow(t *testing.T, leader *Engine, voters []*walV2ReadinessVoter, window time.Duration, firstTS uint64, stallFollower bool) {
 	t.Helper()
-	before := make([]time.Time, len(storages))
-	for i, s := range storages {
+	before := make([]time.Time, len(voters))
+	pauses := make([]int, len(voters))
+	for i, voter := range voters {
+		s := voter.storage
 		s.mu.Lock()
-		before[i] = s.scrub.lastVerified
+		before[i], pauses[i] = s.scrub.lastVerified, voter.pauses
 		s.mu.Unlock()
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), window)
 	defer cancel()
 	stall := make(chan bool, 1)
 	if stallFollower {
-		go func() { stall <- holdWALV2FollowerThroughDeadline(ctx, storages[1], before[1]) }()
+		go func() { stall <- holdWALV2FollowerThroughDeadline(ctx, voters[1].storage, before[1]) }()
 	}
 	writes := make(chan walV2ReadinessWrites, 1)
 	go func() { writes <- driveWALV2ReadinessWrites(ctx, leader, firstTS) }()
 
 	check := time.NewTicker(100 * time.Millisecond)
 	defer check.Stop()
-	samples := make([]int, len(servers))
-	failures := make([]int, len(servers))
+	samples := make([]int, len(voters))
+	failures := make([]int, len(voters))
 	var lastFailure string
 sampling:
 	for {
@@ -86,7 +102,8 @@ sampling:
 		case <-ctx.Done():
 			break sampling
 		case <-check.C:
-			for i, server := range servers {
+			for i, voter := range voters {
+				server := voter.server
 				response, err := server.Client().Get(server.URL + "/readyz")
 				require.NoError(t, err)
 				body, err := io.ReadAll(response.Body)
@@ -106,16 +123,19 @@ sampling:
 	}
 	longestGap := max(result.longestGap, time.Since(result.lastCommit))
 	t.Logf("%d live voters, %s, /readyz samples %v, failed %v, %d committed writes, %d rejected writes, longest commit gap %s",
-		len(servers), window, samples, failures, result.committed, result.rejected, longestGap.Round(time.Millisecond))
-	require.Equal(t, make([]int, len(servers)), failures, "%s", lastFailure)
-	require.Less(t, longestGap, storages[0].scrub.policy.interval, "commits must continue throughout the inspection window")
+		len(voters), window, samples, failures, result.committed, result.rejected, longestGap.Round(time.Millisecond))
+	require.Equal(t, make([]int, len(voters)), failures, "%s", lastFailure)
+	require.Less(t, longestGap, voters[0].storage.scrub.policy.interval, "commits must continue throughout the inspection window")
 	require.Zero(t, result.rejected, "first rejected write: %v", result.firstFailure)
-	for i, s := range storages {
+	for i, voter := range voters {
+		s := voter.storage
 		s.mu.Lock()
 		at, first := s.scrub.lastVerified, s.scrub.firstScan
+		pauseCount := voter.pauses - pauses[i]
 		s.mu.Unlock()
 		require.NotNil(t, first)
 		require.Equal(t, "background", first.mode)
+		require.Zero(t, pauseCount, "voter %d fell back to an admission-pausing verification", i)
 		require.True(t, at.After(before[i]), "voter %d did not advance its verification deadline", i)
 		remaining := time.Until(at.Add(s.scrub.policy.maxAge))
 		require.Positive(t, remaining, "voter %d verification deadline expired", i)

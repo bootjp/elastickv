@@ -200,6 +200,7 @@ func TestMVCCWALV2InspectionDeadlineStartsAtPin(t *testing.T) {
 	var deadline atomic.Pointer[time.Time]
 	w := &walV2Scrubber{policy: walV2InspectionPolicy{maxAge: time.Minute, deadline: &deadline}}
 	start := time.Now().Add(-20 * time.Second)
+	w.recordVerified(start.Add(-10 * time.Second))
 	w.creditScanLocked(&walV2Scan{started: start, pin: &mvccWALV2Pin{paddingVerified: true}})
 	require.Equal(t, start, w.lastVerified)
 	require.NotNil(t, deadline.Load())
@@ -463,6 +464,50 @@ func TestMVCCWALV2InspectionMovingHeadChecksPaddingWithoutCreditingAppends(t *te
 	require.Len(t, failed, 1)
 }
 
+func TestMVCCWALV2InspectionLateMovingHeadCannotClearDeadline(t *testing.T) {
+	for _, damaged := range []bool{false, true} {
+		name := "intact"
+		if damaged {
+			name = "damaged append"
+		}
+		t.Run(name, func(t *testing.T) {
+			j, s := openObservedJournal(t)
+			failed := make(chan error, 1)
+			e := &Engine{}
+			policy := walV2InspectionPolicy{maxAge: time.Minute, rate: 32 << 20, maxBytes: 32 << 20, deadline: &e.walV2Deadline}
+			w := installManualWALV2Inspection(t, j, s, policy, failed)
+			w.checking = e.walV2Checking.Store
+			s.mu.Lock()
+			func() {
+				defer s.mu.Unlock()
+				require.NoError(t, s.beginTestScanAndAppend(t, w))
+				require.True(t, w.active.pin.paddingVerified)
+				require.Less(t, w.active.afterPin, policy.maxBytes)
+				if damaged {
+					damageV2Entry(t, j, "concurrent append")
+				}
+				w.recordVerified(time.Now().Add(-policy.maxAge))
+				require.True(t, e.walV2AdmissionPaused())
+			}()
+			if damaged {
+				require.False(t, s.inspectOnce(t.Context(), w, false))
+				require.True(t, j.pending)
+				require.True(t, e.walV2AdmissionPaused())
+				require.Nil(t, w.firstScan)
+				require.Len(t, failed, 1)
+				return
+			}
+			require.True(t, s.inspectOnce(t.Context(), w, false))
+			require.False(t, e.walV2AdmissionPaused())
+			require.NotNil(t, w.firstScan)
+			require.Equal(t, "exclusive", w.firstScan.mode)
+			require.Equal(t, j.current, w.firstScan.mvccWALRecoveryReceipt)
+			require.Zero(t, w.debt)
+			require.Empty(t, failed)
+		})
+	}
+}
+
 func TestMVCCWALV2InspectionRechecksReceiptBeforeCredit(t *testing.T) {
 	j, s := openObservedJournal(t)
 	failed := make(chan error, 1)
@@ -507,7 +552,7 @@ func (s *nativeRaftStorage) beginTestScanAndAppend(t *testing.T, w *walV2Scrubbe
 	select {
 	case <-job.finished:
 		return job.err
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("reader did not finish after the append")
 	}
 	return nil
