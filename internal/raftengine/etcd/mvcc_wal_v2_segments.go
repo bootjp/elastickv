@@ -343,6 +343,7 @@ func (c *mvccWALV2Cursor) verifyHardState(b mvccWALRecoveryBoundary) error {
 }
 
 type mvccWALV2Observer struct {
+	inspection  *walV2Scrubber
 	written     uint64
 	cursor      mvccWALV2Cursor
 	preparation mvccWALPreparation
@@ -412,6 +413,7 @@ func (o *mvccWALV2Observer) observeFrame(segment string, offset int64, typ int64
 	_, _ = c.active.Write(frame)
 	c.end += int64(len(frame))
 	o.written += uint64(len(frame))
+	o.inspection.observeBytesLocked(o.written)
 	return nil
 }
 

@@ -141,7 +141,7 @@ func (j *mvccWALJournal) persistV2(ctx context.Context, v *mvccWALV2Projection, 
 	if err := writeMVCCWALJournalRecord(j.dir, mvccWALPrepareFile, p); err != nil {
 		return err
 	}
-	boundary, next, err := j.committed.writeV2(writer, p, v.state, v.entries)
+	boundary, next, err := j.committed.writeV2(writer, p, v.state, v.entries, j.inspection)
 	if err != nil {
 		return err
 	}
@@ -209,7 +209,7 @@ func (j *mvccWALJournal) canWriteV2() bool {
 	return (j.allowV2 || j.experimentalV2) && mvccWALV2Supported()
 }
 
-func (c mvccWALCommittedHash) writeV2(writer mvccWALV2Writer, p mvccWALPreparation, state *raftpb.HardState, entries []*raftpb.Entry) (mvccWALRecoveryBoundary, *mvccWALV2Cursor, error) {
+func (c mvccWALCommittedHash) writeV2(writer mvccWALV2Writer, p mvccWALPreparation, state *raftpb.HardState, entries []*raftpb.Entry, inspection *walV2Scrubber) (mvccWALRecoveryBoundary, *mvccWALV2Cursor, error) {
 	cursor := c.v2Cursor
 	if cursor == nil {
 		return mvccWALRecoveryBoundary{}, nil, errors.New("missing observed WAL predecessor")
@@ -218,6 +218,7 @@ func (c mvccWALCommittedHash) writeV2(writer mvccWALV2Writer, p mvccWALPreparati
 	if err != nil {
 		return mvccWALRecoveryBoundary{}, nil, err
 	}
+	observer.inspection = inspection
 	if err := writer.SaveObservedFrom(state, entries, cursor.hardState(), c.boundary.Last, observer.observe); err != nil {
 		return mvccWALRecoveryBoundary{}, nil, errors.WithStack(err)
 	}

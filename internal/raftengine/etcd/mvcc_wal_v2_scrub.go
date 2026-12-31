@@ -52,7 +52,8 @@ type walV2Scrubber struct {
 	fault        atomic.Pointer[walV2Quarantine]
 	replacing    bool
 	lastVerified time.Time
-	firstScan    *mvccWALRecoveryReceipt
+	firstScan    *walV2CompletedInspection
+	paused       bool
 	reported     bool
 	debt         uint64
 }
@@ -92,7 +93,18 @@ func (s *nativeRaftStorage) stopInspection() {
 	}
 }
 
-func (w *walV2Scrubber) takeFirstScanLocked() *mvccWALRecoveryReceipt {
+type walV2CompletedInspection struct {
+	mvccWALRecoveryReceipt
+	mode string
+}
+
+func (w *walV2Scrubber) completeInspectionLocked(r mvccWALRecoveryReceipt, mode string) {
+	if w != nil && w.firstScan == nil {
+		w.firstScan = &walV2CompletedInspection{r, mode}
+	}
+}
+
+func (w *walV2Scrubber) takeFirstScanLocked() *walV2CompletedInspection {
 	if w.reported || w.firstScan == nil {
 		return nil
 	}
@@ -100,9 +112,9 @@ func (w *walV2Scrubber) takeFirstScanLocked() *mvccWALRecoveryReceipt {
 	return w.firstScan
 }
 
-func (w *walV2Scrubber) reportInitialScan(ctx context.Context, first *mvccWALRecoveryReceipt) {
+func (w *walV2Scrubber) reportInitialScan(ctx context.Context, first *walV2CompletedInspection) {
 	if first != nil && w.failure() == nil && ctx.Err() == nil {
-		slog.Info("WAL v2 initial background inspection completed", "group_id", first.Binding.Group, "replica_id", first.Binding.Replica, "sequence", first.Sequence, "commit", first.Boundary.Commit)
+		slog.Info("WAL v2 initial inspection completed", "mode", first.mode, "group_id", first.Binding.Group, "replica_id", first.Binding.Replica, "sequence", first.Sequence, "commit", first.Boundary.Commit)
 	}
 }
 
@@ -233,10 +245,7 @@ func (w *walV2Scrubber) creditScanLocked(job *walV2Scan) {
 		return
 	}
 	w.recordVerified(job.started)
-	if w.firstScan == nil {
-		receipt := job.pin.receipt
-		w.firstScan = &receipt
-	}
+	w.completeInspectionLocked(job.pin.receipt, "background")
 }
 
 func (job *walV2Scan) ready(abort bool) bool {
@@ -335,20 +344,38 @@ func (s *nativeRaftStorage) verifyInspectedWALLocked(ctx context.Context, observ
 		}
 		return err
 	}
+	s.scrub.completeInspectionLocked(j.current, "exclusive")
 	return nil
+}
+
+// Save owns the storage lock throughout the observer callbacks. Pause as
+// soon as the in-flight frames reach the limit, before the writer can
+// block in sync. Only committed bytes are added to the running debt.
+func (w *walV2Scrubber) observeBytesLocked(written uint64) {
+	if w != nil && (w.debt >= w.policy.maxBytes || written >= w.policy.maxBytes-w.debt) {
+		w.pauseLocked()
+	}
+}
+
+func (w *walV2Scrubber) pauseLocked() {
+	if !w.paused {
+		w.paused = true
+		w.checking(true)
+	}
 }
 
 func (s *nativeRaftStorage) checkBudgetLocked(observe func(float64)) error {
 	w := s.scrub
-	if w.debt < w.policy.maxBytes && time.Since(w.lastVerified) < w.policy.maxAge {
+	if !w.paused && w.debt < w.policy.maxBytes && time.Since(w.lastVerified) < w.policy.maxAge {
 		return nil
 	}
-	w.checking(true)
-	defer w.checking(false)
+	w.pauseLocked()
 	if err := s.verifyInspectedWALLocked(context.Background(), observe); err != nil {
 		return err
 	}
 	s.resetScrubLocked()
+	w.paused = false
+	w.checking(false)
 	return nil
 }
 

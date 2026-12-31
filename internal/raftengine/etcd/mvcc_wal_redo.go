@@ -244,7 +244,7 @@ func (j *mvccWALJournal) rebuildWALUpdate(ctx context.Context, stage string, p m
 			if !ok {
 				return nil, errors.New("cannot rebuild WAL v2 without the native writer")
 			}
-			boundary, _, err := committed.writeV2(writer, p, state, update)
+			boundary, _, err := committed.writeV2(writer, p, state, update, nil)
 			return &boundary, err
 		}, err
 	}

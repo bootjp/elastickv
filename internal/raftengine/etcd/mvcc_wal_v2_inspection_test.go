@@ -156,6 +156,28 @@ func TestMVCCWALV2InspectionByteLimitDetectsDamage(t *testing.T) {
 	require.Error(t, s.Save(nil, nil))
 }
 
+func TestMVCCWALV2InspectionPausesBeforeSync(t *testing.T) {
+	j, s := openObservedJournal(t)
+	e := &Engine{closeCh: make(chan struct{})}
+	s.startInspection(walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 1, maxBytes: 1024}, e.quarantineWALV2, e.walV2Checking.Store)
+	t.Cleanup(func() { s.stopInspection(); require.NoError(t, s.Close()) })
+	b := j.current.Boundary
+	require.NoError(t, s.Save(nil, []*raftpb.Entry{testMVCCWALEntry(b.Last+1, b.Term, strings.Repeat("a", 600))}))
+	require.False(t, e.walV2AdmissionPaused())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	writer, ok := any(s.w).(mvccWALV2Writer)
+	require.True(t, ok)
+	paused := false
+	wrapped := walV2FaultDuringSync{writer, func() { paused = e.walV2AdmissionPaused() }}
+	require.NoError(t, s.saveInspectedV2(nil, []*raftpb.Entry{testMVCCWALEntry(b.Last+2, b.Term, strings.Repeat("b", 600))}, wrapped))
+	require.True(t, paused)
+	require.False(t, e.walV2AdmissionPaused())
+	require.NotNil(t, s.scrub.firstScan)
+	require.Equal(t, "exclusive", s.scrub.firstScan.mode)
+	require.Equal(t, j.current.Sequence, s.scrub.firstScan.Sequence)
+}
+
 func TestMVCCWALV2InspectionBudgets(t *testing.T) {
 	for _, mode := range []string{"age", "bytes", "cut"} {
 		t.Run(mode, func(t *testing.T) {
