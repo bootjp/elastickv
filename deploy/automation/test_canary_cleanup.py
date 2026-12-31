@@ -154,6 +154,8 @@ class CanaryCleanupTests(unittest.TestCase):
         self.s3.create_bucket.side_effect = ClientError(409, "BucketAlreadyExists")
         with self.assertRaises(ClientError):
             self.runtime.canary()
+        self.ddb.delete_table.assert_called_once_with(TableName=self.name)
+        self.sqs.delete_queue.assert_not_called()
         self.s3.delete_bucket.assert_not_called()
         self.s3.delete_object.assert_not_called()
 
@@ -162,3 +164,13 @@ class CanaryCleanupTests(unittest.TestCase):
         self.s3.delete_bucket.side_effect = ClientError()
         with self.assertRaisesRegex(ReleaseError, "S3 readback mismatch"):
             self.runtime.canary()
+        self.ddb.delete_table.assert_called_once_with(TableName=self.name)
+        self.s3.assert_has_calls(
+            [
+                call.delete_object(Bucket=self.name, Key="probe"),
+                call.delete_bucket(Bucket=self.name),
+            ]
+        )
+        self.log.assert_called_once()
+        self.assertEqual(self.log.call_args.args, ("canary-bucket-already-deleted",))
+        self.sqs.delete_queue.assert_not_called()

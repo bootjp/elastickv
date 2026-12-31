@@ -216,3 +216,29 @@ func TestS3BucketCleanupRecoveryRunsWithOffloadDisabled(t *testing.T) {
 	cancel()
 	require.False(t, h.server.bucketRecoveryActive())
 }
+
+func TestS3AbortWithBusyBucketSweepers(t *testing.T) {
+	h := newS3OCCReproModeHarness(t, false, false)
+	u := h.startUpload("abort-under-load")
+	require.Equal(t, http.StatusOK, h.uploadPart1(u, "abort me").Code)
+	h.waitCleanups()
+	_, ok := h.part1Descriptor(u)
+	require.True(t, ok)
+	require.NotEmpty(t, h.blobVersions(u))
+
+	h.server.bucketCleanupSem = make(chan struct{}, 1)
+	h.server.bucketCleanupSem <- struct{}{}
+	defer func() { <-h.server.bucketCleanupSem }()
+	h.server.cleanupSem = make(chan struct{}, 1)
+	rec := h.do(http.MethodDelete, u.objectPath()+"?uploadId="+u.uploadID, "")
+	require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+	select {
+	case h.server.cleanupSem <- struct{}{}:
+		defer func() { <-h.server.cleanupSem }()
+	case <-time.After(s3OCCReproWaitTimeout):
+		t.Fatal("multipart cleanup did not finish")
+	}
+	_, ok = h.part1Descriptor(u)
+	require.False(t, ok)
+	require.Empty(t, h.blobVersions(u))
+}
