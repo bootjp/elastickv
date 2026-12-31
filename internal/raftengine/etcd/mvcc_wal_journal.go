@@ -46,6 +46,7 @@ type mvccWALJournal struct {
 	experimentalV2  bool
 	verifyEverySave bool
 	observeReadback func(float64)
+	inspection      *walV2Scrubber
 	dir             string
 	certificate     mvccStartupCertificate
 	current         mvccWALRecoveryReceipt
@@ -345,7 +346,7 @@ func authorizeMVCCApply(persist etcdstorage.Storage, applied uint64, entries []*
 			return errors.New("Raft apply differs from the next authenticated WAL entry")
 		}
 	}
-	return nil
+	return j.inspection.failure()
 }
 
 func removeMVCCWALPreparation(dir string) error {

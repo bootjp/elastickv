@@ -3,6 +3,7 @@ package etcd
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -15,6 +16,85 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+func TestMVCCWALV2ScrubFailureRevokesLeaseDuringSave(t *testing.T) {
+	j, s := openObservedJournal(t)
+	e := &Engine{closeCh: make(chan struct{}), status: raftengine.Status{State: raftengine.StateLeader}}
+	e.isLeader.Store(true)
+	e.singleNodeLeaderAckMonoNs.Store(123)
+	require.NoError(t, e.CheckServing(t.Context()))
+	require.False(t, e.LastQuorumAck().IsZero())
+	b := j.current.Boundary
+	f, err := os.OpenFile(filepath.Join(j.dir, walDirName, b.LastSegment), os.O_RDWR, 0)
+	require.NoError(t, err)
+	var data [1]byte
+	_, err = f.ReadAt(data[:], 8)
+	require.NoError(t, err)
+	data[0] ^= 1
+	_, err = f.WriteAt(data[:], 8)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	s.startInspection(walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 1 << 26, maxBytes: 1 << 20}, e.quarantineWALV2, e.walV2Checking.Store)
+	t.Cleanup(func() { s.stopInspection(); require.NoError(t, s.Close()) })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	require.True(t, s.beginScanLocked(t.Context(), s.scrub))
+	job := s.scrub.active
+	select {
+	case <-job.finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scan depended on the save lock")
+	}
+	require.ErrorContains(t, job.err, "digest differs")
+	require.Error(t, e.CheckServing(t.Context()))
+	require.True(t, e.LastQuorumAck().IsZero())
+	require.ErrorIs(t, e.walV2QuarantineError(), job.err)
+}
+
+func TestMVCCWALV2QuarantineDuringMembershipChange(t *testing.T) {
+	req := adminRequest{id: 1, done: make(chan adminResult, 1)}
+	e := &Engine{closeCh: make(chan struct{}), doneCh: make(chan struct{}),
+		status:         raftengine.Status{State: raftengine.StateLeader, Leader: raftengine.LeaderInfo{ID: "A"}},
+		pendingConfigs: map[uint64]adminRequest{1: req}}
+	fault := errors.New("WAL inspection failed")
+	e.quarantineWALV2(fault)
+	e.failPending(e.currentErrorOrClosed())
+	t.Run("pending config", func(t *testing.T) {
+		res, err := e.finishAdminRequest(t.Context(), req, <-req.done)
+		require.Zero(t, res.index)
+		require.ErrorIs(t, err, fault)
+		require.ErrorIs(t, err, raftengine.ErrLeadershipLost)
+	})
+	t.Run("transfer", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		err := e.waitForLeadershipTransfer(ctx, Peer{ID: "B", NodeID: 2})
+		require.ErrorIs(t, err, fault)
+		require.ErrorIs(t, err, raftengine.ErrLeadershipLost)
+	})
+}
+
+func TestMVCCWALV2QueuedReadIsFenced(t *testing.T) {
+	e := &Engine{closeCh: make(chan struct{}), doneCh: make(chan struct{}), readCh: make(chan readRequest)}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	result := make(chan readResult, 1)
+	go func() {
+		index, err := e.LinearizableRead(ctx)
+		result <- readResult{index: index, err: err}
+	}()
+	fault := errors.New("late read fault")
+	select {
+	case req := <-e.readCh:
+		e.quarantineWALV2(fault)
+		req.done <- readResult{index: 53}
+	case <-ctx.Done():
+		t.Fatal("read did not reach owner")
+	}
+	res := <-result
+	require.ErrorIs(t, res.err, fault)
+	require.Zero(t, res.index)
+}
 
 func TestMVCCWALV2QuarantineStopsIdleEngine(t *testing.T) {
 	for _, async := range []bool{false, true} {

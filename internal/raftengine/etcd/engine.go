@@ -2347,7 +2347,14 @@ func (e *Engine) finishAdminRequest(ctx context.Context, req adminRequest, res a
 	return res, nil
 }
 
-func (e *Engine) waitForLeadershipTransfer(ctx context.Context, target Peer) error {
+func (e *Engine) waitForLeadershipTransfer(ctx context.Context, target Peer) (err error) {
+	// Once submitted, a transfer can complete remotely even if local
+	// quarantine interrupts polling or leaves a stale leader in Status.
+	defer func() {
+		if fault := e.walV2ResultError(); fault != nil {
+			err = fault
+		}
+	}()
 	if target.NodeID == 0 {
 		return errors.WithStack(errLeadershipTransferTarget)
 	}
@@ -2366,10 +2373,7 @@ func (e *Engine) waitForLeadershipTransfer(ctx context.Context, target Peer) err
 			return err
 		}
 		if done {
-			if err := e.validateNativeResult(ctx); err != nil {
-				return err
-			}
-			return e.walV2ResultError()
+			return e.validateNativeResult(ctx)
 		}
 		select {
 		case <-ctx.Done():
@@ -2389,6 +2393,9 @@ func (e *Engine) checkLeadershipTransfer(ctx context.Context, target Peer, sawPe
 		return false, err
 	}
 	status := e.Status()
+	if err := e.walV2QuarantineError(); err != nil {
+		return false, err
+	}
 	if status.State != raftengine.StateLeader {
 		if status.Leader.ID == target.ID {
 			return true, nil
@@ -5269,6 +5276,11 @@ func (e *Engine) failPending(err error) {
 	}
 	for _, req := range reads {
 		req.done <- readResult{err: err}
+	}
+	// Only pending configurations have reached Raft. A rejected
+	// pre-admission request keeps its original, definitive error.
+	if fault := e.walV2ResultError(); fault != nil {
+		err = errors.Join(err, fault)
 	}
 	for _, req := range configs {
 		req.done <- adminResult{err: err}

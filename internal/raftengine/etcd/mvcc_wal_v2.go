@@ -158,6 +158,9 @@ func (j *mvccWALJournal) persistV2(ctx context.Context, v *mvccWALV2Projection, 
 			return err
 		}
 	}
+	if err := j.inspection.failure(); err != nil {
+		return err
+	}
 	if err := j.publishReceipt(p, boundary); err != nil {
 		return err
 	}

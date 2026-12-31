@@ -156,10 +156,12 @@ func TestMVCCWALV2InspectionMovingHeadRetainsDeadline(t *testing.T) {
 	defer s.mu.Unlock()
 	w := s.scrub
 	start := w.lastVerified
+	before := j.current.Boundary
 	require.NoError(t, s.beginTestScanAndAppend(t, w))
 	require.NoError(t, s.finishScanLocked(false))
 	require.Equal(t, start, w.lastVerified)
-	require.Positive(t, w.debt)
+	require.Equal(t, before.LastSegment, j.current.Boundary.LastSegment)
+	require.EqualValues(t, j.current.Boundary.LastRecordEnd-before.LastRecordEnd, w.debt)
 	expected := j.current
 	b := expected.Boundary
 	f, err := os.OpenFile(filepath.Join(j.dir, walDirName, b.LastSegment), os.O_WRONLY, 0)
@@ -170,6 +172,23 @@ func TestMVCCWALV2InspectionMovingHeadRetainsDeadline(t *testing.T) {
 	w.lastVerified = time.Now().Add(-policy.maxAge)
 	require.Error(t, s.saveLocked(nil, []*raftpb.Entry{testMVCCWALEntry(b.Last+1, b.Term, "must not write")}))
 	require.Equal(t, expected, j.current)
+	require.True(t, j.pending)
+	require.Len(t, failed, 1)
+}
+
+func TestMVCCWALV2InspectionRechecksReceiptBeforeCredit(t *testing.T) {
+	j, s := openObservedJournal(t)
+	failed := make(chan error, 1)
+	policy := walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 32 << 20, maxBytes: 32 << 20}
+	s.startInspection(policy, func(err error) { failed <- err }, func(bool) {})
+	t.Cleanup(func() { s.stopInspection(); require.NoError(t, s.Close()) })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	require.NoError(t, s.beginTestScanAndAppend(t, s.scrub))
+	tampered := j.current
+	tampered.Tag[0] ^= 1
+	require.NoError(t, writeMVCCWALJournalRecord(j.dir, mvccWALCommitFile, tampered))
+	require.ErrorContains(t, s.finishScanLocked(false), "on-disk WAL receipt differs")
 	require.True(t, j.pending)
 	require.Len(t, failed, 1)
 }
