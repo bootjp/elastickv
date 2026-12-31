@@ -246,6 +246,8 @@ func (p *mvccWALV2Pin) scanCommitted(ctx context.Context, limit *rate.Limiter, c
 		var reader io.Reader = io.NewSectionReader(segment.file, cursor.end, length)
 		if limit != nil {
 			reader = &mvccWALV2ScrubReader{ctx: ctx, limit: limit, source: reader, remaining: length}
+		} else {
+			reader = migrationContextReader{ctx: ctx, r: reader}
 		}
 		if err := scanMVCCWALV2PinnedSegment(cursor, bufio.NewReaderSize(reader, baselineCopyBufferBytes), end, sealed); err != nil {
 			return errors.Wrapf(err, "scrub WAL segment %s", segment.name)

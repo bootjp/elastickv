@@ -533,7 +533,7 @@ func checkReceivedWALInspection(t *testing.T, e *Engine, before mvccWALRecoveryB
 	current := native.mvccJournal.current
 	require.NotEqual(t, before.Generation, current.Binding.Generation)
 	w.lastVerified = time.Now().Add(-w.policy.maxAge)
-	require.NoError(t, native.checkBudgetLocked(nil))
+	require.NoError(t, native.checkBudgetLocked(t.Context(), nil))
 	require.NotNil(t, w.firstScan)
 	require.Equal(t, current.Binding.Generation, w.firstScan.Binding.Generation)
 	require.GreaterOrEqual(t, w.firstScan.Boundary.Commit, uint64(snapshotCrashIndex))

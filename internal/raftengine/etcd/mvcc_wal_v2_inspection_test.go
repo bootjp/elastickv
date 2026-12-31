@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -189,7 +190,7 @@ func TestMVCCWALV2InspectionDoesNotDependOnSnapshotListing(t *testing.T) {
 	require.NoError(t, os.Rename(dir, dir+".away"))
 	defer func() { require.NoError(t, os.Rename(dir+".away", dir)) }()
 	s.scrub.lastVerified = time.Now().Add(-s.scrub.policy.maxAge)
-	require.NoError(t, s.checkBudgetLocked(nil))
+	require.NoError(t, s.checkBudgetLocked(t.Context(), nil))
 	require.NotNil(t, s.scrub.firstScan)
 	require.Equal(t, j.current, s.scrub.firstScan.mvccWALRecoveryReceipt)
 	require.Empty(t, failed)
@@ -212,8 +213,10 @@ func TestMVCCWALV2InspectionReportsExclusiveModeOnce(t *testing.T) {
 	defer slog.SetDefault(previous)
 	w := &walV2Scrubber{}
 	w.completeInspectionLocked(mvccWALRecoveryReceipt{Sequence: 42}, "exclusive")
-	w.reportInitialScanLocked(t.Context())
-	w.reportInitialScanLocked(t.Context())
+	eventToReport := w.takeFirstScanLocked()
+	require.NotNil(t, eventToReport)
+	<-reportInitialScan(t.Context(), eventToReport)
+	require.Nil(t, w.takeFirstScanLocked())
 	var event struct {
 		Mode     string
 		Sequence uint64
@@ -343,7 +346,7 @@ func TestMVCCWALV2InspectionPausesBeforeSync(t *testing.T) {
 	require.Equal(t, lastFull, s.scrub.lastVerified)
 	require.Zero(t, s.scrub.debt)
 	s.scrub.lastVerified = time.Now().Add(-s.scrub.policy.maxAge)
-	require.NoError(t, s.checkBudgetLocked(nil))
+	require.NoError(t, s.checkBudgetLocked(t.Context(), nil))
 	require.NotNil(t, s.scrub.firstScan)
 	require.Equal(t, "exclusive", s.scrub.firstScan.mode)
 	require.Equal(t, j.current.Sequence, s.scrub.firstScan.Sequence)
@@ -564,4 +567,85 @@ func TestMVCCWALV2InspectionRetriesOnlyDisappearingSnapshots(t *testing.T) {
 			}
 		})
 	}
+}
+
+type stalledInspectionSink struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (sink stalledInspectionSink) Write(b []byte) (int, error) {
+	select {
+	case sink.started <- struct{}{}:
+	default:
+	}
+	<-sink.release
+	return len(b), nil
+}
+
+func TestMVCCWALV2InspectionSlowLogDoesNotBlockStorage(t *testing.T) {
+	sink := stalledInspectionSink{make(chan struct{}, 1), make(chan struct{})}
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(sink, nil)))
+	defer slog.SetDefault(previous)
+	defer close(sink.release)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	w := &walV2Scrubber{policy: walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour}, lastVerified: time.Now(), cancel: cancel, done: make(chan struct{})}
+	w.completeInspectionLocked(mvccWALRecoveryReceipt{}, "exclusive")
+	s := &nativeRaftStorage{scrub: w, mvccJournal: &mvccWALJournal{}}
+	go s.runInspection(ctx, w)
+	select {
+	case <-sink.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no initial log event")
+	}
+	stopped := make(chan struct{})
+	go func() {
+		s.mu.Lock()
+		if !w.reported {
+			t.Error("event was not claimed before the sink ran")
+		}
+		s.mu.Unlock()
+		s.stopInspection()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("log sink blocked storage or shutdown")
+	}
+}
+
+func TestMVCCWALV2InspectionStopCancelsExclusiveCheck(t *testing.T) {
+	j, s := openObservedJournal(t)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	paused := make(chan struct{})
+	start := time.Now().Add(-2 * time.Minute)
+	w := &walV2Scrubber{policy: walV2InspectionPolicy{interval: time.Hour, maxAge: time.Minute, maxBytes: 1024}, lastVerified: start, cancel: cancel, done: make(chan struct{}), checking: func(v bool) {
+		if v {
+			close(paused)
+			<-ctx.Done()
+		}
+	}, quarantine: func(err error) { t.Errorf("unexpected quarantine: %v", err) }}
+	s.scrub = w
+	go s.runInspection(ctx, w)
+	select {
+	case <-paused:
+	case <-time.After(3 * time.Second):
+		t.Fatal("exclusive check never started")
+	}
+	go s.stopInspection()
+	select {
+	case <-w.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancellation waited on the storage lock")
+	}
+	require.False(t, j.pending)
+	require.NoError(t, w.failure())
+	require.True(t, w.paused)
+	require.Nil(t, w.firstScan)
+	require.Equal(t, start, w.lastVerified)
 }

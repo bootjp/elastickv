@@ -85,13 +85,11 @@ func (s *nativeRaftStorage) startInspection(policy walV2InspectionPolicy, quaran
 }
 
 func (s *nativeRaftStorage) stopInspection() {
-	s.mu.Lock()
-	w := s.scrub
-	if w != nil {
+	// Open installs the scrubber once before publishing the engine. Its
+	// cancel and done fields are immutable. Cancel before taking any lock
+	// so a timer-driven verification holding mu can stop between reads.
+	if w := s.scrub; w != nil {
 		w.cancel()
-	}
-	s.mu.Unlock()
-	if w != nil {
 		<-w.done
 	}
 }
@@ -121,13 +119,37 @@ func (w *walV2Scrubber) takeFirstScanLocked() *walV2CompletedInspection {
 	return w.firstScan
 }
 
-func (w *walV2Scrubber) reportInitialScanLocked(ctx context.Context) {
-	// Serialize this once-per-generation log with generation replacement.
-	first := w.takeFirstScanLocked()
-	if first != nil && w.failure() == nil && ctx.Err() == nil {
-		slog.Info("WAL v2 initial inspection completed", "mode", first.mode, "group_id", first.Binding.Group, "replica_id", first.Binding.Replica,
+// Only the immutable event and logger escape the worker. A slow log
+// sink cannot hold the storage lock, stall inspections or delay shutdown.
+// Keep at most one output in flight per worker. The generation identifies
+// the inspected WAL even if the sink delivers the event after replacement.
+func reportInitialScan(ctx context.Context, first *walV2CompletedInspection) <-chan struct{} {
+	done := make(chan struct{})
+	logger := slog.Default()
+	go func() {
+		defer close(done)
+		logger.InfoContext(ctx, "WAL v2 initial inspection completed", "mode", first.mode, "group_id", first.Binding.Group, "replica_id", first.Binding.Replica,
 			"generation", hex.EncodeToString(first.Binding.Generation[:]), "sequence", first.Sequence, "commit", first.Boundary.Commit)
+	}()
+	return done
+}
+
+func (s *nativeRaftStorage) nextInspection(w *walV2Scrubber, canReport bool) (time.Duration, <-chan struct{}, *walV2CompletedInspection) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var first *walV2CompletedInspection
+	if canReport && w.failure() == nil {
+		first = w.takeFirstScanLocked()
 	}
+	var completed <-chan struct{}
+	if w.active != nil {
+		completed = w.active.finished
+	}
+	due := time.Until(w.lastVerified.Add(w.policy.maxAge))
+	if w.replacing || s.mvccJournal.pending {
+		due = w.policy.maxAge
+	}
+	return due, completed, first
 }
 
 func (s *nativeRaftStorage) runInspection(ctx context.Context, w *walV2Scrubber) {
@@ -135,18 +157,12 @@ func (s *nativeRaftStorage) runInspection(ctx context.Context, w *walV2Scrubber)
 
 	ticker := time.NewTicker(w.policy.interval)
 	defer ticker.Stop()
+	var logging <-chan struct{}
 	for {
-		s.mu.Lock()
-		w.reportInitialScanLocked(ctx)
-		var completed <-chan struct{}
-		if w.active != nil {
-			completed = w.active.finished
+		due, completed, first := s.nextInspection(w, logging == nil)
+		if first != nil && ctx.Err() == nil {
+			logging = reportInitialScan(ctx, first)
 		}
-		due := time.Until(w.lastVerified.Add(w.policy.maxAge))
-		if w.replacing || s.mvccJournal.pending {
-			due = w.policy.maxAge
-		}
-		s.mu.Unlock()
 		deadline := time.NewTimer(due)
 		start := false
 		select {
@@ -155,6 +171,8 @@ func (s *nativeRaftStorage) runInspection(ctx context.Context, w *walV2Scrubber)
 			start = true
 		case <-deadline.C:
 		case <-completed:
+		case <-logging:
+			logging = nil
 		}
 		deadline.Stop()
 		if !s.inspectOnce(ctx, w, start) {
@@ -176,7 +194,7 @@ func (s *nativeRaftStorage) inspectOnce(ctx context.Context, w *walV2Scrubber, s
 	if err := s.finishScanLocked(false); err != nil {
 		return false
 	}
-	if err := s.checkBudgetLocked(nil); err != nil {
+	if err := s.checkBudgetLocked(ctx, nil); err != nil {
 		return false
 	}
 	if start && w.active == nil {
@@ -392,6 +410,11 @@ func (s *nativeRaftStorage) verifyBudgetLocked(ctx context.Context, full bool) e
 	// the authenticated WAL window without enumerating snapshot files.
 	cursor, err := prefix.verifyLocked(ctx, j)
 	if err != nil {
+		// Shutdown cancels only timer-driven work. Do not credit an
+		// interrupted check or reopen admission during teardown.
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			return err
+		}
 		return s.failInspectionLocked(err)
 	}
 	w.bytePrefix = walV2VerifiedPrefix{j.current, cursor}
@@ -403,7 +426,7 @@ func (s *nativeRaftStorage) verifyBudgetLocked(ctx context.Context, full bool) e
 	return nil
 }
 
-func (s *nativeRaftStorage) checkBudgetLocked(observe func(float64)) error {
+func (s *nativeRaftStorage) checkBudgetLocked(ctx context.Context, observe func(float64)) error {
 	w := s.scrub
 	ageExpired := time.Since(w.lastVerified) >= w.policy.maxAge
 	if !w.paused && w.debt < w.policy.maxBytes && !ageExpired {
@@ -414,7 +437,6 @@ func (s *nativeRaftStorage) checkBudgetLocked(observe func(float64)) error {
 		started := time.Now()
 		defer func() { observe(time.Since(started).Seconds()) }()
 	}
-	ctx := context.Background()
 	full := ageExpired || w.bytePrefix.cursor == nil
 	if !full {
 		if err := s.verifyBudgetLocked(ctx, false); err != nil {
@@ -477,5 +499,5 @@ func (s *nativeRaftStorage) guardInspectedSaveLocked(w *walV2Scrubber) error {
 		default:
 		}
 	}
-	return s.checkBudgetLocked(s.mvccJournal.observeReadback)
+	return s.checkBudgetLocked(context.Background(), s.mvccJournal.observeReadback)
 }
