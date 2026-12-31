@@ -43,7 +43,13 @@ type mvccWALRecoveryBoundary struct {
 	HardStateDigest                       [sha256.Size]byte
 }
 
+// Zero denotes the original unversioned encoding. Omitting both new fields
+// keeps every existing canonical JSON byte and authenticated tag unchanged.
+const mvccWALV2 uint8 = 2
+
 type mvccWALRecoveryReceipt struct {
+	Version        uint8             `json:",omitempty"`
+	Previous       [sha256.Size]byte `json:",omitzero"`
 	KeyID          string
 	Sequence       uint64
 	PreparedTag    [sha256.Size]byte
@@ -60,8 +66,22 @@ type mvccWALRecoveryReceipt struct {
 }
 
 func (r mvccWALRecoveryReceipt) tag(key [sha256.Size]byte) ([sha256.Size]byte, error) {
-	if key == [sha256.Size]byte{} || r.KeyID == "" || !r.Binding.valid() || !r.validActivationBoundary() {
+	if key == [sha256.Size]byte{} || !r.hasReceiptIdentity() {
 		return [sha256.Size]byte{}, errors.New("incomplete MVCC WAL receipt")
+	}
+	domain := "elastickv/mvcc/wal-startup-receipt/v1\x00"
+	switch r.Version {
+	case 0:
+		if r.Previous != [sha256.Size]byte{} {
+			return [sha256.Size]byte{}, errors.New("unexpected predecessor on legacy WAL receipt")
+		}
+	case mvccWALV2:
+		if (r.Sequence == 0) != (r.Previous == [sha256.Size]byte{}) {
+			return [sha256.Size]byte{}, errors.New("invalid v2 WAL predecessor")
+		}
+		domain = "elastickv/mvcc/wal-startup-receipt/v2\x00"
+	default:
+		return [sha256.Size]byte{}, errors.New("unsupported WAL receipt version")
 	}
 	r.Tag = [sha256.Size]byte{}
 	body, err := json.Marshal(r)
@@ -69,9 +89,13 @@ func (r mvccWALRecoveryReceipt) tag(key [sha256.Size]byte) ([sha256.Size]byte, e
 		return [sha256.Size]byte{}, errors.WithStack(err)
 	}
 	h := hmac.New(sha256.New, key[:])
-	_, _ = h.Write([]byte("elastickv/mvcc/wal-startup-receipt/v1\x00"))
+	_, _ = h.Write([]byte(domain))
 	_, _ = h.Write(body)
 	return [sha256.Size]byte(h.Sum(nil)), nil
+}
+
+func (r mvccWALRecoveryReceipt) hasReceiptIdentity() bool {
+	return r.KeyID != "" && r.Binding.valid() && r.validActivationBoundary()
 }
 
 func (b mvccWALRecoveryBinding) valid() bool {
@@ -505,6 +529,7 @@ type mvccWALCommittedHash struct {
 	digest   hash.Hash
 	lastTerm uint64
 	decoded  *walDecodedPrefix
+	v2Cursor *mvccWALV2Cursor
 }
 
 func (b *mvccWALRecoveryBoundary) hashEntries(ctx context.Context, entries []*raftpb.Entry) error {

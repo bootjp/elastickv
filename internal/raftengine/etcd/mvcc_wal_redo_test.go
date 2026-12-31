@@ -204,7 +204,7 @@ func openMVCCWALTestJournal(t *testing.T, dir string) (*mvccWALJournal, *nativeR
 	return j, openMVCCWALTestStorage(t, j)
 }
 
-func openMVCCWALTestStorage(t *testing.T, j *mvccWALJournal) *nativeRaftStorage {
+func openMVCCWALTestStorage(t testing.TB, j *mvccWALJournal) *nativeRaftStorage {
 	t.Helper()
 	base := walpb.Snapshot{Index: proto.Uint64(j.current.Boundary.SnapshotIndex), Term: proto.Uint64(j.current.Boundary.SnapshotTerm)}
 	w, _, _, err := openAndReadWAL(zap.NewNop(), filepath.Join(j.dir, walDirName), base)
@@ -377,7 +377,8 @@ func TestMVCCWALRedoReopensAfterExchangeBeforeConfirm(t *testing.T) {
 	require.NoError(t, err)
 	walDir := filepath.Join(dir, walDirName)
 	require.NoError(t, copyMVCCWALPrefix(walDir, stage, j.current.Boundary))
-	require.NoError(t, j.replayWALStage(t.Context(), stage, p, nil))
+	_, err = j.replayWALStage(t.Context(), stage, p, nil)
+	require.NoError(t, err)
 	require.NoError(t, baselineAtomicExchange(walDir, stage))
 	require.NoError(t, syncDir(dir))
 	require.NoError(t, j.recover(t.Context(), nil))

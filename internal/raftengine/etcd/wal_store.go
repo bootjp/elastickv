@@ -158,6 +158,13 @@ func (s *nativeRaftStorage) saveWithVerifiedRoutes(state *raftpb.HardState, entr
 
 func (s *nativeRaftStorage) saveLocked(state *raftpb.HardState, entries []*raftpb.Entry) error {
 	if s.mvccJournal != nil {
+		if s.mvccJournal.current.Version == mvccWALV2 {
+			writer, ok := any(s.w).(mvccWALV2Writer)
+			if !ok || s.w == nil || !s.mvccJournal.experimentalV2 {
+				return errors.New("WAL v2 requires an explicitly enabled native observer")
+			}
+			return s.mvccJournal.saveV2(state, entries, writer)
+		}
 		return s.mvccJournal.save(state, entries, s.Storage.Save, s.Storage.Sync)
 	}
 	if err := s.Storage.Save(state, entries); err != nil {
