@@ -37,8 +37,32 @@ func (c *s3BucketCleanupBlockingCoordinator) Dispatch(ctx context.Context, req *
 	return c.s3OCCReproCoordinator.Dispatch(ctx, req)
 }
 
+func TestS3DeleteBucketWithoutRecoverySweepsInline(t *testing.T) {
+	h := newS3OCCReproModeHarness(t, false, false)
+	u := h.startUpload("no-recovery")
+	// The standalone server has no periodic scanner. Even without a
+	// background slot it must attempt the sweep before returning.
+	h.server.bucketCleanupSem = nil
+	rec := h.do(http.MethodDelete, "/"+u.bucket, "")
+	require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+	for _, key := range [][]byte{u.uploadMetaKey, s3keys.BucketCleanupKey(u.bucket, u.generation)} {
+		_, err := h.st.GetAt(t.Context(), key, ^uint64(0))
+		require.ErrorIs(t, err, store.ErrKeyNotFound)
+	}
+}
+
+// The tests below drive recovery explicitly to control its ordering with
+// foreground operations. Model the service between periodic scans.
+func enableManualBucketRecovery(t *testing.T, h *s3OCCReproHarness) {
+	t.Helper()
+	h.server.blobGC.mu.Lock()
+	h.server.blobGC.recoveryDone = t.Context().Done()
+	h.server.blobGC.mu.Unlock()
+}
+
 func TestS3DeleteBucketRespondsWhileCleanupIsBlocked(t *testing.T) {
 	h := newS3OCCReproModeHarness(t, false, false)
+	enableManualBucketRecovery(t, h)
 	h.server.cleanupSem = make(chan struct{}, 1)
 	h.server.bucketCleanupSem = make(chan struct{}, 1)
 	u := h.startUpload("cleanup-overlap")
@@ -130,6 +154,7 @@ func TestS3BucketCleanupRecoveryAfterMetadataDeletion(t *testing.T) {
 
 func TestS3BucketCleanupRecoveryOverlapsBackgroundCleanup(t *testing.T) {
 	h := newS3OCCReproModeHarness(t, false, true)
+	enableManualBucketRecovery(t, h)
 	require.Equal(t, http.StatusOK, h.do(http.MethodPut, "/bucket", "").Code)
 	key, sha := seedS3CleanupChunkRef(t, h)
 	park := h.reads.addPark("chunk reference accounting", func(readKey []byte) bool {
@@ -156,6 +181,7 @@ func TestS3BucketCleanupRecoveryOverlapsBackgroundCleanup(t *testing.T) {
 
 func TestS3BucketCleanupRecoveryRunsWithOffloadDisabled(t *testing.T) {
 	h := newS3OCCReproModeHarness(t, false, false)
+	enableManualBucketRecovery(t, h)
 	h.server.blobOffloadGCReady.Store(false)
 	u := h.startUpload("legacy-recovery")
 
@@ -174,7 +200,12 @@ func TestS3BucketCleanupRecoveryRunsWithOffloadDisabled(t *testing.T) {
 	require.NoError(t, err)
 	_, err = h.st.GetAt(t.Context(), u.uploadMetaKey, ^uint64(0))
 	require.NoError(t, err)
-	require.NoError(t, h.server.StartBlobGC(t.Context()))
+	h.server.stopBlobGC()
+	require.False(t, h.server.bucketRecoveryActive())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	require.NoError(t, h.server.StartBlobGC(ctx))
+	require.True(t, h.server.bucketRecoveryActive())
 	require.Eventually(t, func() bool {
 		_, getErr := h.st.GetAt(t.Context(), marker, ^uint64(0))
 		return errors.Is(getErr, store.ErrKeyNotFound)
@@ -182,4 +213,6 @@ func TestS3BucketCleanupRecoveryRunsWithOffloadDisabled(t *testing.T) {
 	_, err = h.st.GetAt(t.Context(), u.uploadMetaKey, ^uint64(0))
 	require.ErrorIs(t, err, store.ErrKeyNotFound)
 	require.False(t, h.server.blobOffloadGCReady.Load())
+	cancel()
+	require.False(t, h.server.bucketRecoveryActive())
 }

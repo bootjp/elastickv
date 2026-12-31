@@ -260,6 +260,7 @@ func TestS3DeleteBucketWritesUploadPartGenerationFence(t *testing.T) {
 			want   uint64
 		}{
 			{name: "current", stored: 4, want: 4},
+			{name: "behind bucket generation", stored: 3, want: 4},
 			{name: "legacy missing generation key", want: 4},
 			{name: "ahead of bucket generation", stored: 7, want: 7},
 		} {

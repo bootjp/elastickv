@@ -888,15 +888,26 @@ func (s *S3Server) deleteBucket(w http.ResponseWriter, r *http.Request, bucket s
 		writeS3MutationError(w, err, bucket, "")
 		return
 	}
-	// The committed marker lets recovery finish the sweep if no worker
-	// slot is available or this cleanup is interrupted.
-	s.startCleanup(s.bucketCleanupSem, func(ctx context.Context) {
+	s.finishBucketDelete(r.Context(), bucket, deletedGeneration)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *S3Server) finishBucketDelete(requestCtx context.Context, bucket string, deletedGeneration uint64) {
+	sweep := func(ctx context.Context) {
 		if err := s.runBucketDeleteSafetyNet(ctx, bucket, deletedGeneration); err != nil {
-			slog.WarnContext(ctx, "s3 bucket cleanup deferred to recovery",
+			slog.WarnContext(ctx, "s3 bucket cleanup marker retained",
 				"bucket", bucket, "generation", deletedGeneration, "err", err)
 		}
-	})
-	w.WriteHeader(http.StatusNoContent)
+	}
+	if s.bucketRecoveryActive() {
+		// Recovery owns the durable marker if both slots are busy or the
+		// background sweep is interrupted.
+		s.startCleanup(s.bucketCleanupSem, sweep)
+	} else {
+		// Standalone servers can serve HTTP without calling StartBlobGC.
+		// Preserve their inline attempt even when no worker is available.
+		sweep(requestCtx)
+	}
 }
 
 func (s *S3Server) getBucketAcl(w http.ResponseWriter, r *http.Request, bucket string) {

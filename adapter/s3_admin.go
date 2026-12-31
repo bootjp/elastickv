@@ -429,7 +429,7 @@ func (s *S3Server) AdminPutBucketAcl(ctx context.Context, principal AdminPrincip
 // can enumerate or remove) is strictly worse.
 //
 // The SigV4 path uses the same transaction and safety net,
-// scheduling Phase 2 with the background cleanup workers.
+// scheduling Phase 2 in the background when recovery is active.
 func (s *S3Server) AdminDeleteBucket(ctx context.Context, principal AdminPrincipal, name string) error {
 	readRequest := s.newReadRequest(ctx)
 	defer readRequest.Close()
