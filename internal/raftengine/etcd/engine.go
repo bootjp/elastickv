@@ -2341,6 +2341,9 @@ func (e *Engine) finishAdminRequest(ctx context.Context, req adminRequest, res a
 			return adminResult{}, err
 		}
 	}
+	if err := e.walV2ResultError(); err != nil {
+		return adminResult{}, err
+	}
 	return res, nil
 }
 
@@ -2363,7 +2366,10 @@ func (e *Engine) waitForLeadershipTransfer(ctx context.Context, target Peer) err
 			return err
 		}
 		if done {
-			return e.validateNativeResult(ctx)
+			if err := e.validateNativeResult(ctx); err != nil {
+				return err
+			}
+			return e.walV2ResultError()
 		}
 		select {
 		case <-ctx.Done():
@@ -6163,6 +6169,9 @@ func (e *Engine) handleDispatchRequest(ctx context.Context, req dispatchRequest)
 		}
 	}
 	dispatchErr := e.dispatchTransport(ctx, req)
+	if e.walV2Fault.Load() != nil {
+		return
+	}
 	if req.snapshotContext != nil && req.snapshotContext.Err() != nil {
 		return
 	}
@@ -6643,6 +6652,9 @@ func dispatchErrorCodeOf(err error) string {
 }
 
 func (e *Engine) dispatchTransport(ctx context.Context, req dispatchRequest) error {
+	if err := e.walV2QuarantineError(); err != nil {
+		return err
+	}
 	var replyAddress string
 	if a := e.peerMVCCAuth; a != nil {
 		if req.msg.GetType() == raftpb.MsgPreVoteResp || req.msg.GetType() == raftpb.MsgVoteResp {
@@ -6665,6 +6677,15 @@ func (e *Engine) dispatchTransport(ctx context.Context, req dispatchRequest) err
 		if err != nil {
 			return err
 		}
+	}
+	return e.handoffDispatch(ctx, req, replyAddress)
+}
+
+func (e *Engine) handoffDispatch(ctx context.Context, req dispatchRequest, replyAddress string) error {
+	// Signing a pinned snapshot can outlive admission. Fence the actual
+	// handoff too, without waiting for the Ready owner to stop the lanes.
+	if err := e.walV2QuarantineError(); err != nil {
+		return err
 	}
 	if e.dispatchFn != nil {
 		return e.dispatchFn(ctx, req)

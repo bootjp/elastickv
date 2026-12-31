@@ -70,8 +70,18 @@ func (e *Engine) latchWALV2Fault(fault *walV2Quarantine) bool {
 }
 
 func (e *Engine) finishWALV2Proposal(ctx context.Context, result proposalResult) (*raftengine.ProposalResult, error) {
-	if fault := e.walV2QuarantineError(); fault != nil {
-		return nil, errors.WithStack(errors.Join(raftengine.ErrLeadershipLost, fault))
+	res, err := e.nativeProposalResult(ctx, result)
+	if fault := e.walV2ResultError(); fault != nil {
+		return nil, fault
 	}
-	return e.nativeProposalResult(ctx, result)
+	return res, err
+}
+
+// A dispatched mutation may already have committed. A latched fault makes
+// the outcome ambiguous, even without a native admission provider.
+func (e *Engine) walV2ResultError() error {
+	if fault := e.walV2QuarantineError(); fault != nil {
+		return errors.WithStack(errors.Join(raftengine.ErrLeadershipLost, fault))
+	}
+	return nil
 }

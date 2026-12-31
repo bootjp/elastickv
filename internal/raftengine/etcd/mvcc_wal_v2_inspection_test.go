@@ -3,6 +3,7 @@ package etcd
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -81,7 +82,7 @@ func TestMVCCWALV2InspectionBudgets(t *testing.T) {
 			if mode == "age" {
 				policy.maxAge = 150 * time.Millisecond
 			} else {
-				policy.maxBytes = 1
+				policy.maxBytes = 1024
 			}
 			var checks atomic.Int64
 			var busy atomic.Bool
@@ -97,7 +98,16 @@ func TestMVCCWALV2InspectionBudgets(t *testing.T) {
 			// The asynchronous read is deliberately too slow to meet the budget.
 			require.True(t, s.inspectOnce(t.Context(), s.scrub, true))
 			if mode == "bytes" {
-				require.NoError(t, s.Save(nil, []*raftpb.Entry{testMVCCWALEntry(b.Last+1, b.Term, "force check")}))
+				require.NoError(t, s.Save(nil, []*raftpb.Entry{testMVCCWALEntry(b.Last+1, b.Term, "small")}))
+				s.mu.Lock()
+				debt, after := s.scrub.debt, j.current.Boundary
+				s.mu.Unlock()
+				require.Equal(t, b.LastSegment, after.LastSegment)
+				require.Greater(t, after.LastRecordEnd, b.LastRecordEnd)
+				require.EqualValues(t, after.LastRecordEnd-b.LastRecordEnd, debt)
+				require.Zero(t, checks.Load())
+				require.NoError(t, s.Save(nil, []*raftpb.Entry{testMVCCWALEntry(after.Last+1, b.Term, strings.Repeat("x", 2048))}))
+				require.EqualValues(t, 1, checks.Load())
 			}
 			require.Eventually(t, func() bool { return checks.Load() > 0 && !busy.Load() }, 4*time.Second, time.Millisecond)
 			s.mu.Lock()

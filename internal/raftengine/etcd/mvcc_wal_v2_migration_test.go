@@ -2,8 +2,10 @@ package etcd
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
@@ -35,6 +37,12 @@ func TestPrivateLabWALConversionRoundTrip(t *testing.T) {
 	require.NoError(t, j.convertOwnedPrivateLabWAL(t.Context(), owner, nil, 0))
 	var restored mvccWALRecoveryReceipt
 	require.NoError(t, readMVCCWALJournalRecord(dir, mvccWALCommitFile, &restored))
+	for _, source := range []mvccWALRecoveryReceipt{initial, upgraded} {
+		var archived mvccWALRecoveryReceipt
+		name := fmt.Sprintf("wal-conversion-source-%x.json", source.Tag)
+		require.NoError(t, readMVCCWALJournalRecord(dir, name, &archived))
+		require.Equal(t, source, archived)
+	}
 	require.Equal(t, initial.Sequence+2, restored.Sequence)
 	require.Equal(t, initial.Boundary, restored.Boundary)
 	raw, err := os.ReadFile(filepath.Join(dir, mvccWALCommitFile))
@@ -84,13 +92,13 @@ func TestPrivateLabWALConversionAcquiresIndependentOwnership(t *testing.T) {
 	j := &mvccWALJournal{dir: dir, certificate: p.certificate()}
 	initErr := j.initialize(t.Context())
 	cfg := OpenConfig{DataDir: dir, GroupID: initial.Binding.Group, NodeID: initial.Binding.Replica}
-	lockErr := convertPrivateLabMVCCWAL(t.Context(), cfg, provisionDir, privateLabWALUpgrade)
-	require.NoError(t, owner.Close())
 	require.NoError(t, initErr)
-	require.Error(t, lockErr)
 	proof, err := json.Marshal(p)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(mvccProvisionFile(provisionDir, cfg.GroupID), proof, 0o600))
+	lockErr := convertPrivateLabMVCCWAL(t.Context(), cfg, provisionDir, privateLabWALUpgrade)
+	require.NoError(t, owner.Close())
+	require.ErrorIs(t, lockErr, syscall.EWOULDBLOCK)
 	require.NoError(t, convertPrivateLabMVCCWAL(t.Context(), cfg, provisionDir, privateLabWALUpgrade))
 	require.NoError(t, convertPrivateLabMVCCWAL(t.Context(), cfg, provisionDir, privateLabWALUpgrade))
 	owner, err = AcquireRaftDirectoryOwnership(dir)

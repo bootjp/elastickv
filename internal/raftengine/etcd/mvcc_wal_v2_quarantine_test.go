@@ -71,6 +71,27 @@ func TestMVCCWALV2QuarantineStopsIdleEngine(t *testing.T) {
 	}
 }
 
+func TestMVCCWALV2QuarantineFencesQueuedResults(t *testing.T) {
+	e := &Engine{closeCh: make(chan struct{}), doneCh: make(chan struct{})}
+	fault := errors.New("late WAL mismatch")
+	req := prepareDispatchRequest(raftpb.Message{Type: raftpb.MsgAppResp.Enum(), To: new(uint64(2))})
+	dispatched := 0
+	e.dispatchFn = func(context.Context, dispatchRequest) error {
+		dispatched++
+		return nil
+	}
+	e.quarantineWALV2(fault)
+	e.handleDispatchRequest(t.Context(), req)
+	require.Zero(t, dispatched)
+	require.ErrorIs(t, e.dispatchTransport(t.Context(), req), fault)
+	require.ErrorIs(t, e.handoffDispatch(t.Context(), req, ""), fault)
+	require.Zero(t, dispatched)
+	res, err := e.finishAdminRequest(t.Context(), adminRequest{}, adminResult{index: 53})
+	require.ErrorIs(t, err, fault)
+	require.ErrorIs(t, err, raftengine.ErrLeadershipLost)
+	require.Zero(t, res.index)
+}
+
 func TestMVCCWALV2DispatchedProposalResult(t *testing.T) {
 	for _, quarantine := range []bool{false, true} {
 		name := "checking"
