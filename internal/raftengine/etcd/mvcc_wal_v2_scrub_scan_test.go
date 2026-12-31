@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/server/v3/storage/wal"
@@ -41,12 +42,82 @@ func TestMVCCWALV2PinnedScrubAllowsLaterSaves(t *testing.T) {
 			require.Greater(t, current.Sequence, before.Sequence)
 			require.Equal(t, cut, current.Boundary.LastSegment != before.Boundary.LastSegment)
 			require.NoError(t, pin.scan(t.Context(), math.MaxInt64))
-			require.NoError(t, pin.scanIdleTail(storage))
-			require.False(t, pin.paddingVerified)
+			require.NoError(t, pin.scanActiveTail(storage))
+			require.Equal(t, !cut, pin.paddingVerified)
 			require.NoError(t, pin.checkLocked(journal))
 			require.Equal(t, current, journal.current)
 		})
 	}
+}
+
+func TestMVCCWALV2PinnedScrubChecksPaddingAfterAppend(t *testing.T) {
+	j, s := openObservedJournal(t)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	pin, err := pinMVCCWALV2(t.Context(), j)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, pin.close()) })
+	require.NoError(t, pin.scan(t.Context(), math.MaxInt64))
+
+	before := j.current.Boundary
+	require.NoError(t, s.Save(nil, []*raftpb.Entry{testMVCCWALEntry(before.Last+1, before.Term, "append")}))
+	live := j.current.Boundary
+	require.Equal(t, before.LastSegment, live.LastSegment)
+	require.Greater(t, live.LastRecordEnd, before.LastRecordEnd)
+	file, err := os.OpenFile(filepath.Join(j.dir, walDirName, live.LastSegment), os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = file.WriteAt([]byte{1}, live.LastRecordEnd)
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+	require.ErrorContains(t, pin.scanActiveTail(s), "nonzero data after WAL end")
+	require.False(t, pin.paddingVerified)
+}
+
+func TestMVCCWALV2PinnedScrubDoesNotCreditNewPadding(t *testing.T) {
+	j, s := openObservedJournal(t)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	pin, err := pinMVCCWALV2(t.Context(), j)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, pin.close()) })
+	require.NoError(t, pin.scan(t.Context(), math.MaxInt64))
+	require.NoError(t, pin.scanActiveTail(s))
+	require.True(t, pin.paddingVerified)
+
+	before := j.current.Boundary
+	require.NoError(t, s.Save(nil, []*raftpb.Entry{testMVCCWALEntry(before.Last+1, before.Term, "append")}))
+	require.Equal(t, before.LastSegment, j.current.Boundary.LastSegment)
+	active := pin.active()
+	require.NoError(t, os.Truncate(filepath.Join(j.dir, walDirName, active.name), active.info.Size()+4096))
+	require.NoError(t, pin.checkLocked(j))
+	require.False(t, pin.paddingVerified)
+}
+
+func TestMVCCWALV2PinnedScrubCancelsWhileWriterLocked(t *testing.T) {
+	j, s := openObservedJournal(t)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	pin, err := pinMVCCWALV2(t.Context(), j)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, pin.close()) })
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	require.NoError(t, pin.scan(ctx, math.MaxInt64))
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	result := make(chan error, 1)
+	go func() { result <- pin.scanActiveTail(s) }()
+	select {
+	case err := <-result:
+		t.Fatalf("scan returned before cancellation: %v", err)
+	case <-time.After(10 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("canceled scan is waiting for the writer lock")
+	}
+	require.False(t, pin.paddingVerified)
 }
 
 func TestMVCCWALV2PinnedScrubDetectsPayloadAndTailDamage(t *testing.T) {
@@ -79,7 +150,7 @@ func TestMVCCWALV2PinnedScrubDetectsPayloadAndTailDamage(t *testing.T) {
 			err = pin.scan(t.Context(), math.MaxInt64)
 			if dirtyTail {
 				require.NoError(t, err)
-				require.ErrorContains(t, pin.scanIdleTail(storage), "nonzero data after WAL end")
+				require.ErrorContains(t, pin.scanActiveTail(storage), "nonzero data after WAL end")
 			} else {
 				require.ErrorContains(t, err, "digest differs")
 			}
@@ -147,7 +218,7 @@ func TestMVCCWALV2PinnedScrubVerifiesSealedPadding(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, clean.close()) })
 	require.NoError(t, clean.scan(t.Context(), math.MaxInt64))
-	require.NoError(t, clean.scanIdleTail(storage))
+	require.NoError(t, clean.scanActiveTail(storage))
 	require.True(t, clean.paddingVerified)
 	require.NoError(t, clean.checkLocked(journal))
 
@@ -174,7 +245,7 @@ func TestMVCCWALV2PinnedScrubTailLengthMatchesRecovery(t *testing.T) {
 		}
 		require.NoError(t, err)
 		require.NoError(t, pin.scan(t.Context(), math.MaxInt64))
-		require.NoError(t, pin.scanIdleTail(s))
+		require.NoError(t, pin.scanActiveTail(s))
 		require.NoError(t, pin.checkLocked(j))
 		require.NoError(t, pin.close())
 		require.NoError(t, j.loadCurrentWAL(t.Context()))

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/cockroachdb/errors"
@@ -404,6 +405,24 @@ func (p *mvccWALV2Pin) checkPaths(j *mvccWALJournal) error {
 			return errors.Wrapf(err, "check pinned WAL segment %s", segment.name)
 		}
 	}
+	return p.checkPaddingCoverage(j.current.Boundary)
+}
+
+func (p *mvccWALV2Pin) checkPaddingCoverage(live mvccWALRecoveryBoundary) error {
+	active := p.active()
+	if !p.paddingVerified || live.LastSegment != active.name {
+		return nil
+	}
+	info, err := active.file.Stat()
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	remaining := info.Size() - live.LastRecordEnd
+	if remaining < 0 || remaining > 0 && remaining < mvccWALFrameHeader {
+		return io.ErrUnexpectedEOF
+	}
+	// If the file grew, the old scan did not cover any new padding.
+	p.paddingVerified = remaining == 0 || info.Size() <= active.info.Size()
 	return nil
 }
 
@@ -426,27 +445,32 @@ func (p *mvccWALV2Pin) checkSegment(seg mvccWALV2PinnedSegment, quiescent bool) 
 	return nil
 }
 
-// Scan preallocation only while no writer can touch the chunk. Waiting for
-// tokens or an append must never hold up shutdown or a checkpoint. On lock
-// contention or any append we keep the original exclusive-check deadline.
-func (p *mvccWALV2Pin) scanIdleTail(s *nativeRaftStorage) error {
-	const block = 64 << 10
-	buf := make([]byte, min(block, p.limiter.Burst()))
+// Verify padding from the end of the pinned file towards the live record end.
+// An append can shrink this range but cannot invalidate a check of bytes that
+// are still padding. Bytes written after pinning remain charged to the writer:
+// this scan only authenticates records through the pinned receipt.
+func (p *mvccWALV2Pin) scanActiveTail(s *nativeRaftStorage) error {
+	buf := make([]byte, min(baselineCopyBufferBytes, p.limiter.Burst()))
 	zero := make([]byte, len(buf))
-	end := p.active().info.Size()
-	for off := p.receipt.Boundary.LastRecordEnd; off < end; {
-		n := int(min(end-off, int64(len(buf))))
-		if err := p.limiter.WaitN(p.scanned, n); err != nil {
-			return errors.WithStack(err)
+	segment := p.active()
+	pinnedEnd := p.receipt.Boundary.LastRecordEnd
+	for end := segment.info.Size(); ; {
+		n := int(min(end-pinnedEnd, int64(len(buf))))
+		if err := p.lockForTailChunk(s, n); err != nil {
+			return err
 		}
-		if !s.mu.TryLock() {
-			return nil
-		}
-		if s.mvccJournal != p.owner || p.owner.current != p.receipt || p.owner.pending {
+		live := p.owner.current.Boundary
+		if s.mvccJournal != p.owner || p.owner.pending || live.LastSegment != segment.name {
 			s.mu.Unlock()
 			return nil
 		}
-		_, err := p.active().file.ReadAt(buf[:n], off)
+		if live.LastRecordEnd < pinnedEnd {
+			s.mu.Unlock()
+			return errors.New("WAL scrub boundary moved behind the pinned end")
+		}
+		start := max(end-int64(n), live.LastRecordEnd)
+		n = int(max(end-start, 0))
+		_, err := segment.file.ReadAt(buf[:n], start)
 		s.mu.Unlock()
 		if err != nil {
 			return errors.WithStack(err)
@@ -454,8 +478,25 @@ func (p *mvccWALV2Pin) scanIdleTail(s *nativeRaftStorage) error {
 		if !bytes.Equal(buf[:n], zero[:n]) {
 			return errors.New("nonzero data after WAL end")
 		}
-		off += int64(n)
+		if start == live.LastRecordEnd {
+			p.paddingVerified = true
+			return nil
+		}
+		end = start
 	}
-	p.paddingVerified = true
+}
+
+func (p *mvccWALV2Pin) lockForTailChunk(s *nativeRaftStorage, size int) error {
+	if err := p.limiter.WaitN(p.scanned, size); err != nil {
+		return errors.WithStack(err)
+	}
+	// The owner can cancel and join this scan while holding mu.
+	for !s.mu.TryLock() {
+		select {
+		case <-p.scanned.Done():
+			return errors.WithStack(p.scanned.Err())
+		case <-time.After(time.Millisecond):
+		}
+	}
 	return nil
 }

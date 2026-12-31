@@ -40,8 +40,8 @@ func (e *Engine) stopWALV2Scrub() {
 
 // Mutable fields except the atomic failure latch are protected
 // by nativeRaftStorage.mu. A scan owns its pin until it closes finished.
-// Padding uses only TryLock. The worker must never wait for mu while a
-// checkpoint or a budget check holds it and waits for finished.
+// Padding uses cancelable TryLock retries so a checkpoint or budget check can
+// hold mu, cancel the scan and wait for finished.
 type walV2Scrubber struct {
 	policy       walV2InspectionPolicy
 	cancel       context.CancelFunc
@@ -218,7 +218,7 @@ func (s *nativeRaftStorage) beginScanLocked(ctx context.Context, w *walV2Scrubbe
 		defer close(job.finished)
 		job.err = pin.scan(scanCtx, w.policy.rate)
 		if job.err == nil {
-			job.err = pin.scanIdleTail(s)
+			job.err = pin.scanActiveTail(s)
 		}
 		// A writer may be stalled in Sync under mu. Quarantine before
 		// publishing completion. Generation replacement first joins us.

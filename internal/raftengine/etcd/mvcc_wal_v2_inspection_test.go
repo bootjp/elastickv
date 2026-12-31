@@ -254,11 +254,9 @@ func TestMVCCWALV2InspectionSuffixAcrossCut(t *testing.T) {
 	j, s := openObservedJournal(t)
 	failed := make(chan error, 1)
 	policy := walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 32 << 20, maxBytes: 1024}
-	s.startInspection(policy, func(err error) { failed <- err }, func(bool) {})
-	t.Cleanup(func() { s.stopInspection(); require.NoError(t, s.Close()) })
+	w := installManualWALV2Inspection(t, j, s, policy, failed)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	w := s.scrub
 	require.NoError(t, s.beginTestScanAndAppend(t, w))
 	require.NoError(t, s.finishScanLocked(false))
 	require.Positive(t, w.debt)
@@ -431,23 +429,24 @@ func TestMVCCWALV2InspectionCheckpointDrainsReader(t *testing.T) {
 	require.NoError(t, s.Save(nil, []*raftpb.Entry{testMVCCWALEntry(i+1, b.Term+1, "after checkpoint")}))
 }
 
-// An append after pinning is valid. It cannot extend the deadline for
-// checking unused padding that a constantly moving head would always skip.
-func TestMVCCWALV2InspectionMovingHeadRetainsDeadline(t *testing.T) {
+func TestMVCCWALV2InspectionMovingHeadChecksPaddingWithoutCreditingAppends(t *testing.T) {
 	j, s := openObservedJournal(t)
 	failed := make(chan error, 1)
 	policy := walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 32 << 20, maxBytes: 32 << 20}
-	s.startInspection(policy, func(err error) { failed <- err }, func(bool) {})
-	t.Cleanup(func() { s.stopInspection(); require.NoError(t, s.Close()) })
+	w := installManualWALV2Inspection(t, j, s, policy, failed)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	w := s.scrub
 	start := w.lastVerified
 	before := j.current.Boundary
 	require.NoError(t, s.beginTestScanAndAppend(t, w))
+	pinnedAt := w.active.started
+	require.True(t, pinnedAt.After(start))
 	require.NoError(t, s.finishScanLocked(false))
-	require.Equal(t, start, w.lastVerified)
-	require.Nil(t, w.takeFirstScanLocked(), "interrupted tail check cannot qualify the replica")
+	require.Equal(t, pinnedAt, w.lastVerified)
+	event := w.takeFirstScanLocked()
+	require.NotNil(t, event)
+	require.Equal(t, "background", event.mode)
+	require.Equal(t, before, event.Boundary)
 	require.Equal(t, before.LastSegment, j.current.Boundary.LastSegment)
 	require.EqualValues(t, j.current.Boundary.LastRecordEnd-before.LastRecordEnd, w.debt)
 	expected := j.current
@@ -468,11 +467,10 @@ func TestMVCCWALV2InspectionRechecksReceiptBeforeCredit(t *testing.T) {
 	j, s := openObservedJournal(t)
 	failed := make(chan error, 1)
 	policy := walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 32 << 20, maxBytes: 32 << 20}
-	s.startInspection(policy, func(err error) { failed <- err }, func(bool) {})
-	t.Cleanup(func() { s.stopInspection(); require.NoError(t, s.Close()) })
+	w := installManualWALV2Inspection(t, j, s, policy, failed)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	require.NoError(t, s.beginTestScanAndAppend(t, s.scrub))
+	require.NoError(t, s.beginTestScanAndAppend(t, w))
 	tampered := j.current
 	tampered.Tag[0] ^= 1
 	require.NoError(t, writeMVCCWALJournalRecord(j.dir, mvccWALCommitFile, tampered))
@@ -481,16 +479,36 @@ func TestMVCCWALV2InspectionRechecksReceiptBeforeCredit(t *testing.T) {
 	require.Len(t, failed, 1)
 }
 
+// These tests split scan completion from publication. They drive the scan
+// without the timer worker, which could otherwise publish it between steps.
+func installManualWALV2Inspection(t *testing.T, j *mvccWALJournal, s *nativeRaftStorage, policy walV2InspectionPolicy, failed chan<- error) *walV2Scrubber {
+	t.Helper()
+	w := &walV2Scrubber{policy: policy, quarantine: func(err error) { failed <- err }, checking: func(bool) {}}
+	w.recordVerified(time.Now())
+	w.setRecoveredPrefix(j)
+	s.scrub, j.inspection = w, w
+	t.Cleanup(func() {
+		s.mu.Lock()
+		_ = s.drainScrubLocked()
+		s.mu.Unlock()
+		require.NoError(t, s.Close())
+	})
+	return w
+}
+
 func (s *nativeRaftStorage) beginTestScanAndAppend(t *testing.T, w *walV2Scrubber) error {
 	t.Helper()
 	require.True(t, s.beginScanLocked(t.Context(), w))
+	job := w.active
 	b := s.mvccJournal.current.Boundary
 	require.NoError(t, s.saveLocked(nil, []*raftpb.Entry{testMVCCWALEntry(b.Last+1, b.Term, "concurrent append")}))
+	s.mu.Unlock()
+	defer s.mu.Lock()
 	select {
-	case <-w.active.finished:
-		return w.active.err
+	case <-job.finished:
+		return job.err
 	case <-time.After(3 * time.Second):
-		t.Fatal("reader blocked on the storage lock")
+		t.Fatal("reader did not finish after the append")
 	}
 	return nil
 }
@@ -653,11 +671,10 @@ func TestMVCCWALV2InspectionStopCancelsExclusiveCheck(t *testing.T) {
 func TestMVCCWALV2InspectionCancellationAtCompletion(t *testing.T) {
 	j, s := openObservedJournal(t)
 	failed := make(chan error, 1)
-	s.startInspection(walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 32 << 20, maxBytes: 32 << 20}, func(err error) { failed <- err }, func(bool) {})
-	t.Cleanup(func() { s.stopInspection(); require.NoError(t, s.Close()) })
+	policy := walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 32 << 20, maxBytes: 32 << 20}
+	w := installManualWALV2Inspection(t, j, s, policy, failed)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	w := s.scrub
 	require.NoError(t, s.beginTestScanAndAppend(t, w))
 	prefix, debt, start := w.bytePrefix, w.debt, w.lastVerified
 	job := w.active
