@@ -10,7 +10,7 @@ import (
 	"go.etcd.io/raft/v3/raftpb"
 )
 
-// Laboratory limits only. There is no server setting that enables v2.
+// Only explicitly converted groups and test fixtures use these limits.
 type walV2InspectionPolicy struct {
 	interval, maxAge time.Duration
 	rate             int64
@@ -20,7 +20,7 @@ type walV2InspectionPolicy struct {
 
 func (e *Engine) startWALV2Scrub() {
 	s, ok := nativeStorageFor(e.persist)
-	if !ok || s.mvccJournal == nil || !s.mvccJournal.experimentalV2 {
+	if !ok || s.mvccJournal == nil || !s.mvccJournal.canWriteV2() {
 		return
 	}
 	const interval = 10 * time.Second

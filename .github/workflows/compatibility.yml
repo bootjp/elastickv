@@ -58,7 +58,7 @@ jobs:
           mkdir "$RUNNER_TEMP/baseline-source"
           git archive "$baseline" | tar -x -C "$RUNNER_TEMP/baseline-source"
           (cd "$RUNNER_TEMP/baseline-source" && go build -o "$RUNNER_TEMP/elastickv-baseline" .)
-          go build -o "$RUNNER_TEMP/elastickv-candidate" .
+          bash scripts/walobserver/go.sh build -o "$RUNNER_TEMP/elastickv-candidate" .
           go build -o "$RUNNER_TEMP/raftadmin" ./cmd/raftadmin
       - name: Install Redis test client
         run: sudo apt-get install -y redis-tools
@@ -68,3 +68,9 @@ jobs:
         run: |
           go test ./store -run '^TestV2Only'
           bash scripts/mvcc-offline.sh test
+      - name: Check observed WAL recovery, isolation and offline conversion
+        env:
+          ELASTICKV_REQUIRE_WAL_OBSERVER: '1'
+        run: |
+          bash scripts/walobserver/go.sh test -count=1 -race -run '^Test(ElasticKVObserved|MVCCWALV2|PrivateLabWAL|WALJournal)' \
+            go.etcd.io/etcd/server/v3/storage/wal ./internal/raftengine/etcd ./internal/server

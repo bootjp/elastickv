@@ -161,7 +161,7 @@ func (s *nativeRaftStorage) saveLocked(state *raftpb.HardState, entries []*raftp
 	if s.mvccJournal != nil {
 		if s.mvccJournal.current.Version == mvccWALV2 {
 			writer, ok := any(s.w).(mvccWALV2Writer)
-			if !ok || s.w == nil || !s.mvccJournal.experimentalV2 {
+			if !ok || s.w == nil || !s.mvccJournal.canWriteV2() {
 				return errors.New("WAL v2 requires an explicitly enabled native observer")
 			}
 			return s.saveInspectedV2(state, entries, writer)

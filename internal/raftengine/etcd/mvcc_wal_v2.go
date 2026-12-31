@@ -199,10 +199,14 @@ func (j *mvccWALJournal) checkStartupVersion() error {
 	if err != nil {
 		return errors.Wrap(err, "read authenticated WAL commit")
 	}
-	if disk.Version != 0 && (!j.experimentalV2 || disk.Version != mvccWALV2) {
+	if disk.Version != 0 && (disk.Version != mvccWALV2 || !j.canWriteV2()) {
 		return errors.New("WAL receipt requires an explicitly supported version")
 	}
 	return nil
+}
+
+func (j *mvccWALJournal) canWriteV2() bool {
+	return (j.allowV2 || j.experimentalV2) && mvccWALV2Supported()
 }
 
 func (c mvccWALCommittedHash) writeV2(writer mvccWALV2Writer, p mvccWALPreparation, state *raftpb.HardState, entries []*raftpb.Entry) (mvccWALRecoveryBoundary, *mvccWALV2Cursor, error) {
@@ -218,4 +222,27 @@ func (c mvccWALCommittedHash) writeV2(writer mvccWALV2Writer, p mvccWALPreparati
 		return mvccWALRecoveryBoundary{}, nil, errors.WithStack(err)
 	}
 	return observer.finish()
+}
+
+// EnableConvertedWAL configures a server-owned provision to accept an
+// explicitly converted receipt. V1 and fresh introductions keep writing v1.
+func (r *MVCCRecovery) EnableConvertedWAL(verifyEverySave, unsupportedScope bool) error {
+	j := r.journal
+	j.allowV2, j.verifyEverySave = true, verifyEverySave
+	if err := j.checkStartupVersion(); err != nil {
+		return err
+	}
+	var current mvccWALRecoveryReceipt
+	err := readMVCCWALJournalRecord(j.dir, mvccWALCommitFile, &current)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || current.Version != mvccWALV2 {
+		return err
+	}
+	if unsupportedScope || j.introduction.provision.Introduced == ([32]byte{}) ||
+		j.certificate.receipt.Protected != (WALIdentity{}) || j.certificate.receipt.Enrollment.Peer != 0 {
+		return errors.New("WAL journal v2 requires an unencrypted group with completed independent provision")
+	}
+	return nil
 }

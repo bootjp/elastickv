@@ -27,7 +27,11 @@ COPY . .
 # Go build so `//go:embed all:dist` picks up the SPA assets.
 RUN rm -rf internal/admin/dist
 COPY --from=spa-build /spa/dist internal/admin/dist
-RUN CGO_ENABLED=0 go build -o /app .
+# The observer generator runs only in the builder. A mismatched etcd source
+# must fail the image build before a journal can be converted.
+RUN if ! command -v python3 >/dev/null; then \
+      apt-get update && apt-get install -y --no-install-recommends python3; \
+    fi && CGO_ENABLED=0 bash scripts/walobserver/go.sh build -o /app .
 
 FROM gcr.io/distroless/static:latest
 COPY --from=build /app /app

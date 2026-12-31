@@ -313,6 +313,9 @@ func (journal *mvccWALJournal) startOwnedWAL(cfg OpenConfig) error {
 	if err := journal.checkStartupVersion(); err != nil {
 		return err
 	}
+	if err := journal.checkConvertedWALConfig(cfg); err != nil {
+		return err
+	}
 	ctx := context.Background()
 	journal.certificate.encryption = MVCCRecoveryEncryption{Cipher: cfg.RaftCipher, RaftCutoverIndex: orInertCutover(cfg.RaftCutoverIndex)()}
 	if journal.introduction != nil {
@@ -330,6 +333,19 @@ func (journal *mvccWALJournal) startOwnedWAL(cfg OpenConfig) error {
 	}
 	if journal.experimentalV2 && journal.current.Version == 0 {
 		return journal.transitionV2(ctx)
+	}
+	return nil
+}
+
+func (journal *mvccWALJournal) checkConvertedWALConfig(cfg OpenConfig) error {
+	if journal.allowV2 && (cfg.RaftCipher != nil || cfg.RaftCutoverIndex != nil || cfg.NativeIdentity != nil) {
+		var current mvccWALRecoveryReceipt
+		if err := readMVCCWALJournalRecord(journal.dir, mvccWALCommitFile, &current); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if current.Version == mvccWALV2 {
+			return errors.New("WAL journal v2 does not support protected or encrypted groups")
+		}
 	}
 	return nil
 }

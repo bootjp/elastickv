@@ -1,4 +1,50 @@
-# Opt-in native WAL observer
+# Native WAL observer and offline journal conversion
+
+The release image builds the server with the pinned observer. A new binary
+continues to write v1 for every existing v1 group. The writer selection
+follows the authenticated local receipt, independently of the MVCC key
+format. An ordinary `go build .` lacks the observer and rejects v2.
+
+## Deployment sequence
+
+Build a rollback image with the observer before converting any replicas.
+First roll out the dual reader with every receipt still on v1. Use the
+[deployment procedure](../../deploy/automation/README.md) for image
+qualification and approval. A successful CI build does not qualify the
+offline migration. Verify the [release criteria](../../docs/design/2026_12_31_proposed_raft_wal_write_path.md#verification-and-release-criteria)
+and rehearse restoration from an independent backup on isolated storage.
+Keep the older v1-only image out of automatic rollback after conversion.
+
+For a **stopped** local group, use the same binary, Raft ID, data directory
+and independent recovery provision as the server. Confirm encryption is
+disabled and no keys or sidecars are required. Check the group and replica
+identities against the provision before invoking the command. Protected
+groups, learner enrollment, encrypted history, external restores and
+received snapshot generations are outside the converter's supported scope.
+
+```sh
+out=$(mktemp -d)
+bash scripts/walobserver/go.sh build -o "$out/elastickv" .
+"$out/elastickv" wal-journal convert --dir "$group_dir" --provision "$provision_dir" \
+  --group "$group_id" --raft-id "$raft_id" --unencrypted --direction upgrade
+```
+
+Start with one follower. Keep a healthy majority and wait for catch-up,
+normal client latency and a completed inspection before proceeding to
+another voter. Stop on any mismatch, loss of quorum, increasing lag,
+unavailable requests or unexpected leader movement. Keep the affected
+replica offline on corruption. Never clear a quarantine to continue rollout.
+
+On healthy v2 data, restart the observer-capable server with
+`ELASTICKV_WAL_V2_VERIFY_EVERY_SAVE=true` to resume independent verification
+on every save. For a binary downgrade, stop the replica and repeat the
+conversion command with `--direction rollback`. Verify the old reader
+against a disposable copy of the resulting group before resuming. A
+received snapshot can make reverse conversion impossible. In that case
+retain the dual reader and use a verified rebuild. Do not copy old receipts
+over the current WAL or retry with an older server.
+
+## Build the observer for tests
 
 Run from the ElasticKV root with Python 3.9+ and the repository's Go toolchain.
 The pinned etcd v3.7.4 modules must already be in `go env GOMODCACHE`.
@@ -38,9 +84,8 @@ cut decisions.
 
 ## Run the isolated storage experiment
 
-Use the same temporary directory built above. The ElasticKV activator is
-private to package tests. Building a normal server with the overlay alone
-does not migrate a replica. Never point an experiment at a live directory.
+Use the same temporary directory built above. The automatic transition
+is private to package tests. Never point an experiment at a live directory.
 
 ```sh
 go test -modfile="$out/walobserver/observer.mod" \
@@ -79,20 +124,20 @@ over damaged storage. A checkpoint verifies the old interval before changing
 bases. Redo and restart independently verify the selected bytes. An error
 after preparation blocks further saves and apply authorization until recovery.
 
-## Inspection and offline conversion in the lab
+## Inspection limits
 
-An engine using the experimental v2 journal schedules an inspection every
+An engine using the v2 journal schedules an inspection every
 10 seconds. The worker pins the committed interval and targets 32 MiB/s.
 Writes after the pin still need verification. If 32 MiB of writes accrue
 or the last verification is a minute old, the engine pauses admission for
 a synchronous check. New client operations may return Unavailable during
-that check. These lab thresholds can put disk reads back on the write path.
+that check. These thresholds can put disk reads back on the write path.
 
 A failed check stops the affected engine and blocks further acknowledgments.
 The three-voter test damages one replica and checks that the surviving pair
 can commit. Quarantine does not remove or rebuild a member.
 
-The test-only converter takes exclusive ownership of an offline replica,
+The converter takes exclusive ownership of an offline replica,
 settles pending recovery, and checks the WAL against native replay. It
 archives the current receipt and publishes a new receipt for the current
 data, including writes made after upgrade. Rollback can fail if a snapshot
@@ -100,5 +145,5 @@ depends on v2, encryption metadata needs separate recovery, or the legacy
 reader cannot safely replay a cut. Never restore an archived receipt over
 newer writes.
 
-There is no production switch or operator conversion command. Do not deploy
-this experiment. The full-readback benchmark control is for healthy replicas.
+The full-readback benchmark control is for healthy replicas. A successful
+storage benchmark alone does not demonstrate a safe rollout.

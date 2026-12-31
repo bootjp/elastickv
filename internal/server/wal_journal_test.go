@@ -1,0 +1,176 @@
+package server
+
+import (
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+
+	"github.com/bootjp/elastickv/internal/clusterbootstrap"
+	"github.com/bootjp/elastickv/internal/encryptionwiring"
+	"github.com/bootjp/elastickv/internal/noderuntime"
+	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/monitoring"
+	pb "github.com/bootjp/elastickv/proto"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestWALJournalOperatorServerRoundTrip(t *testing.T) {
+	t.Setenv("ELASTICKV_MVCC_ASYNC_STORAGE", "1")
+	f := seedProvisionedMVCCGroup(t, false)
+	// Local checkpoints independently reread WAL in both modes.
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "10000")
+	registry := monitoring.NewRegistry(f.id, f.group.Address)
+	commit := filepath.Join(f.dir, "mvcc-wal.commit")
+	args := []string{"wal-journal", "convert", "--dir", f.dir, "--provision", f.provisionDir,
+		"--group", strconv.FormatUint(f.group.ID, 10), "--raft-id", f.id, "--unencrypted", "--direction"}
+	convert := func(direction string) error {
+		t.Helper()
+		handled, err := DispatchBootstrapOperator(append(args, direction), io.Discard)
+		require.True(t, handled)
+		return err
+	}
+	open := func(sidecar string) (*clusterbootstrap.GroupRuntime, error) {
+		t.Helper()
+		factory, err := newRaftFactory(noderuntime.RaftEngineEtcd, registry)
+		require.NoError(t, err)
+		r, _, err := buildShardGroups(f.id, f.root, []noderuntime.GroupSpec{f.group}, false, false,
+			noderuntime.BootstrapConfig{}, factory, nil, kv.NewHLC(), nil, nil, nil, sidecar, encryptionwiring.WriteWiring{}, nil)
+		if err != nil {
+			return nil, err
+		}
+		require.Len(t, r, 1)
+		t.Cleanup(r[0].Close)
+		return r[0], nil
+	}
+	requireVersion := func(want int) {
+		t.Helper()
+		body, err := os.ReadFile(commit)
+		require.NoError(t, err)
+		var r struct{ Version int }
+		require.NoError(t, json.Unmarshal(body, &r))
+		require.Equal(t, want, r.Version)
+	}
+
+	require.Error(t, convert("upgrade"), "a pending provision cannot be converted")
+	live, err := open("")
+	require.NoError(t, err)
+	requireVersion(0)
+	require.Error(t, convert("upgrade"), "conversion requires a stopped replica")
+	live.Close()
+
+	original, err := os.ReadFile(commit)
+	require.NoError(t, err)
+	err = convert("upgrade")
+	if err != nil && err.Error() == "native WAL observer unavailable" && os.Getenv("ELASTICKV_REQUIRE_WAL_OBSERVER") != "1" {
+		after, readErr := os.ReadFile(commit)
+		require.NoError(t, readErr)
+		require.Equal(t, original, after)
+		return
+	}
+	require.NoError(t, err)
+	checkWALJournalConversionRejections(t, f, commit)
+	require.NoError(t, convert("upgrade"), "conversion is idempotent")
+	requireVersion(2)
+
+	_, err = open(filepath.Join(t.TempDir(), "keys.json"))
+	require.ErrorContains(t, err, "unencrypted group")
+	for _, verify := range []bool{false, true} {
+		t.Setenv(walV2VerifyEverySaveEnv, strconv.FormatBool(verify))
+		live, err = open("")
+		require.NoError(t, err)
+		before := getWALReadbacks(t, registry)
+		key := "after-conversion-" + strconv.FormatBool(verify)
+		payload, err := proto.Marshal(&pb.RaftCommand{Requests: []*pb.Request{{Ts: 99,
+			Mutations: []*pb.Mutation{{Op: pb.Op_PUT, Key: []byte(key), Value: []byte("v2")}},
+		}}})
+		require.NoError(t, err)
+		_, err = live.Engine.Propose(t.Context(), payload)
+		require.NoError(t, err)
+		live.Close()
+		after := getWALReadbacks(t, registry)
+		if verify {
+			require.Greater(t, after, before)
+		} else {
+			require.Equal(t, before, after)
+		}
+	}
+
+	live, err = open("")
+	require.NoError(t, err)
+	value, err := live.Store.GetAt(t.Context(), []byte("after-conversion-false"), 99)
+	require.NoError(t, err)
+	require.Equal(t, "v2", string(value))
+	live.Close()
+	requireVersion(2)
+
+	require.NoError(t, convert("rollback"))
+	require.NoError(t, convert("rollback"), "rollback is idempotent")
+	requireVersion(0)
+	live, err = open("")
+	require.NoError(t, err)
+	value, err = live.Store.GetAt(t.Context(), []byte("after-conversion-true"), 99)
+	require.NoError(t, err)
+	require.Equal(t, "v2", string(value))
+}
+
+func getWALReadbacks(t *testing.T, registry *monitoring.Registry) uint64 {
+	t.Helper()
+	families, err := registry.Gatherer().Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() != "elastickv_raft_phase_duration_seconds" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "phase" && label.GetValue() == "wal_readback" {
+					return metric.GetHistogram().GetSampleCount()
+				}
+			}
+		}
+	}
+	t.Fatal("WAL readback histogram is missing")
+	return 0
+}
+
+func checkWALJournalConversionRejections(t *testing.T, f provisionedMVCCGroupFixture, commit string) {
+	t.Helper()
+	canonical, err := os.ReadFile(commit)
+	require.NoError(t, err)
+	check := func(id, unencrypted, message string, expected []byte) {
+		t.Helper()
+		args := []string{"wal-journal", "convert", "--dir", f.dir, "--provision", f.provisionDir,
+			"--group", strconv.FormatUint(f.group.ID, 10), "--raft-id", id, "--direction", "rollback"}
+		if unencrypted != "" {
+			args = append(args, unencrypted)
+		}
+		handled, err := DispatchBootstrapOperator(args, io.Discard)
+		require.True(t, handled)
+		require.ErrorContains(t, err, message)
+		body, err := os.ReadFile(commit)
+		require.NoError(t, err)
+		require.Equal(t, expected, body)
+	}
+
+	check(f.id, "", "explicit --unencrypted", canonical)
+	check("wrong-replica", "--unencrypted", "different Raft group or replica", canonical)
+	sidecar := filepath.Join(f.dir, "encryption", "keys.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(sidecar), 0o700))
+	require.NoError(t, os.WriteFile(sidecar, []byte("{}"), 0o600))
+	check(f.id, "--unencrypted", "local encryption sidecar", canonical)
+	require.NoError(t, os.Remove(sidecar))
+
+	stage := filepath.Join(f.dir, ".mvcc-received-wal")
+	require.NoError(t, os.Mkdir(stage, 0o700))
+	check(f.id, "--unencrypted", "snapshot generation exchange", canonical)
+	require.NoError(t, os.Remove(stage))
+
+	corrupted := []byte("{")
+	require.NoError(t, os.WriteFile(commit, corrupted, 0o600))
+	check(f.id, "--unencrypted", "unexpected end of JSON input", corrupted)
+	require.NoError(t, os.WriteFile(commit, canonical, 0o600))
+}

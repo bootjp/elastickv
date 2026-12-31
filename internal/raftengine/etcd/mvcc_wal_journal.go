@@ -41,9 +41,10 @@ type mvccWALPreparation struct {
 }
 
 type mvccWALJournal struct {
-	// Only selected by the isolated WAL experiment. Never infer a format
-	// change from async storage, a new binary, or the MVCC key version.
+	// experimentalV2 requests automatic conversion in laboratory fixtures.
+	// allowV2 accepts only an explicitly converted journal at startup.
 	experimentalV2  bool
+	allowV2         bool
 	verifyEverySave bool
 	observeReadback func(float64)
 	inspection      *walV2Scrubber
