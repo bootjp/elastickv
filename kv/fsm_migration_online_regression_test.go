@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
@@ -21,6 +22,11 @@ func onlineRegressionSession() store.OnlineMigrationSession {
 
 func onlineRegressionFSM(t *testing.T, sealed bool) (*kvFSM, store.MVCCStore) {
 	t.Helper()
+	return onlineRegressionFSMForSession(t, sealed, onlineRegressionSession())
+}
+
+func onlineRegressionFSMForSession(t *testing.T, sealed bool, session store.OnlineMigrationSession) (*kvFSM, store.MVCCStore) {
+	t.Helper()
 	st := g17OpenStore(t, t.TempDir())
 	f := g17FSM(t, st, WithRouteHistory(nil, 1))
 	require.NoError(t, f.RecordAppliedConfiguration(9))
@@ -29,10 +35,10 @@ func onlineRegressionFSM(t *testing.T, sealed bool) (*kvFSM, store.MVCCStore) {
 	writer, ok := st.(store.MigrationTargetReadinessRaftWriter)
 	require.True(t, ok)
 	require.NoError(t, applier.ApplyRaftEntry(t.Context(), 10, func(ctx context.Context) error {
-		if err := store.StartOnlineMigrationSession(ctx, st, onlineRegressionSession()); err != nil {
+		if err := store.StartOnlineMigrationSession(ctx, st, session); err != nil {
 			return err
 		}
-		return writer.ApplyTargetStagedReadinessAt(ctx, store.TargetStagedReadinessState{JobID: 9, MigrationJobID: 9, Armed: true, TrackWrites: true, SourceWriteFence: sealed, RetentionPinTS: 1, MinWriteTSExclusive: 1, RouteStart: []byte("m"), RouteEnd: []byte("z")}, 10)
+		return writer.ApplyTargetStagedReadinessAt(ctx, store.TargetStagedReadinessState{JobID: 9, MigrationJobID: 9, Armed: true, TrackWrites: true, SourceWriteFence: sealed, RetentionPinTS: 1, MinWriteTSExclusive: 1, RouteStart: session.RouteStart, RouteEnd: session.RouteEnd}, 10)
 	}))
 	if sealed {
 		require.NoError(t, applier.ApplyRaftEntry(t.Context(), 11, func(ctx context.Context) error { _, err := store.SealOnlineMigrationSession(ctx, st, 9, 9); return err }))
@@ -259,4 +265,52 @@ func TestOnlineTrackerOwnershipGeneration(t *testing.T) {
 	require.NoError(t, err)
 	_, err = store.DecodeOnlineMigrationManifest(corrupt)
 	require.ErrorIs(t, err, store.ErrMigrationCaptureCorrupt)
+}
+
+func TestOnlineCaptureUsesOwnedTransactionRange(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		sealed  bool
+		blocked bool
+	}{
+		{name: "disjoint capturing range"},
+		{name: "disjoint sealed range", sealed: true},
+		{name: "intersecting sealed range", sealed: true, blocked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			migration := onlineRegressionSession()
+			if tc.blocked {
+				migration.RouteEnd = []byte("zz")
+			}
+			f, st := onlineRegressionFSMForSession(t, tc.sealed, migration)
+			ctx := t.Context()
+			frames := ownerRecoveryFrames(t, raftengine.NativeConfiguration{Index: 9, Voters: []uint64{1}})
+			control, ok := st.(store.ReplicatedControlStore)
+			require.True(t, ok)
+			_, err := control.ApplyReplicatedControlState(ctx, ownerFormat.key, frames[1], 12)
+			require.NoError(t, err)
+
+			f.SetApplyIndex(13)
+			prepared := f.Apply(frames[2])
+			if tc.blocked {
+				requireOnlineVerdict(t, prepared, ErrRouteWriteFenced)
+				_, err := st.GetAt(ctx, txnLockKey([]byte("z")), 30)
+				require.ErrorIs(t, err, store.ErrKeyNotFound)
+				return
+			}
+			require.Nil(t, prepared, "PREPARE at the exclusive upper bound is outside the moving range")
+			f.SetApplyIndex(14)
+			require.Nil(t, f.Apply(frames[3]), "COMMIT outside the range must finish")
+			value, err := st.GetAt(ctx, []byte("z"), 30)
+			require.NoError(t, err)
+			require.Equal(t, []byte("original"), value)
+
+			session, err := store.ReadOnlineMigrationSession(ctx, st, 9)
+			require.NoError(t, err)
+			require.Empty(t, session.Invalid)
+			require.Equal(t, tc.sealed, session.Sealed)
+			require.Zero(t, session.Sequence)
+		})
+	}
 }
