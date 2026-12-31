@@ -757,7 +757,7 @@ func (s *nativeRaftStorage) prepareReceivedSnapshot(ctx context.Context, rd etcd
 	if err := validateMVCCReceivedReady(j.current.Boundary, rd); err != nil {
 		return nil, err
 	}
-	if err := j.loadCurrentWAL(ctx); err != nil {
+	if err := s.verifyBeforeWALChangeLocked(ctx); err != nil {
 		return nil, err
 	}
 	if err := s.persistRaftSnapshotFile(rd.Snapshot); err != nil {
@@ -774,7 +774,11 @@ func (s *nativeRaftStorage) prepareReceivedSnapshot(ctx context.Context, rd etcd
 	if err != nil {
 		return nil, err
 	}
-	return j.sealSnapshotGeneration(observed, peers, config, request)
+	stamp, err := j.sealSnapshotGeneration(observed, peers, config, request)
+	if err == nil && s.scrub != nil {
+		s.scrub.replacing = true
+	}
+	return stamp, err
 }
 
 func (j *mvccWALJournal) sealSnapshotGeneration(observed mvccWALRecoveryBoundary, peers []Peer,
@@ -966,6 +970,9 @@ func (j *mvccWALJournal) publishReceivedWAL(ctx context.Context, next mvccWALRec
 func (s *nativeRaftStorage) reopenReceivedWAL(ctx context.Context, identity *WALIdentity) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.drainScrubLocked(); err != nil {
+		return err
+	}
 	if err := s.Storage.Close(); err != nil {
 		return errors.WithStack(err)
 	}
@@ -982,6 +989,7 @@ func (s *nativeRaftStorage) reopenReceivedWAL(ctx context.Context, identity *WAL
 	}
 	s.w = w
 	s.Storage = etcdstorage.NewStorage(s.logger, w, snap.New(s.logger, s.snapDir))
+	s.resetScrubLocked()
 	if s.verifiedRouteState != nil {
 		return s.verifiedRouteState.recover(&state)
 	}

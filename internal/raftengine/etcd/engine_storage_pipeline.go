@@ -1081,7 +1081,7 @@ func (e *Engine) runStoragePipeline() {
 
 func (e *Engine) preparePipelineTurn() (bool, error) {
 	p := e.storagePipeline
-	if failure := p.firstFailure(nil); failure != nil {
+	if failure := p.firstFailure(e.walV2QuarantineError()); failure != nil {
 		e.retirePipelineAfterFailure(failure)
 		return false, nil
 	}
@@ -1247,7 +1247,7 @@ func (e *Engine) selectPipelineEvent(tick <-chan time.Time, completions *pipelin
 func (e *Engine) waitPipelineEvent(inputs pipelineInputStreams, completions *pipelineCompletionStreams) error {
 	select {
 	case <-inputs.close:
-		e.beginPipelineShutdown(nil)
+		e.beginPipelineShutdown(e.walV2QuarantineError())
 	case <-inputs.tick:
 		e.tickPipeline()
 	case request := <-inputs.proposal:
@@ -1274,7 +1274,9 @@ func (e *Engine) handlePipelineAdmin() {
 	}
 	select {
 	case request := <-e.adminCh:
-		if e.configurationTransition.Load() {
+		if err := e.walV2AdmissionError(); err != nil {
+			request.done <- adminResult{err: err}
+		} else if e.configurationTransition.Load() {
 			request.done <- adminResult{err: errors.WithStack(errMembershipConfChangePending)}
 		} else {
 			e.admitPipelineAdmin(request)
@@ -1330,6 +1332,10 @@ func (e *Engine) handlePipelineProposal(request proposalRequest) {
 }
 
 func (e *Engine) handlePipelineRead(request readRequest) {
+	if err := e.walV2AdmissionError(); err != nil {
+		request.done <- readResult{err: err}
+		return
+	}
 	if failure := e.storagePipeline.firstFailure(nil); failure != nil {
 		request.done <- readResult{err: failure}
 		return

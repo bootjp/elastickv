@@ -1,0 +1,133 @@
+package etcd
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/kv"
+	"github.com/bootjp/elastickv/store"
+	"github.com/stretchr/testify/require"
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+func TestMVCCWALV2QuarantineStopsIdleEngine(t *testing.T) {
+	for _, async := range []bool{false, true} {
+		name := "sync"
+		if async {
+			name = "async"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			_, receipt := seedMVCCStartupReceipt(t, dir)
+			st, err := store.OpenRecoveredRaftPebbleStore(filepath.Join(dir, "fsm.db"))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, st.Close()) })
+			cfg := testMVCCStartupConfig(dir, nil, NewGRPCTransport(nil))
+			attachTestMVCCCertificate(t, &cfg, receipt)
+			j := &mvccWALJournal{dir: dir, certificate: *cfg.mvccStartupCertificate}
+			require.NoError(t, j.initialize(t.Context()))
+			cfg.mvccStartupCertificate, cfg.mvccWALJournal, cfg.asyncMVCCStorage = nil, j, async
+			cfg.StateMachine = kv.NewKvFSMWithHLC(st, kv.NewHLC(), testMVCCActivationAuthorizer(),
+				kv.WithAuthenticatedMVCCStartup(func(_ context.Context, a store.MVCCActivation, commit uint64) ([32]byte, error) {
+					return j.current.verifyStartupCut(a.Group, a.Index, a.Term, commit, a.Lineage, a.EntryDigest)
+				}))
+			e, err := Open(t.Context(), cfg)
+			require.NoError(t, err)
+			fault := errors.New("test disk mismatch")
+			t.Cleanup(func() { require.ErrorIs(t, e.Close(), fault) })
+			require.Equal(t, raftengine.StateLeader, e.State())
+			e.walV2Checking.Store(true)
+			_, err = e.Propose(t.Context(), nil)
+			require.Equal(t, codes.Unavailable, status.Code(err))
+			_, err = e.LinearizableRead(t.Context())
+			require.Equal(t, codes.Unavailable, status.Code(err))
+			require.True(t, e.ReadinessState().Restoring)
+			e.walV2Checking.Store(false)
+
+			native, ok := nativeStorageFor(e.persist)
+			require.True(t, ok)
+			native.mu.Lock()
+			j.pending = true
+			e.quarantineWALV2(fault)
+			native.mu.Unlock()
+			e.quarantineWALV2(errors.New("later fault"))
+			require.Equal(t, raftengine.StateShutdown, e.State())
+			require.True(t, e.LastQuorumAck().IsZero())
+			require.ErrorIs(t, e.Err(), fault)
+			_, err = e.Propose(t.Context(), nil)
+			require.ErrorIs(t, err, fault)
+			select {
+			case <-e.Done():
+			case <-time.After(5 * time.Second):
+				t.Fatal("idle engine did not stop after WAL quarantine")
+			}
+		})
+	}
+}
+
+func TestMVCCWALV2DispatchedProposalResult(t *testing.T) {
+	for _, quarantine := range []bool{false, true} {
+		name := "checking"
+		if quarantine {
+			name = "quarantined"
+		}
+		t.Run(name, func(t *testing.T) {
+			e := &Engine{proposeCh: make(chan proposalRequest), closeCh: make(chan struct{}), doneCh: make(chan struct{})}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			results := make(chan proposalResult, 1)
+			go func() {
+				result, err := e.Propose(ctx, []byte("mutation"))
+				results <- proposalResult{result: result, err: err}
+			}()
+			select {
+			case request := <-e.proposeCh:
+				committed := proposalResult{result: &raftengine.ProposalResult{CommitIndex: 5}}
+				if quarantine {
+					e.quarantineWALV2(errors.New("test disk mismatch"))
+				} else {
+					e.walV2Checking.Store(true)
+				}
+				request.done <- committed
+			case <-ctx.Done():
+				t.Fatal("proposal never reached the owner")
+			}
+			result := <-results
+			if quarantine {
+				require.ErrorIs(t, result.err, raftengine.ErrLeadershipLost)
+				require.Nil(t, result.result)
+			} else {
+				require.NoError(t, result.err)
+				require.Equal(t, uint64(5), result.result.CommitIndex)
+			}
+		})
+	}
+}
+
+func TestMVCCWALV2QuarantineFreezesPendingDiskCompletion(t *testing.T) {
+	e := newOwnedPipelineApplyWitness(t, newPipelineFailureFSM(nil))
+	e.closeCh = make(chan struct{})
+	p := e.storagePipeline
+	require.NoError(t, e.rawNode.Step(&raftpb.Message{
+		Type: messageTypePtr(raftpb.MsgApp), From: uint64Ptr(1), To: uint64Ptr(2),
+		Term: uint64Ptr(2), Index: uint64Ptr(1), LogTerm: uint64Ptr(1), Commit: uint64Ptr(2),
+		Entries: []*raftpb.Entry{{Index: uint64Ptr(2), Term: uint64Ptr(2)}},
+	}))
+	require.NoError(t, e.foldPipelineReady())
+	require.NoError(t, p.flush())
+	completion := awaitOwnedPipelineCompletion(t, p.disk)
+	require.NoError(t, completion.err)
+	before := p.diskRetired
+	fault := errors.New("test disk mismatch")
+	e.quarantineWALV2(fault)
+	require.ErrorIs(t, e.completePipelineDisk(completion), fault)
+	require.Equal(t, before, p.diskRetired)
+	require.Empty(t, p.applyDeferred)
+	require.ErrorIs(t, e.routePipelineResponses([]*raftpb.Message{{Type: messageTypePtr(raftpb.MsgAppResp)}}), fault)
+}

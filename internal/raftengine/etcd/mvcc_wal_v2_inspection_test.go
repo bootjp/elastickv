@@ -1,0 +1,179 @@
+package etcd
+
+import (
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/stretchr/testify/require"
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
+)
+
+// Let the running worker discover a faulty replica without any new proposals
+// or administrative health check. The other two voters must still commit.
+func TestMVCCWALV2InspectionIsolatesOneVoter(t *testing.T) {
+	if !mvccWALV2Supported() {
+		t.Skip("requires the native WAL writer -overlay")
+	}
+	t.Run("sync-follower", func(t *testing.T) { checkWALV2FaultyVoter(t, false, 2) })
+	t.Run("async-leader", func(t *testing.T) { checkWALV2FaultyVoter(t, true, 0) })
+}
+
+func checkWALV2FaultyVoter(t *testing.T, async bool, victim int) {
+	t.Helper()
+	cluster, replicas := openInspectedCluster(t)
+	cluster.reopenWALV2TestStores()
+	cluster.openWALV2TestEngines(replicas, async)
+	leader := cluster.requireLeader(0)
+	const marker = "isolated WAL corruption marker"
+	cluster.waitForAllApplied(proposeWALV2TestValue(t, leader.engine, 2, marker))
+	target := cluster.nodes[victim]
+	engine := target.engine
+	native, ok := nativeStorageFor(engine.persist)
+	require.True(t, ok)
+	func() {
+		native.mu.Lock()
+		defer native.mu.Unlock()
+		require.NotNil(t, native.scrub)
+		damageV2Entry(t, native.mvccJournal, marker)
+	}()
+	select {
+	case <-engine.Done():
+	case <-time.After(25 * time.Second):
+		t.Fatal("background verification did not stop damaged voter")
+	}
+	target.adminEngine.Store(nil)
+	target.engine = nil
+	require.ErrorContains(t, engine.Close(), "WAL v2 quarantine")
+	require.Error(t, engine.CheckServing(t.Context()))
+	require.Equal(t, raftengine.StateShutdown, engine.State())
+	require.True(t, replicas[victim].journal.pending)
+	_, err := engine.Propose(t.Context(), []byte("forbidden"))
+	require.Error(t, err)
+	_, err = engine.LinearizableRead(t.Context())
+	require.Error(t, err)
+	live := append([]*transportTestNode(nil), cluster.nodes[:victim]...)
+	live = append(live, cluster.nodes[victim+1:]...)
+	survivor := waitForLeaderNode(t, live)
+	committed := proposeWALV2TestValue(t, survivor.engine, 3, "surviving majority")
+	for _, node := range live {
+		require.Eventually(t, func() bool { return node.engine.AppliedIndex() >= committed }, 5*time.Second, 20*time.Millisecond)
+	}
+	for i, st := range cluster.stores {
+		if i == victim {
+			continue
+		}
+		value, err := st.GetAt(t.Context(), []byte("wal-v2"), 3)
+		require.NoError(t, err)
+		require.Equal(t, "surviving majority", string(value))
+	}
+}
+
+func TestMVCCWALV2InspectionBudgets(t *testing.T) {
+	for _, mode := range []string{"age", "bytes"} {
+		t.Run(mode, func(t *testing.T) {
+			j, s := openObservedJournal(t)
+			policy := walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 1, maxBytes: 1 << 20}
+			if mode == "age" {
+				policy.maxAge = 150 * time.Millisecond
+			} else {
+				policy.maxBytes = 1
+			}
+			var checks atomic.Int64
+			var busy atomic.Bool
+			failed := make(chan error, 1)
+			s.startInspection(policy, func(e error) { failed <- e }, func(check bool) {
+				busy.Store(check)
+				if check {
+					checks.Add(1)
+				}
+			})
+			t.Cleanup(func() { s.stopInspection(); require.NoError(t, s.Close()) })
+			b := j.current.Boundary
+			// The asynchronous read is deliberately too slow to meet the budget.
+			require.True(t, s.inspectOnce(t.Context(), s.scrub, true))
+			if mode == "bytes" {
+				require.NoError(t, s.Save(nil, []*raftpb.Entry{testMVCCWALEntry(b.Last+1, b.Term, "force check")}))
+			}
+			require.Eventually(t, func() bool { return checks.Load() > 0 && !busy.Load() }, 4*time.Second, time.Millisecond)
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			require.Nil(t, s.scrub.active)
+			require.Zero(t, s.scrub.debt)
+			require.Empty(t, failed)
+			require.False(t, j.pending)
+		})
+	}
+}
+
+func TestMVCCWALV2InspectionCheckpointDrainsReader(t *testing.T) {
+	j, s := openObservedJournal(t)
+	b := j.current.Boundary
+	i := b.Commit + 1
+	require.NoError(t, s.Save(&raftpb.HardState{Term: proto.Uint64(b.Term + 1), Commit: proto.Uint64(i)}, []*raftpb.Entry{testMVCCWALEntry(i, b.Term+1, "base")}))
+	failed := make(chan error, 1)
+	s.startInspection(walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 1, maxBytes: 1 << 20}, func(err error) { failed <- err }, func(bool) {})
+	t.Cleanup(func() { s.stopInspection(); require.NoError(t, s.Close()) })
+	require.True(t, s.inspectOnce(t.Context(), s.scrub, true))
+	s.mu.Lock()
+	job := s.scrub.active
+	s.mu.Unlock()
+	require.NotNil(t, job)
+	require.NoError(t, s.SaveSnap(&raftpb.Snapshot{Metadata: testSnapshotMetadata(i, b.Term+1, []uint64{1}), Data: []byte("base")}))
+	select {
+	case <-job.finished:
+	default:
+		t.Fatal("checkpoint left the old reader running")
+	}
+	require.Empty(t, job.pin.segments)
+	require.Empty(t, failed)
+	require.NoError(t, s.Save(nil, []*raftpb.Entry{testMVCCWALEntry(i+1, b.Term+1, "after checkpoint")}))
+}
+
+// An append after pinning is valid. It cannot extend the deadline for
+// checking unused padding that a constantly moving head would always skip.
+func TestMVCCWALV2InspectionMovingHeadRetainsDeadline(t *testing.T) {
+	j, s := openObservedJournal(t)
+	failed := make(chan error, 1)
+	policy := walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 32 << 20, maxBytes: 32 << 20}
+	s.startInspection(policy, func(err error) { failed <- err }, func(bool) {})
+	t.Cleanup(func() { s.stopInspection(); require.NoError(t, s.Close()) })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w := s.scrub
+	start := w.lastVerified
+	require.NoError(t, s.beginTestScanAndAppend(t, w))
+	require.NoError(t, s.finishScanLocked(false))
+	require.Equal(t, start, w.lastVerified)
+	require.Positive(t, w.debt)
+	expected := j.current
+	b := expected.Boundary
+	f, err := os.OpenFile(filepath.Join(j.dir, walDirName, b.LastSegment), os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = f.WriteAt([]byte{1}, b.LastRecordEnd+1024)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	w.lastVerified = time.Now().Add(-policy.maxAge)
+	require.Error(t, s.saveLocked(nil, []*raftpb.Entry{testMVCCWALEntry(b.Last+1, b.Term, "must not write")}))
+	require.Equal(t, expected, j.current)
+	require.True(t, j.pending)
+	require.Len(t, failed, 1)
+}
+
+func (s *nativeRaftStorage) beginTestScanAndAppend(t *testing.T, w *walV2Scrubber) error {
+	t.Helper()
+	require.True(t, s.beginScanLocked(t.Context(), w))
+	b := s.mvccJournal.current.Boundary
+	require.NoError(t, s.saveLocked(nil, []*raftpb.Entry{testMVCCWALEntry(b.Last+1, b.Term, "concurrent append")}))
+	select {
+	case <-w.active.finished:
+		return w.active.err
+	case <-time.After(3 * time.Second):
+		t.Fatal("reader blocked on the storage lock")
+	}
+	return nil
+}

@@ -1,0 +1,309 @@
+package etcd
+
+import (
+	"context"
+	"time"
+
+	"github.com/cockroachdb/errors"
+	"go.etcd.io/raft/v3/raftpb"
+)
+
+// Laboratory limits only. There is no server setting that enables v2.
+type walV2InspectionPolicy struct {
+	interval, maxAge time.Duration
+	rate             int64
+	maxBytes         uint64
+}
+
+func (e *Engine) startWALV2Scrub() {
+	s, ok := nativeStorageFor(e.persist)
+	if !ok || s.mvccJournal == nil || !s.mvccJournal.experimentalV2 {
+		return
+	}
+	const interval = 10 * time.Second
+	const limit = 32 << 20
+	s.startInspection(walV2InspectionPolicy{
+		interval: interval, maxAge: time.Minute, rate: limit, maxBytes: limit,
+	}, e.quarantineWALV2, e.walV2Checking.Store)
+}
+
+func (e *Engine) stopWALV2Scrub() {
+	if s, ok := nativeStorageFor(e.persist); ok {
+		s.stopInspection()
+	}
+}
+
+// All fields except the cancellation function and done channel are protected
+// by nativeRaftStorage.mu. A scan owns its pin until it closes finished.
+// Padding uses only TryLock. The worker must never wait for mu while a
+// checkpoint or a budget check holds it and waits for finished.
+type walV2Scrubber struct {
+	policy       walV2InspectionPolicy
+	cancel       context.CancelFunc
+	done         chan struct{}
+	quarantine   func(error)
+	checking     func(bool)
+	active       *walV2Scan
+	failure      error
+	replacing    bool
+	lastVerified time.Time
+	debt         uint64
+}
+
+type walV2Scan struct {
+	pin      *mvccWALV2Pin
+	cancel   context.CancelFunc
+	started  time.Time
+	afterPin uint64
+	finished chan struct{}
+	err      error
+}
+
+func (s *nativeRaftStorage) startInspection(policy walV2InspectionPolicy, quarantine func(error), checking func(bool)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.scrub != nil || s.mvccJournal.current.Version != mvccWALV2 {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	w := &walV2Scrubber{policy: policy, quarantine: quarantine, checking: checking, cancel: cancel, done: make(chan struct{}), lastVerified: time.Now()}
+	s.scrub = w
+	go s.runInspection(ctx, w)
+}
+
+func (s *nativeRaftStorage) stopInspection() {
+	s.mu.Lock()
+	w := s.scrub
+	if w != nil {
+		w.cancel()
+	}
+	s.mu.Unlock()
+	if w != nil {
+		<-w.done
+	}
+}
+
+func (s *nativeRaftStorage) runInspection(ctx context.Context, w *walV2Scrubber) {
+	defer close(w.done)
+	ticker := time.NewTicker(w.policy.interval)
+	defer ticker.Stop()
+	for {
+		s.mu.Lock()
+		var completed <-chan struct{}
+		if w.active != nil {
+			completed = w.active.finished
+		}
+		due := time.Until(w.lastVerified.Add(w.policy.maxAge))
+		if w.replacing || s.mvccJournal.pending {
+			due = w.policy.maxAge
+		}
+		s.mu.Unlock()
+		deadline := time.NewTimer(due)
+		start := false
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+			start = true
+		case <-deadline.C:
+		case <-completed:
+		}
+		deadline.Stop()
+		if !s.inspectOnce(ctx, w, start) {
+			return
+		}
+	}
+}
+
+func (s *nativeRaftStorage) inspectOnce(ctx context.Context, w *walV2Scrubber, start bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx.Err() != nil || w.failure != nil || s.mvccJournal.pending {
+		_ = s.drainScrubLocked()
+		return false
+	}
+	if w.replacing {
+		return true
+	}
+	if err := s.finishScanLocked(false); err != nil {
+		return false
+	}
+	if err := s.checkBudgetLocked(); err != nil {
+		return false
+	}
+	if start && w.active == nil {
+		return s.beginScanLocked(ctx, w)
+	}
+	return true
+}
+
+func (s *nativeRaftStorage) beginScanLocked(ctx context.Context, w *walV2Scrubber) bool {
+	pin, err := pinMVCCWALV2(ctx, s.mvccJournal)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			_ = s.failInspectionLocked(err)
+		}
+		return false
+	}
+	scanCtx, cancel := context.WithCancel(ctx)
+	job := &walV2Scan{pin: pin, started: time.Now(), finished: make(chan struct{}), cancel: cancel}
+	w.active = job
+	go func() {
+		defer close(job.finished)
+		job.err = pin.scan(scanCtx, w.policy.rate)
+		if job.err == nil {
+			job.err = pin.scanIdleTail(s)
+		}
+	}()
+	return true
+}
+
+// Join before replacing a generation or dropping any part of a verified
+// interval. A real error already returned by the scanner wins over cancel.
+func (s *nativeRaftStorage) drainScrubLocked() error {
+	if s.scrub == nil {
+		return nil
+	}
+	return s.finishScanLocked(true)
+}
+
+func (s *nativeRaftStorage) finishScanLocked(abort bool) error {
+	w := s.scrub
+	job := w.active
+	if job == nil {
+		return w.failure
+	}
+	if !job.ready(abort) {
+		return nil
+	}
+	err := job.err
+	if err == nil && !abort {
+		err = job.pin.checkLocked(s.mvccJournal)
+	}
+	job.cancel()
+	if abort && errors.Is(err, context.Canceled) {
+		err = nil
+	}
+	w.active = nil
+	if err = errors.Join(err, job.pin.close()); err != nil {
+		return s.failInspectionLocked(err)
+	}
+	if !abort {
+		// A newer receipt is allowed. It gets no credit for bytes appended
+		// concurrently, or for time spent reading the pinned prefix.
+		w.debt = job.afterPin
+		// A stream of small appends cannot keep postponing a padding check.
+		if job.pin.paddingVerified {
+			w.lastVerified = job.started
+		}
+	}
+	return w.failure
+}
+
+func (job *walV2Scan) ready(abort bool) bool {
+	if abort {
+		job.cancel()
+		<-job.finished
+	} else {
+		select {
+		case <-job.finished:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (s *nativeRaftStorage) failInspectionLocked(err error) error {
+	s.mvccJournal.pending = true
+	if w := s.scrub; w != nil {
+		if w.failure == nil {
+			w.failure = errors.Wrap(err, "WAL inspection failed")
+			w.quarantine(w.failure)
+		}
+		return w.failure
+	}
+	return err
+}
+
+func (s *nativeRaftStorage) resetScrubLocked() {
+	if w := s.scrub; w != nil {
+		w.lastVerified = time.Now()
+		w.debt = 0
+		w.replacing = false
+	}
+}
+
+func (s *nativeRaftStorage) verifyBeforeWALChangeLocked(ctx context.Context) error {
+	if err := s.drainScrubLocked(); err != nil {
+		return err
+	}
+	j := s.mvccJournal
+	if s.scrub != nil {
+		if err := verifyMVCCWALV2ScrubHead(j); err != nil {
+			return s.failInspectionLocked(err)
+		}
+	}
+	if err := j.loadCurrentWAL(ctx); err != nil {
+		if j.current.Version == mvccWALV2 {
+			return s.failInspectionLocked(err)
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *nativeRaftStorage) checkBudgetLocked() error {
+	w := s.scrub
+	if w.debt < w.policy.maxBytes && time.Since(w.lastVerified) < w.policy.maxAge {
+		return nil
+	}
+	w.checking(true)
+	defer w.checking(false)
+	if err := s.verifyBeforeWALChangeLocked(context.Background()); err != nil {
+		return err
+	}
+	s.resetScrubLocked()
+	return nil
+}
+
+func (s *nativeRaftStorage) saveInspectedV2(state *raftpb.HardState, entries []*raftpb.Entry, writer mvccWALV2Writer) error {
+	j, w := s.mvccJournal, s.scrub
+	if w == nil {
+		return j.saveV2(state, entries, writer)
+	}
+	if err := s.guardInspectedSaveLocked(w); err != nil {
+		return err
+	}
+	prev := j.current.Sequence
+	if err := j.saveV2(state, entries, writer); err != nil {
+		return s.failInspectionLocked(err)
+	}
+	if j.current.Sequence == prev {
+		return nil
+	}
+	n := j.committed.v2Cursor.lastWriteBytes
+	w.debt += n
+	if w.active != nil {
+		w.active.afterPin += n
+	}
+	return s.guardInspectedSaveLocked(w)
+}
+
+func (s *nativeRaftStorage) guardInspectedSaveLocked(w *walV2Scrubber) error {
+	if s.mvccJournal.pending || w.replacing || w.failure != nil {
+		return errors.New("WAL verification fence is closed")
+	}
+	// Successful completion checks (including padding) belong to the
+	// inspection worker, never to an ordinary save. A known scan failure
+	// must still fence the next append before the worker acquires mu.
+	if job := w.active; job != nil {
+		select {
+		case <-job.finished:
+			if job.err != nil && !errors.Is(job.err, context.Canceled) {
+				return s.failInspectionLocked(job.err)
+			}
+		default:
+		}
+	}
+	return s.checkBudgetLocked()
+}

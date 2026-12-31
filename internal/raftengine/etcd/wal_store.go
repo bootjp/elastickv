@@ -41,6 +41,7 @@ type nativeRaftStorage struct {
 	logger             *zap.Logger
 	snapDir            string
 	mvccJournal        *mvccWALJournal
+	scrub              *walV2Scrubber
 	verifiedRouteState *walVerifiedRouteState
 }
 
@@ -163,7 +164,7 @@ func (s *nativeRaftStorage) saveLocked(state *raftpb.HardState, entries []*raftp
 			if !ok || s.w == nil || !s.mvccJournal.experimentalV2 {
 				return errors.New("WAL v2 requires an explicitly enabled native observer")
 			}
-			return s.mvccJournal.saveV2(state, entries, writer)
+			return s.saveInspectedV2(state, entries, writer)
 		}
 		return s.mvccJournal.save(state, entries, s.Storage.Save, s.Storage.Sync)
 	}

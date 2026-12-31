@@ -1,0 +1,384 @@
+package etcd
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+
+	"github.com/bootjp/elastickv/internal/atomicdir"
+	"github.com/cockroachdb/errors"
+	"golang.org/x/time/rate"
+)
+
+type mvccWALV2PinnedSegment struct {
+	name string
+	file *os.File
+	info os.FileInfo
+}
+
+// A pin belongs to one journal and one inspection. The caller joins scan
+// before checking the result or closing its descriptors.
+type mvccWALV2Pin struct {
+	owner           *mvccWALJournal
+	receipt         mvccWALRecoveryReceipt
+	dir             *os.Root
+	dirInfo         os.FileInfo
+	segments        []mvccWALV2PinnedSegment
+	scanned         context.Context
+	limiter         *rate.Limiter
+	paddingVerified bool
+}
+
+func pinMVCCWALV2(ctx context.Context, j *mvccWALJournal) (_ *mvccWALV2Pin, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	if err := verifyMVCCWALV2ScrubHead(j); err != nil {
+		return nil, err
+	}
+	walDir := filepath.Join(j.dir, walDirName)
+	names, err := mvccWALV2ScrubWindow(walDir, j.current.Boundary)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(walDir)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	pin := &mvccWALV2Pin{owner: j, receipt: j.current, dir: root}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, pin.close())
+		}
+	}()
+	pin.dirInfo, err = root.Stat(".")
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	if err := pin.openSegments(ctx, names); err != nil {
+		return nil, err
+	}
+	return pin, nil
+}
+
+func (p *mvccWALV2Pin) openSegments(ctx context.Context, names []string) error {
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return errors.WithStack(err)
+		}
+		if err := p.addSegment(name); err != nil {
+			return err
+		}
+	}
+	// As in baselineZeroTail, EOF or a full zero frame header is required.
+	n := p.active().info.Size() - p.receipt.Boundary.LastRecordEnd
+	if n < 0 || n > 0 && n < mvccWALFrameHeader {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+
+func verifyMVCCWALV2ScrubHead(j *mvccWALJournal) error {
+	if j.pending || j.current.Version != mvccWALV2 {
+		return errors.New("WAL scrub requires a settled v2 receipt")
+	}
+	var disk mvccWALRecoveryReceipt
+	if err := readMVCCWALJournalRecord(j.dir, mvccWALCommitFile, &disk); err != nil {
+		return errors.Wrap(err, "read WAL scrub receipt")
+	}
+	if disk != j.current {
+		return errors.New("on-disk WAL receipt differs from the current journal")
+	}
+	// A received snapshot may have advanced the live generation since the
+	// initial certificate. Recovery has already validated that transition.
+	c := j.certificate
+	return disk.verify(c.keyID, c.key, j.current.Binding, c.receipt.Activation, j.current.Boundary)
+}
+
+func mvccWALV2ScrubWindow(dir string, b mvccWALRecoveryBoundary) ([]string, error) {
+	names, err := scanWALSegmentNames(dir, true)
+	if err != nil {
+		return nil, err
+	}
+	first := slices.Index(names, b.FirstSegment)
+	if first < 0 || names[len(names)-1] != b.LastSegment || b.LastRecordEnd <= 0 {
+		return nil, errors.New("WAL scrub segment window differs from the receipt")
+	}
+	return names[first:], nil
+}
+
+func (p *mvccWALV2Pin) addSegment(name string) (err error) {
+	before, err := p.dir.Lstat(name)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if !before.Mode().IsRegular() {
+		return errors.New("WAL scrub segment is not a regular file")
+	}
+	file, err := p.dir.Open(name)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, file.Close())
+		}
+	}()
+	info, err := file.Stat()
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if !os.SameFile(before, info) {
+		return errors.New("WAL scrub segment changed while acquiring its descriptor")
+	}
+	p.segments = append(p.segments, mvccWALV2PinnedSegment{name: name, file: file, info: info})
+	return nil
+}
+
+func (p *mvccWALV2Pin) active() mvccWALV2PinnedSegment {
+	return p.segments[len(p.segments)-1]
+}
+
+func (p *mvccWALV2Pin) close() error {
+	var err error
+	for _, segment := range p.segments {
+		err = errors.Join(err, segment.file.Close())
+	}
+	p.segments = nil
+	p.scanned = nil
+	if p.dir != nil {
+		err = errors.Join(err, p.dir.Close())
+		p.dir = nil
+	}
+	return err
+}
+
+func (p *mvccWALV2Pin) scan(ctx context.Context, bytesPerSecond int64) error {
+	p.scanned = nil
+	p.paddingVerified = false
+	if len(p.segments) == 0 || bytesPerSecond <= 0 {
+		return errors.New("WAL scrub requires open descriptors and a positive read rate")
+	}
+	const chunk = baselineCopyBufferBytes
+	burst := int(min(bytesPerSecond, chunk))
+	limit := rate.NewLimiter(rate.Limit(bytesPerSecond), burst)
+	cursor := mvccWALV2Cursor{sealed: mvccWALV2Hash(mvccWALV2ListDomain)}
+	for _, segment := range p.segments {
+		sealed := segment.name != p.receipt.Boundary.LastSegment
+		end := p.receipt.Boundary.LastRecordEnd
+		if sealed {
+			end = segment.info.Size()
+		}
+		r := &mvccWALV2ScrubReader{ctx: ctx, limit: limit, source: io.NewSectionReader(segment.file, 0, end), remaining: end}
+		cursor.startSegment(segment.name)
+		if err := scanMVCCWALV2PinnedSegment(&cursor, bufio.NewReaderSize(r, chunk), end, sealed); err != nil {
+			return errors.Wrapf(err, "scrub WAL segment %s", segment.name)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return errors.WithStack(err)
+	}
+	physical, err := cursor.physical()
+	if err != nil {
+		return err
+	}
+	if physical != p.receipt.Boundary.Physical {
+		return errors.New("pinned WAL digest differs from its authenticated receipt")
+	}
+	p.limiter = limit
+	p.scanned = ctx
+	return nil
+}
+
+type mvccWALV2ScrubReader struct {
+	ctx       context.Context
+	limit     *rate.Limiter
+	source    io.Reader
+	remaining int64
+}
+
+func (r *mvccWALV2ScrubReader) Read(dst []byte) (int, error) {
+	if r.remaining == 0 {
+		return 0, io.EOF
+	}
+	size := int(min(int64(len(dst)), r.remaining, int64(r.limit.Burst())))
+	if err := r.limit.WaitN(r.ctx, size); err != nil {
+		if ctxErr := r.ctx.Err(); ctxErr != nil {
+			return 0, errors.WithStack(ctxErr)
+		}
+		return 0, errors.WithStack(err)
+	}
+	n, err := r.source.Read(dst[:size])
+	r.remaining -= int64(n)
+	if err == io.EOF && r.remaining > 0 {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, errors.WithStack(err)
+}
+
+// A matching digest authenticates every frame byte against the receipt.
+// Read frame lengths to locate a sealed file's logical end without allocating
+// memory in proportion to the size of any individual record.
+func scanMVCCWALV2PinnedSegment(cursor *mvccWALV2Cursor, reader *bufio.Reader, end int64, sealed bool) error {
+	var zeroHeader [mvccWALFrameHeader]byte
+	buffer := make([]byte, baselineCopyBufferBytes)
+	for cursor.end < end {
+		header, err := reader.Peek(mvccWALFrameHeader)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		if sealed && bytes.Equal(header, zeroHeader[:]) {
+			return verifyMVCCWALV2PinnedZeroTail(reader, end-cursor.end)
+		}
+		size, pad, err := mvccWALV2FrameSize(header)
+		if err != nil {
+			return err
+		}
+		length := mvccWALFrameHeader + size + pad
+		if length > end-cursor.end {
+			return io.ErrUnexpectedEOF
+		}
+		n, err := io.CopyBuffer(cursor.active, io.LimitReader(reader, length), buffer)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		if n != length {
+			return io.ErrUnexpectedEOF
+		}
+		cursor.end += length
+	}
+	return nil
+}
+
+func verifyMVCCWALV2PinnedZeroTail(reader io.Reader, length int64) error {
+	buffer := make([]byte, baselineCopyBufferBytes)
+	zero := make([]byte, len(buffer))
+	for length > 0 {
+		chunk := buffer[:min(length, int64(len(buffer)))]
+		if _, err := io.ReadFull(reader, chunk); err != nil {
+			return errors.WithStack(err)
+		}
+		if !bytes.Equal(chunk, zero[:len(chunk)]) {
+			return errors.New("nonzero data after sealed WAL end")
+		}
+		length -= int64(len(chunk))
+	}
+	return nil
+}
+
+// checkLocked is a final path and receipt check while the writer is quiescent.
+// A later save may extend or seal the pinned tail. Those later bytes belong to
+// a future inspection. This check never advances the authenticated receipt.
+func (p *mvccWALV2Pin) checkLocked(j *mvccWALJournal) error {
+	if p.owner != j || p.scanned == nil {
+		return errors.New("WAL scrub pin does not belong to the settled inspection")
+	}
+	if err := p.scanned.Err(); err != nil {
+		return errors.WithStack(err)
+	}
+	if err := verifyMVCCWALV2ScrubHead(j); err != nil {
+		return err
+	}
+	if err := p.checkHead(j.current); err != nil {
+		return err
+	}
+	if err := p.checkPaths(j); err != nil {
+		return err
+	}
+
+	return errors.WithStack(p.scanned.Err())
+}
+
+func (p *mvccWALV2Pin) checkHead(current mvccWALRecoveryReceipt) error {
+	b, prior := current.Boundary, p.receipt.Boundary
+	if current.Binding != p.receipt.Binding || current.Sequence < p.receipt.Sequence ||
+		b.FirstSegment != prior.FirstSegment || b.BaseDigest != prior.BaseDigest {
+		return errors.New("WAL scrub generation or retained base changed")
+	}
+	if current.Sequence == p.receipt.Sequence && current != p.receipt {
+		return errors.New("WAL scrub receipt changed at the pinned sequence")
+	}
+	if b.LastSegment < prior.LastSegment ||
+		(b.LastSegment == prior.LastSegment && b.LastRecordEnd < prior.LastRecordEnd) {
+		return errors.New("WAL scrub boundary moved behind the pinned end")
+	}
+	return nil
+}
+
+func (p *mvccWALV2Pin) checkPaths(j *mvccWALJournal) error {
+	walDir := filepath.Join(j.dir, walDirName)
+	currentDir, err := atomicdir.Lstat(walDir)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if !os.SameFile(p.dirInfo, currentDir) {
+		return errors.New("WAL scrub directory identity changed")
+	}
+	if _, err := mvccWALV2ScrubWindow(walDir, j.current.Boundary); err != nil {
+		return err
+	}
+	for _, segment := range p.segments {
+		if err := p.checkSegment(segment, j.current == p.receipt); err != nil {
+			return errors.Wrapf(err, "check pinned WAL segment %s", segment.name)
+		}
+	}
+	return nil
+}
+
+func (p *mvccWALV2Pin) checkSegment(seg mvccWALV2PinnedSegment, quiescent bool) error {
+	path, err := p.dir.Lstat(seg.name)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if !path.Mode().IsRegular() || !os.SameFile(seg.info, path) {
+		return errors.New("WAL scrub file identity changed")
+	}
+	if seg.name != p.receipt.Boundary.LastSegment || quiescent {
+		if path.Size() != seg.info.Size() || !path.ModTime().Equal(seg.info.ModTime()) {
+			return errors.New("pinned WAL file changed")
+		}
+	}
+	if seg.name == p.receipt.Boundary.LastSegment && path.Size() < p.receipt.Boundary.LastRecordEnd {
+		return fmt.Errorf("pinned WAL tail is shorter than its authenticated end: %w", io.ErrUnexpectedEOF)
+	}
+	return nil
+}
+
+// Scan preallocation only while no writer can touch the chunk. Waiting for
+// tokens or an append must never hold up shutdown or a checkpoint. On lock
+// contention or any append we keep the original exclusive-check deadline.
+func (p *mvccWALV2Pin) scanIdleTail(s *nativeRaftStorage) error {
+	const block = 64 << 10
+	buf := make([]byte, min(block, p.limiter.Burst()))
+	zero := make([]byte, len(buf))
+	end := p.active().info.Size()
+	for off := p.receipt.Boundary.LastRecordEnd; off < end; {
+		n := int(min(end-off, int64(len(buf))))
+		if err := p.limiter.WaitN(p.scanned, n); err != nil {
+			return errors.WithStack(err)
+		}
+		if !s.mu.TryLock() {
+			return nil
+		}
+		if s.mvccJournal != p.owner || p.owner.current != p.receipt || p.owner.pending {
+			s.mu.Unlock()
+			return nil
+		}
+		_, err := p.active().file.ReadAt(buf[:n], off)
+		s.mu.Unlock()
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		if !bytes.Equal(buf[:n], zero[:n]) {
+			return errors.New("nonzero data after WAL end")
+		}
+		off += int64(n)
+	}
+	p.paddingVerified = true
+	return nil
+}

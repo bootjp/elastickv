@@ -45,7 +45,7 @@ does not migrate a replica. Never point an experiment at a live directory.
 ```sh
 go test -modfile="$out/walobserver/observer.mod" \
   -overlay="$out/walobserver/overlay.json" -count=1 -race -v \
-  -run '^TestMVCCWALV2' ./internal/raftengine/etcd
+  -run '^Test(MVCCWALV2|PrivateLabWAL)' ./internal/raftengine/etcd
 
 go test -modfile="$out/walobserver/observer.mod" \
   -overlay="$out/walobserver/overlay.json" -count=3 -run '^$' \
@@ -79,8 +79,26 @@ over damaged storage. A checkpoint verifies the old interval before changing
 bases. Redo and restart independently verify the selected bytes. An error
 after preparation blocks further saves and apply authorization until recovery.
 
-This prototype retains the existing owner lock and in-memory entry slice.
-It does not provide a rate-limited background scrub, quarantine deadlines,
-an operator upgrade or downgrade tool, or independent pinning for readers.
-Do not deploy it. The full-readback control is for healthy test replicas.
-It cannot make a corrupted replica safe.
+## Inspection and offline conversion in the lab
+
+An engine using the experimental v2 journal schedules an inspection every
+10 seconds. The worker pins the committed interval and targets 32 MiB/s.
+Writes after the pin still need verification. If 32 MiB of writes accrue
+or the last verification is a minute old, the engine pauses admission for
+a synchronous check. New client operations may return Unavailable during
+that check. These lab thresholds can put disk reads back on the write path.
+
+A failed check stops the affected engine and blocks further acknowledgments.
+The three-voter test damages one replica and checks that the surviving pair
+can commit. Quarantine does not remove or rebuild a member.
+
+The test-only converter takes exclusive ownership of an offline replica,
+settles pending recovery, and checks the WAL against native replay. It
+archives the current receipt and publishes a new receipt for the current
+data, including writes made after upgrade. Rollback can fail if a snapshot
+depends on v2, encryption metadata needs separate recovery, or the legacy
+reader cannot safely replay a cut. Never restore an archived receipt over
+newer writes.
+
+There is no production switch or operator conversion command. Do not deploy
+this experiment. The full-readback benchmark control is for healthy replicas.

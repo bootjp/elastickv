@@ -116,8 +116,11 @@ func (j *mvccWALJournal) replayPreparation(ctx context.Context, p mvccWALPrepara
 	if err != nil {
 		return err
 	}
-	if observed.boundary.logical() != p.After || (expected != nil && observed.boundary != *expected) {
+	if !matchesRebuiltWAL(observed.boundary, p, expected) {
 		return errors.New("rebuilt WAL differs from the authenticated preparation")
+	}
+	if err := verifyRebuiltWALWindow(stage, j.current.Boundary, observed.boundary); err != nil {
+		return err
 	}
 	if err := baselineAtomicExchange(walDir, stage); err != nil {
 		return errors.Wrap(err, "publish rebuilt WAL")
@@ -126,6 +129,27 @@ func (j *mvccWALJournal) replayPreparation(ctx context.Context, p mvccWALPrepara
 		return err
 	}
 	return j.confirm(p, observed, entries)
+}
+
+func matchesRebuiltWAL(b mvccWALRecoveryBoundary, p mvccWALPreparation, expected *mvccWALRecoveryBoundary) bool {
+	return b.logical() == p.After && (expected == nil || b == *expected)
+}
+
+// Native open selects the last segment starting at or before the
+// checkpoint. A cut during an ordinary redo must not cause it to skip
+// the pre-existing snapshot marker, even if a full custom scan matches.
+func verifyRebuiltWALWindow(stage string, before, after mvccWALRecoveryBoundary) error {
+	if before.LastSegment == after.LastSegment || before.SnapshotIndex != after.SnapshotIndex {
+		return nil
+	}
+	first, err := checkpointFirstSegment(stage, after.FirstSegment, after.SnapshotIndex)
+	if err != nil {
+		return err
+	}
+	if first > before.LastSegment {
+		return errors.New("rebuilt WAL cut would hide the authenticated snapshot marker")
+	}
+	return nil
 }
 
 // Retire staged WALs only after canonical recovery has authenticated the

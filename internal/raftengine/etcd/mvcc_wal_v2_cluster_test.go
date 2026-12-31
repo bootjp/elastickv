@@ -25,6 +25,14 @@ func TestMVCCWALV2ThreeVoterRestart(t *testing.T) {
 
 func checkObservedVoterRestart(t *testing.T, async bool) {
 	t.Helper()
+	cluster, replicas := openInspectedCluster(t)
+	cluster.reopenWALV2TestStores()
+	cluster.openWALV2TestEngines(replicas, async)
+	checkVoterWritesAndRestart(t, cluster, replicas, async)
+}
+
+func openInspectedCluster(t *testing.T) (*v2MVCCCluster, []mvccWALV2ClusterReplica) {
+	t.Helper()
 	cluster := newV2MVCCCluster(t, 1)
 	cluster.withActivation = true
 	cluster.open(true, store.MVCCActivation{}, [32]byte{})
@@ -48,9 +56,11 @@ func checkObservedVoterRestart(t *testing.T, async bool) {
 			cluster.groupID, node.peer.NodeID, activation.Lineage, activationEntry, MVCCRecoveryEncryption{}))
 	}
 	t.Cleanup(cluster.close)
+	return cluster, replicas
+}
 
-	cluster.reopenWALV2TestStores()
-	cluster.openWALV2TestEngines(replicas, async)
+func checkVoterWritesAndRestart(t *testing.T, cluster *v2MVCCCluster, replicas []mvccWALV2ClusterReplica, async bool) {
+	t.Helper()
 	first := cluster.requireLeader(0)
 	firstCommit := proposeWALV2TestValue(t, first.engine, 2, "first v2 write")
 	cluster.waitForAllApplied(firstCommit)
@@ -65,7 +75,7 @@ func checkObservedVoterRestart(t *testing.T, async bool) {
 	cluster.openWALV2TestEngines(replicas, async)
 	cluster.requireWALV2TestValue(2, "first v2 write")
 	cluster.requireWALV2TestValue(3, "after leadership transfer")
-	leader = waitForLeaderNode(t, cluster.nodes)
+	leader := waitForLeaderNode(t, cluster.nodes)
 	afterReopen := proposeWALV2TestValue(t, leader.engine, 4, "after reopen")
 	cluster.waitForAllApplied(afterReopen)
 	cluster.requireWALV2TestValue(4, "after reopen")

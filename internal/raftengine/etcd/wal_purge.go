@@ -92,6 +92,9 @@ func purgeWALAfterCheckpoint(persist etcdstorage.Storage, walDir string, keep in
 	native.mu.Lock()
 	defer native.mu.Unlock()
 	journal := native.mvccJournal
+	if native.scrub != nil && native.scrub.active != nil {
+		return nil
+	}
 	if journal.pending || journal.current.Boundary.FirstSegment == "" {
 		return nil
 	}
