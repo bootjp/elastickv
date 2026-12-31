@@ -286,6 +286,10 @@ func TestS3DeleteBucketWritesUploadPartGenerationFence(t *testing.T) {
 				h.waitCleanups()
 				req := h.coord.lastTxnWriting(t, metaKey)
 				assert.Len(t, req.Elems, 3)
+				cleanupKey := s3keys.BucketCleanupKey(bucket, 4)
+				assert.Contains(t, req.Elems, &kv.Elem[kv.OP]{Op: kv.Put, Key: cleanupKey})
+				_, err = h.st.GetAt(context.Background(), cleanupKey, ^uint64(0))
+				require.ErrorIs(t, err, store.ErrKeyNotFound)
 				foundGenerationFence := false
 				for _, elem := range req.Elems {
 					if bytes.Equal(elem.Key, metaKey) {

@@ -872,15 +872,8 @@ func (s *S3Server) deleteBucket(w http.ResponseWriter, r *http.Request, bucket s
 			}
 		}
 
-		// Phase 1: Del BucketMetaKey in a txn (OCC-protected
-		// against concurrent createBucket racing this delete) and re-put
-		// the generation key to fence concurrent part uploads.
-		// Phase 2 (DEL_PREFIX safety net) runs outside the txn
-		// because the production coordinator rejects DEL_PREFIX
-		// inside transactions and rejects mixed Del+DelPrefix
-		// groups (kv/sharded_coordinator.go: dispatchDelPrefixBroadcast).
-		// See AdminDeleteBucket's doc comment for the full
-		// rationale.
+		// Atomically delete the bucket metadata, fence concurrent part
+		// uploads and record the generation to clean up.
 		if err := s.dispatchBucketDeleteTxn(r.Context(), readTimestamp, bucket, meta.Generation); err != nil {
 			return err
 		}
@@ -891,12 +884,14 @@ func (s *S3Server) deleteBucket(w http.ResponseWriter, r *http.Request, bucket s
 		writeS3MutationError(w, err, bucket, "")
 		return
 	}
-	// Phase 2: DEL_PREFIX safety net. See AdminDeleteBucket /
-	// runBucketDeleteSafetyNet for the contract.
-	if err := s.runBucketDeleteSafetyNet(r.Context(), bucket, deletedGeneration); err != nil {
-		slog.WarnContext(r.Context(), "s3 bucket cleanup deferred to recovery",
-			"bucket", bucket, "generation", deletedGeneration, "err", err)
-	}
+	// The committed marker lets recovery finish the sweep if no worker
+	// slot is available or this cleanup is interrupted.
+	s.startCleanup(func(ctx context.Context) {
+		if err := s.runBucketDeleteSafetyNet(ctx, bucket, deletedGeneration); err != nil {
+			slog.WarnContext(ctx, "s3 bucket cleanup deferred to recovery",
+				"bucket", bucket, "generation", deletedGeneration, "err", err)
+		}
+	})
 	w.WriteHeader(http.StatusNoContent)
 }
 

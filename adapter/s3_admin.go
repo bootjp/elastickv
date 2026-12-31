@@ -412,12 +412,9 @@ func (s *S3Server) AdminPutBucketAcl(ctx context.Context, principal AdminPrincip
 //
 // Phase 2 is best-effort: a Phase-2 failure leaves the bucket meta
 // already deleted (Phase 1 succeeded) but per-bucket prefixes
-// possibly still containing orphans. That state is no worse than
-// the pre-fix behaviour on main and recovers on operator-driven
-// re-cleanup. We log a warning rather than propagate the error so
-// the operator-visible delete reports success — the bucket really
-// is gone from the API surface, and a retry would 404 because
-// loadBucketMetaAt no longer finds the meta.
+// possibly still containing orphans. The durable cleanup marker
+// lets startup and periodic recovery retry the sweep. A sweep failure
+// is logged and the operator receives success for the metadata deletion.
 //
 // BucketGenerationKey is intentionally NOT deleted. Re-creating
 // the bucket bumps the generation; orphan blobs that escaped this
@@ -431,9 +428,8 @@ func (s *S3Server) AdminPutBucketAcl(ctx context.Context, principal AdminPrincip
 // AdminDeleteBucket; the alternative (orphan objects that no API
 // can enumerate or remove) is strictly worse.
 //
-// The same shape is mirrored on the SigV4 path
-// (adapter/s3.go:deleteBucket) so both delete entrypoints share
-// the same race-window guarantees.
+// The SigV4 path uses the same transaction and safety net,
+// scheduling Phase 2 with the background cleanup workers.
 func (s *S3Server) AdminDeleteBucket(ctx context.Context, principal AdminPrincipal, name string) error {
 	readRequest := s.newReadRequest(ctx)
 	defer readRequest.Close()
@@ -528,7 +524,9 @@ func bucketDeleteSafetyNetElems(bucket string, generation uint64) []*kv.Elem[kv.
 }
 
 // runBucketDeleteSafetyNet finishes the durable cleanup marker left by Phase 1.
-// A failed step leaves the marker for startup recovery to retry.
+// A failed step leaves the marker for recovery to retry. All sweeps
+// are generation-scoped, and chunkref accounting uses OCC so concurrent
+// sweeps can safely repeat a delete.
 func (s *S3Server) runBucketDeleteSafetyNet(ctx context.Context, bucket string, generation uint64) error {
 	prefix := s3keys.ChunkRefPrefixForBucket(bucket, generation)
 	if err := s.deleteByPrefix(ctx, prefix, bucket, generation, "", ""); err != nil {

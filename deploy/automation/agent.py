@@ -633,6 +633,39 @@ def owned_canary_queue(endpoint, url, name):
     return url
 
 
+def canary_cleanup_error(operation, exc):
+    from botocore.exceptions import ClientError
+
+    fields = {
+        "operation": operation,
+        "error": type(exc).__name__,
+        "already_deleted": False,
+    }
+    if not isinstance(exc, ClientError):
+        return fields
+    meta = exc.response.get("ResponseMetadata") or {}
+    status = meta.get("HTTPStatusCode")
+    retries = meta.get("RetryAttempts")
+    code = (exc.response.get("Error") or {}).get("Code")
+    # Only an SDK retry of this run's owned bucket can observe the result
+    # of a successful DeleteBucket whose response was lost.
+    fields["already_deleted"] = (
+        operation == "DeleteBucket"
+        and exc.operation_name == operation
+        and status == 404
+        and code == "NoSuchBucket"
+        and type(retries) is int
+        and retries > 0
+    )
+    if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", code):
+        fields["code"] = code
+    if type(status) is int:
+        fields["status"] = status
+    if type(retries) is int:
+        fields["retries"] = retries
+    return fields
+
+
 class Runtime:
     def __init__(self, policy, kube, lease, git):
         self.policy, self.kube, self.lease, self.git = policy, kube, lease, git
@@ -1220,28 +1253,37 @@ class Runtime:
             # Only objects created by this run are eligible for cleanup.
             cleanup = []
             if "ddb" in created:
-                cleanup.append(lambda: ddb.delete_table(TableName=name))
+                cleanup.append(
+                    ("DeleteTable", lambda: ddb.delete_table(TableName=name))
+                )
             if "s3" in created:
                 cleanup.extend(
                     [
-                        lambda: s3.delete_object(Bucket=name, Key="probe"),
-                        lambda: s3.delete_bucket(Bucket=name),
+                        (
+                            "DeleteObject",
+                            lambda: s3.delete_object(Bucket=name, Key="probe"),
+                        ),
+                        ("DeleteBucket", lambda: s3.delete_bucket(Bucket=name)),
                     ]
                 )
             if queue:
-                cleanup.append(lambda: sqs.delete_queue(QueueUrl=queue))
+                cleanup.append(
+                    ("DeleteQueue", lambda: sqs.delete_queue(QueueUrl=queue))
+                )
             failures = []
-            for action in cleanup:
+            for operation, action in cleanup:
+                started = time.monotonic()
                 try:
                     self.lease.tick()
                     action()
                 except Exception as exc:
+                    fields = canary_cleanup_error(operation, exc)
+                    fields["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+                    if fields.pop("already_deleted"):
+                        log("canary-bucket-already-deleted", resource=name, **fields)
+                        continue
                     failures.append(type(exc).__name__)
-                    log(
-                        "canary-cleanup-pending",
-                        resource=name,
-                        error=type(exc).__name__,
-                    )
+                    log("canary-cleanup-pending", resource=name, **fields)
             if failures:
                 raise ReleaseError(
                     "Canary cleanup incomplete; see owned resource name in log"
