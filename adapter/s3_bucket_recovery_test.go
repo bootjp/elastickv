@@ -39,6 +39,8 @@ func (c *s3BucketCleanupBlockingCoordinator) Dispatch(ctx context.Context, req *
 
 func TestS3DeleteBucketRespondsWhileCleanupIsBlocked(t *testing.T) {
 	h := newS3OCCReproModeHarness(t, false, false)
+	h.server.cleanupSem = make(chan struct{}, 1)
+	h.server.bucketCleanupSem = make(chan struct{}, 1)
 	u := h.startUpload("cleanup-overlap")
 	coord := &s3BucketCleanupBlockingCoordinator{
 		s3OCCReproCoordinator: h.coord,
@@ -75,6 +77,21 @@ func TestS3DeleteBucketRespondsWhileCleanupIsBlocked(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, h.do(http.MethodPut, "/"+u.bucket, "").Code)
 	require.Equal(t, http.StatusOK, h.do(http.MethodPut, u.objectPath(), "new generation").Code)
+
+	// A full bucket cleanup pool must leave room for another bucket's
+	// object cleanup, whose blob keys have no durable bucket marker.
+	const otherBucket = "other-bucket"
+	require.Equal(t, http.StatusOK, h.do(http.MethodPut, "/"+otherBucket, "").Code)
+	require.Equal(t, http.StatusOK, h.do(http.MethodPut, "/"+otherBucket+"/object", "obsolete").Code)
+	blobPrefix := s3keys.BlobPrefixForBucket(otherBucket, 1)
+	blobs, err := h.st.ScanAt(t.Context(), blobPrefix, prefixScanEnd(blobPrefix), 2, ^uint64(0))
+	require.NoError(t, err)
+	require.Len(t, blobs, 1)
+	require.Equal(t, http.StatusNoContent, h.do(http.MethodDelete, "/"+otherBucket+"/object", "").Code)
+	require.Eventually(t, func() bool {
+		_, getErr := h.st.GetAt(t.Context(), blobs[0].Key, ^uint64(0))
+		return errors.Is(getErr, store.ErrKeyNotFound)
+	}, time.Second, time.Millisecond, "the object cleanup must run while the bucket cleanup is blocked")
 
 	// Let the background cleanup finish after the deleting request was
 	// canceled and the bucket was recreated.
@@ -144,12 +161,12 @@ func TestS3BucketCleanupRecoveryRunsWithOffloadDisabled(t *testing.T) {
 
 	// Saturate the cleanup semaphore while deleting. Startup recovery must
 	// still finish the cleanup from the durable marker in legacy mode.
-	for range cap(h.server.cleanupSem) {
-		h.server.cleanupSem <- struct{}{}
+	for range cap(h.server.bucketCleanupSem) {
+		h.server.bucketCleanupSem <- struct{}{}
 	}
 	rec := h.do(http.MethodDelete, "/"+u.bucket, "")
-	for range cap(h.server.cleanupSem) {
-		<-h.server.cleanupSem
+	for range cap(h.server.bucketCleanupSem) {
+		<-h.server.bucketCleanupSem
 	}
 	require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
 	marker := s3keys.BucketCleanupKey(u.bucket, u.generation)
