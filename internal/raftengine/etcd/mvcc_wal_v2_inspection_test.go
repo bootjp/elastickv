@@ -508,6 +508,33 @@ func TestMVCCWALV2InspectionLateMovingHeadCannotClearDeadline(t *testing.T) {
 	}
 }
 
+func TestMVCCWALV2InspectionDoesNotCreditNewPadding(t *testing.T) {
+	j, s := openObservedJournal(t)
+	e := &Engine{}
+	failed := make(chan error, 1)
+	policy := walV2InspectionPolicy{maxAge: time.Minute, rate: 32 << 20, maxBytes: 32 << 20, deadline: &e.walV2Deadline}
+	w := installManualWALV2Inspection(t, j, s, policy, failed)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	previousVerification := w.lastVerified
+	previousDeadline := *e.walV2Deadline.Load()
+	require.NoError(t, s.beginTestScanAndAppend(t, w))
+	job := w.active
+	require.True(t, job.pin.paddingVerified)
+	require.Positive(t, job.afterPin)
+	active := job.pin.active()
+	require.Equal(t, active.name, j.current.Boundary.LastSegment)
+	require.NoError(t, os.Truncate(filepath.Join(j.dir, walDirName, active.name), active.info.Size()+4096))
+
+	require.NoError(t, s.finishScanLocked(false))
+	require.False(t, job.pin.paddingVerified)
+	require.Equal(t, previousVerification, w.lastVerified)
+	require.Equal(t, previousDeadline, *e.walV2Deadline.Load())
+	require.Nil(t, w.firstScan)
+	require.Equal(t, job.afterPin, w.debt)
+	require.Empty(t, failed)
+}
+
 func TestMVCCWALV2InspectionRechecksReceiptBeforeCredit(t *testing.T) {
 	j, s := openObservedJournal(t)
 	failed := make(chan error, 1)

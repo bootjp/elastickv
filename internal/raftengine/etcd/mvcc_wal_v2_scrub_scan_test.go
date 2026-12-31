@@ -91,25 +91,6 @@ func TestMVCCWALV2PinnedScrubChecksPaddingAfterAppend(t *testing.T) {
 	}
 }
 
-func TestMVCCWALV2PinnedScrubDoesNotCreditNewPadding(t *testing.T) {
-	j, s := openObservedJournal(t)
-	t.Cleanup(func() { require.NoError(t, s.Close()) })
-	pin, err := pinMVCCWALV2(t.Context(), j)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, pin.close()) })
-	require.NoError(t, pin.scan(t.Context(), math.MaxInt64))
-	require.NoError(t, pin.scanActiveTail(s))
-	require.True(t, pin.paddingVerified)
-
-	before := j.current.Boundary
-	require.NoError(t, s.Save(nil, []*raftpb.Entry{testMVCCWALEntry(before.Last+1, before.Term, "append")}))
-	require.Equal(t, before.LastSegment, j.current.Boundary.LastSegment)
-	active := pin.active()
-	require.NoError(t, os.Truncate(filepath.Join(j.dir, walDirName, active.name), active.info.Size()+4096))
-	require.NoError(t, pin.checkLocked(j))
-	require.False(t, pin.paddingVerified)
-}
-
 func TestMVCCWALV2PinnedScrubRechecksLiveTailLength(t *testing.T) {
 	for _, remaining := range []int64{-1, 0, 1, 7, 8} {
 		t.Run(fmt.Sprint(remaining), func(t *testing.T) {

@@ -345,7 +345,8 @@ func verifyMVCCWALV2PinnedZeroTail(reader io.Reader, length int64) error {
 	return nil
 }
 
-// checkLocked is a final path and receipt check while the writer is quiescent.
+// checkLocked verifies the paths and receipt after the scan has finished
+// and while the writer is quiescent.
 // A later save may extend or seal the pinned tail. Those later bytes belong to
 // a future inspection. This check never advances the authenticated receipt.
 func (p *mvccWALV2Pin) checkLocked(j *mvccWALJournal) error {
@@ -362,6 +363,9 @@ func (p *mvccWALV2Pin) checkLocked(j *mvccWALJournal) error {
 		return err
 	}
 	if err := p.checkPaths(j); err != nil {
+		return err
+	}
+	if err := p.checkPaddingCoverage(j.current.Boundary); err != nil {
 		return err
 	}
 
@@ -405,7 +409,7 @@ func (p *mvccWALV2Pin) checkPaths(j *mvccWALJournal) error {
 			return errors.Wrapf(err, "check pinned WAL segment %s", segment.name)
 		}
 	}
-	return p.checkPaddingCoverage(j.current.Boundary)
+	return nil
 }
 
 func (p *mvccWALV2Pin) checkPaddingCoverage(live mvccWALRecoveryBoundary) error {
