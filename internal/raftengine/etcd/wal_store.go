@@ -194,12 +194,11 @@ func (s *nativeRaftStorage) Release(snapshot *raftpb.Snapshot) error {
 func (s *nativeRaftStorage) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.Storage == nil {
-		return nil
-	}
-	if err := s.Storage.Close(); err != nil {
-		return errors.WithStack(err)
-	}
+	defer s.detachJoinedInspectorLocked()
+	return closePersist(s.Storage)
+}
+
+func (s *nativeRaftStorage) detachJoinedInspectorLocked() {
 	// The factory can reuse the journal for offline redo. Detach only this
 	// storage's joined worker. Its fault remains latched on the old engine.
 	if s.scrub != nil && s.mvccJournal != nil && s.mvccJournal.inspection == s.scrub {
@@ -209,7 +208,6 @@ func (s *nativeRaftStorage) Close() error {
 		default:
 		}
 	}
-	return nil
 }
 
 type diskState struct {

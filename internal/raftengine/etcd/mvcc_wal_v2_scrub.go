@@ -133,7 +133,7 @@ func (s *nativeRaftStorage) inspectOnce(ctx context.Context, w *walV2Scrubber, s
 	if err := s.finishScanLocked(false); err != nil {
 		return false
 	}
-	if err := s.checkBudgetLocked(); err != nil {
+	if err := s.checkBudgetLocked(nil); err != nil {
 		return false
 	}
 	if start && w.active == nil {
@@ -283,6 +283,10 @@ func (s *nativeRaftStorage) resetScrubLocked() {
 }
 
 func (s *nativeRaftStorage) verifyBeforeWALChangeLocked(ctx context.Context) error {
+	return s.verifyInspectedWALLocked(ctx, nil)
+}
+
+func (s *nativeRaftStorage) verifyInspectedWALLocked(ctx context.Context, observe func(float64)) error {
 	if err := s.drainScrubLocked(); err != nil {
 		return err
 	}
@@ -291,6 +295,10 @@ func (s *nativeRaftStorage) verifyBeforeWALChangeLocked(ctx context.Context) err
 		if err := verifyMVCCWALV2ScrubHead(j); err != nil {
 			return s.failInspectionLocked(err)
 		}
+	}
+	if observe != nil {
+		started := time.Now()
+		defer func() { observe(time.Since(started).Seconds()) }()
 	}
 	if err := j.loadCurrentWAL(ctx); err != nil {
 		if j.current.Version == mvccWALV2 {
@@ -301,14 +309,14 @@ func (s *nativeRaftStorage) verifyBeforeWALChangeLocked(ctx context.Context) err
 	return nil
 }
 
-func (s *nativeRaftStorage) checkBudgetLocked() error {
+func (s *nativeRaftStorage) checkBudgetLocked(observe func(float64)) error {
 	w := s.scrub
 	if w.debt < w.policy.maxBytes && time.Since(w.lastVerified) < w.policy.maxAge {
 		return nil
 	}
 	w.checking(true)
 	defer w.checking(false)
-	if err := s.verifyBeforeWALChangeLocked(context.Background()); err != nil {
+	if err := s.verifyInspectedWALLocked(context.Background(), observe); err != nil {
 		return err
 	}
 	s.resetScrubLocked()
@@ -358,5 +366,5 @@ func (s *nativeRaftStorage) guardInspectedSaveLocked(w *walV2Scrubber) error {
 		default:
 		}
 	}
-	return s.checkBudgetLocked()
+	return s.checkBudgetLocked(s.mvccJournal.observeReadback)
 }

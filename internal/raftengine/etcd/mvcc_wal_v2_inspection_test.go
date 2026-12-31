@@ -1,6 +1,7 @@
 package etcd
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/stretchr/testify/require"
+	etcdstorage "go.etcd.io/etcd/server/v3/storage"
 	"go.etcd.io/etcd/server/v3/storage/wal"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -75,7 +77,19 @@ func checkWALV2FaultyVoter(t *testing.T, async bool, victim int) {
 	}
 }
 
+type lateCloseErrorStorage struct{ etcdstorage.Storage }
+
+func (s lateCloseErrorStorage) Close() error {
+	return errors.Join(s.Storage.Close(), errors.New("late close error"))
+}
+
 func TestMVCCWALV2InspectionReopenAfterSyncFailure(t *testing.T) {
+	t.Run("normal", func(t *testing.T) { checkInspectionReopen(t, false) })
+	t.Run("late close error", func(t *testing.T) { checkInspectionReopen(t, true) })
+}
+
+func checkInspectionReopen(t *testing.T, lateError bool) {
+	t.Helper()
 	j, s := openObservedJournal(t)
 	s.startInspection(walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 32 << 20, maxBytes: 1 << 20}, func(error) {}, func(bool) {})
 	t.Cleanup(s.stopInspection)
@@ -91,7 +105,12 @@ func TestMVCCWALV2InspectionReopenAfterSyncFailure(t *testing.T) {
 	}()
 	s.stopInspection()
 	require.Error(t, j.inspection.failure())
-	require.NoError(t, s.Close())
+	if lateError {
+		s.Storage = lateCloseErrorStorage{s.Storage}
+		require.ErrorContains(t, s.Close(), "late close error")
+	} else {
+		require.NoError(t, s.Close())
+	}
 	require.NoError(t, j.startOwnedWAL(OpenConfig{}))
 	require.Equal(t, i, j.current.Boundary.Commit)
 	require.False(t, j.pending)
@@ -116,6 +135,25 @@ func TestMVCCWALV2InspectionRejectsIdleTail(t *testing.T) {
 	case <-time.After(4 * time.Second):
 		t.Fatal("worker did not propagate padding damage")
 	}
+}
+
+func TestMVCCWALV2InspectionByteLimitDetectsDamage(t *testing.T) {
+	j, s := openObservedJournal(t)
+	failed := make(chan error, 1)
+	var reads atomic.Int64
+	j.observeReadback = func(float64) { reads.Add(1) }
+	s.startInspection(walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 1, maxBytes: 1024}, func(err error) { failed <- err }, func(bool) {})
+	t.Cleanup(func() { s.stopInspection(); require.NoError(t, s.Close()) })
+	b := j.current.Boundary
+	const marker = "older inspected payload"
+	require.NoError(t, s.Save(nil, []*raftpb.Entry{testMVCCWALEntry(b.Last+1, b.Term, marker)}))
+	require.Zero(t, reads.Load())
+	damageV2Entry(t, j, marker)
+	err := s.Save(nil, []*raftpb.Entry{testMVCCWALEntry(b.Last+2, b.Term, strings.Repeat("x", 2048))})
+	require.Error(t, err)
+	require.EqualValues(t, 1, reads.Load())
+	require.Len(t, failed, 1)
+	require.Error(t, s.Save(nil, nil))
 }
 
 func TestMVCCWALV2InspectionBudgets(t *testing.T) {
