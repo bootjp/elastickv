@@ -52,6 +52,7 @@ type walV2Scrubber struct {
 	fault        atomic.Pointer[walV2Quarantine]
 	replacing    bool
 	lastVerified time.Time
+	bytePrefix   walV2VerifiedPrefix
 	firstScan    *walV2CompletedInspection
 	paused       bool
 	reported     bool
@@ -76,6 +77,7 @@ func (s *nativeRaftStorage) startInspection(policy walV2InspectionPolicy, quaran
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &walV2Scrubber{policy: policy, quarantine: quarantine, checking: checking, cancel: cancel, done: make(chan struct{})}
 	w.recordVerified(time.Now())
+	w.setRecoveredPrefix(s.mvccJournal)
 	s.scrub = w
 	s.mvccJournal.inspection = w
 	go s.runInspection(ctx, w)
@@ -234,6 +236,7 @@ func (s *nativeRaftStorage) finishScanLocked(abort bool) error {
 		// A newer receipt is allowed. It gets no credit for bytes appended
 		// concurrently, or for time spent reading the pinned prefix.
 		w.debt = job.afterPin
+		w.bytePrefix = walV2VerifiedPrefix{job.pin.receipt, job.pin.cursor}
 		// A stream of small appends cannot keep postponing a padding check.
 		w.creditScanLocked(job)
 	}
@@ -315,16 +318,22 @@ func (w *walV2Scrubber) recordVerified(start time.Time) {
 func (s *nativeRaftStorage) resetScrubLocked() {
 	if w := s.scrub; w != nil {
 		w.recordVerified(time.Now())
+		w.setRecoveredPrefix(s.mvccJournal)
 		w.debt = 0
 		w.replacing = false
 	}
 }
 
-func (s *nativeRaftStorage) verifyBeforeWALChangeLocked(ctx context.Context) error {
-	return s.verifyInspectedWALLocked(ctx, nil)
+func (w *walV2Scrubber) setRecoveredPrefix(j *mvccWALJournal) {
+	w.bytePrefix = walV2VerifiedPrefix{}
+	// Recovery, checkpoints and full inspections decode the WAL. A cursor
+	// produced by the observer alone cannot start an inspection interval.
+	if c := j.committed.v2Cursor; c != nil && c.lastWriteBytes == 0 {
+		w.bytePrefix = walV2VerifiedPrefix{j.current, c}
+	}
 }
 
-func (s *nativeRaftStorage) verifyInspectedWALLocked(ctx context.Context, observe func(float64)) error {
+func (s *nativeRaftStorage) verifyBeforeWALChangeLocked(ctx context.Context) error {
 	if err := s.drainScrubLocked(); err != nil {
 		return err
 	}
@@ -333,10 +342,6 @@ func (s *nativeRaftStorage) verifyInspectedWALLocked(ctx context.Context, observ
 		if err := verifyMVCCWALV2ScrubHead(j); err != nil {
 			return s.failInspectionLocked(err)
 		}
-	}
-	if observe != nil {
-		started := time.Now()
-		defer func() { observe(time.Since(started).Seconds()) }()
 	}
 	if err := j.loadCurrentWAL(ctx); err != nil {
 		if j.current.Version == mvccWALV2 {
@@ -364,16 +369,48 @@ func (w *walV2Scrubber) pauseLocked() {
 	}
 }
 
+func (s *nativeRaftStorage) verifyByteBudgetLocked(ctx context.Context) error {
+	w := s.scrub
+	if err := s.drainScrubLocked(); err != nil {
+		return err
+	}
+	j := s.mvccJournal
+	cursor, err := w.bytePrefix.verifySuffixLocked(ctx, j)
+	if err != nil {
+		return s.failInspectionLocked(err)
+	}
+	w.bytePrefix = walV2VerifiedPrefix{j.current, cursor}
+	w.debt = 0
+	return nil
+}
+
 func (s *nativeRaftStorage) checkBudgetLocked(observe func(float64)) error {
 	w := s.scrub
-	if !w.paused && w.debt < w.policy.maxBytes && time.Since(w.lastVerified) < w.policy.maxAge {
+	ageExpired := time.Since(w.lastVerified) >= w.policy.maxAge
+	if !w.paused && w.debt < w.policy.maxBytes && !ageExpired {
 		return nil
 	}
 	w.pauseLocked()
-	if err := s.verifyInspectedWALLocked(context.Background(), observe); err != nil {
-		return err
+	if observe != nil {
+		started := time.Now()
+		defer func() { observe(time.Since(started).Seconds()) }()
 	}
-	s.resetScrubLocked()
+	ctx := context.Background()
+	full := ageExpired || w.bytePrefix.cursor == nil
+	if !full {
+		if err := s.verifyByteBudgetLocked(ctx); err != nil {
+			return err
+		}
+		// Checking the suffix neither qualifies the replica nor defers its
+		// independent full inspection. Recheck the age before reopening.
+		full = time.Since(w.lastVerified) >= w.policy.maxAge
+	}
+	if full {
+		if err := s.verifyBeforeWALChangeLocked(ctx); err != nil {
+			return err
+		}
+		s.resetScrubLocked()
+	}
 	w.paused = false
 	w.checking(false)
 	return nil

@@ -21,6 +21,43 @@ type mvccWALV2PinnedSegment struct {
 	info os.FileInfo
 }
 
+// This cursor comes from disk inspection, independently of the writer.
+// Continue a copy from the verified record boundary at the byte limit.
+type walV2VerifiedPrefix struct {
+	receipt mvccWALRecoveryReceipt
+	cursor  *mvccWALV2Cursor
+}
+
+func (v walV2VerifiedPrefix) verifySuffixLocked(ctx context.Context, j *mvccWALJournal) (_ *mvccWALV2Cursor, err error) {
+	if err := checkMVCCWALV2ScrubContinuation(v.receipt, j.current); err != nil {
+		return nil, err
+	}
+	pin, err := pinMVCCWALV2From(ctx, j, v.receipt.Boundary.LastSegment)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, pin.close()) }()
+	cursor := *v.cursor
+	cursor.sealed, err = cloneMVCCWALV2Hash(cursor.sealed)
+	if err != nil {
+		return nil, err
+	}
+	cursor.active, err = cloneMVCCWALV2Hash(cursor.active)
+	if err != nil {
+		return nil, err
+	}
+	if err := pin.scanCommitted(ctx, nil, &cursor); err != nil {
+		return nil, err
+	}
+	if err := baselineZeroTail(ctx, pin.active().file, pin.receipt.Boundary.LastRecordEnd); err != nil {
+		return nil, err
+	}
+	if err := pin.checkLocked(j); err != nil {
+		return nil, err
+	}
+	return &cursor, nil
+}
+
 // A pin belongs to one journal and one inspection. The caller joins scan
 // before checking the result or closing its descriptors.
 type mvccWALV2Pin struct {
@@ -31,10 +68,15 @@ type mvccWALV2Pin struct {
 	segments        []mvccWALV2PinnedSegment
 	scanned         context.Context
 	limiter         *rate.Limiter
+	cursor          *mvccWALV2Cursor
 	paddingVerified bool
 }
 
-func pinMVCCWALV2(ctx context.Context, j *mvccWALJournal) (_ *mvccWALV2Pin, err error) {
+func pinMVCCWALV2(ctx context.Context, j *mvccWALJournal) (*mvccWALV2Pin, error) {
+	return pinMVCCWALV2From(ctx, j, j.current.Boundary.FirstSegment)
+}
+
+func pinMVCCWALV2From(ctx context.Context, j *mvccWALJournal, first string) (_ *mvccWALV2Pin, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -45,6 +87,10 @@ func pinMVCCWALV2(ctx context.Context, j *mvccWALJournal) (_ *mvccWALV2Pin, err 
 	names, err := mvccWALV2ScrubWindow(walDir, j.current.Boundary)
 	if err != nil {
 		return nil, err
+	}
+	start := slices.Index(names, first)
+	if start < 0 {
+		return nil, errors.New("WAL scrub continuation segment is missing")
 	}
 	root, err := os.OpenRoot(walDir)
 	if err != nil {
@@ -60,7 +106,7 @@ func pinMVCCWALV2(ctx context.Context, j *mvccWALJournal) (_ *mvccWALV2Pin, err 
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	if err := pin.openSegments(ctx, names); err != nil {
+	if err := pin.openSegments(ctx, names[start:]); err != nil {
 		return nil, err
 	}
 	return pin, nil
@@ -160,23 +206,40 @@ func (p *mvccWALV2Pin) close() error {
 
 func (p *mvccWALV2Pin) scan(ctx context.Context, bytesPerSecond int64) error {
 	p.scanned = nil
+	p.cursor = nil
 	p.paddingVerified = false
 	if len(p.segments) == 0 || bytesPerSecond <= 0 {
 		return errors.New("WAL scrub requires open descriptors and a positive read rate")
 	}
-	const chunk = baselineCopyBufferBytes
-	burst := int(min(bytesPerSecond, chunk))
+	burst := int(min(bytesPerSecond, baselineCopyBufferBytes))
 	limit := rate.NewLimiter(rate.Limit(bytesPerSecond), burst)
 	cursor := mvccWALV2Cursor{sealed: mvccWALV2Hash(mvccWALV2ListDomain)}
+	if err := p.scanCommitted(ctx, limit, &cursor); err != nil {
+		return err
+	}
+	p.limiter = limit
+	return nil
+}
+
+func (p *mvccWALV2Pin) scanCommitted(ctx context.Context, limit *rate.Limiter, cursor *mvccWALV2Cursor) error {
 	for _, segment := range p.segments {
 		sealed := segment.name != p.receipt.Boundary.LastSegment
 		end := p.receipt.Boundary.LastRecordEnd
 		if sealed {
 			end = segment.info.Size()
 		}
-		r := &mvccWALV2ScrubReader{ctx: ctx, limit: limit, source: io.NewSectionReader(segment.file, 0, end), remaining: end}
-		cursor.startSegment(segment.name)
-		if err := scanMVCCWALV2PinnedSegment(&cursor, bufio.NewReaderSize(r, chunk), end, sealed); err != nil {
+		if cursor.segment != segment.name {
+			cursor.startSegment(segment.name)
+		}
+		if end < cursor.end {
+			return io.ErrUnexpectedEOF
+		}
+		length := end - cursor.end
+		var reader io.Reader = io.NewSectionReader(segment.file, cursor.end, length)
+		if limit != nil {
+			reader = &mvccWALV2ScrubReader{ctx: ctx, limit: limit, source: reader, remaining: length}
+		}
+		if err := scanMVCCWALV2PinnedSegment(cursor, bufio.NewReaderSize(reader, baselineCopyBufferBytes), end, sealed); err != nil {
 			return errors.Wrapf(err, "scrub WAL segment %s", segment.name)
 		}
 	}
@@ -190,7 +253,7 @@ func (p *mvccWALV2Pin) scan(ctx context.Context, bytesPerSecond int64) error {
 	if physical != p.receipt.Boundary.Physical {
 		return errors.New("pinned WAL digest differs from its authenticated receipt")
 	}
-	p.limiter = limit
+	p.cursor = cursor
 	p.scanned = ctx
 	return nil
 }
@@ -295,12 +358,16 @@ func (p *mvccWALV2Pin) checkLocked(j *mvccWALJournal) error {
 }
 
 func (p *mvccWALV2Pin) checkHead(current mvccWALRecoveryReceipt) error {
-	b, prior := current.Boundary, p.receipt.Boundary
-	if current.Binding != p.receipt.Binding || current.Sequence < p.receipt.Sequence ||
+	return checkMVCCWALV2ScrubContinuation(p.receipt, current)
+}
+
+func checkMVCCWALV2ScrubContinuation(previous, current mvccWALRecoveryReceipt) error {
+	b, prior := current.Boundary, previous.Boundary
+	if current.Binding != previous.Binding || current.Sequence < previous.Sequence ||
 		b.FirstSegment != prior.FirstSegment || b.BaseDigest != prior.BaseDigest {
 		return errors.New("WAL scrub generation or retained base changed")
 	}
-	if current.Sequence == p.receipt.Sequence && current != p.receipt {
+	if current.Sequence == previous.Sequence && current != previous {
 		return errors.New("WAL scrub receipt changed at the pinned sequence")
 	}
 	if b.LastSegment < prior.LastSegment ||

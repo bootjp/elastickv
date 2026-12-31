@@ -50,18 +50,17 @@ func TestMVCCWALV2PinnedScrubAllowsLaterSaves(t *testing.T) {
 }
 
 func TestMVCCWALV2PinnedScrubDetectsPayloadAndTailDamage(t *testing.T) {
-	for _, dirtyTail := range []bool{false, true} {
-		name := "prefix"
-		if dirtyTail {
-			name = "quiescent padding"
-		}
+	for name, paddingOffset := range map[string]int64{
+		"prefix": 0, "quiescent padding": mvccWALFrameHeader, "third padding block": (128 << 10) + 23,
+	} {
+		dirtyTail := paddingOffset > 0
 		t.Run(name, func(t *testing.T) {
 			journal, storage := openObservedJournal(t)
 			t.Cleanup(func() { require.NoError(t, storage.Close()) })
 			boundary := journal.current.Boundary
 			offset := int64(8)
 			if dirtyTail {
-				offset = boundary.LastRecordEnd + mvccWALFrameHeader
+				offset = boundary.LastRecordEnd + paddingOffset
 			}
 			path := filepath.Join(journal.dir, walDirName, boundary.LastSegment)
 			file, err := os.OpenFile(path, os.O_RDWR, 0)

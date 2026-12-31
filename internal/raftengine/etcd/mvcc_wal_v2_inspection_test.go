@@ -156,6 +156,64 @@ func TestMVCCWALV2InspectionByteLimitDetectsDamage(t *testing.T) {
 	require.Error(t, s.Save(nil, nil))
 }
 
+func TestMVCCWALV2InspectionSuffixAcrossCut(t *testing.T) {
+	j, s := openObservedJournal(t)
+	failed := make(chan error, 1)
+	policy := walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 32 << 20, maxBytes: 1024}
+	s.startInspection(policy, func(err error) { failed <- err }, func(bool) {})
+	t.Cleanup(func() { s.stopInspection(); require.NoError(t, s.Close()) })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w := s.scrub
+	require.NoError(t, s.beginTestScanAndAppend(t, w))
+	require.NoError(t, s.finishScanLocked(false))
+	require.Positive(t, w.debt)
+	b := j.current.Boundary
+	damageV2Entry(t, j, "concurrent append")
+	original := wal.SegmentSizeBytes
+	t.Cleanup(func() { wal.SegmentSizeBytes = original })
+	wal.SegmentSizeBytes = b.LastRecordEnd
+	err := s.saveLocked(nil, []*raftpb.Entry{testMVCCWALEntry(b.Last+1, b.Term, strings.Repeat("x", 2048))})
+	require.ErrorContains(t, err, "digest differs")
+	require.NotEqual(t, b.LastSegment, j.current.Boundary.LastSegment)
+	require.True(t, j.pending)
+	require.Len(t, failed, 1)
+}
+
+// A full replay on an ordinary save or at every byte limit would reject
+// the old prefix immediately. Only the full inspection should revisit it.
+func TestMVCCWALV2InspectionSuffixPreservesFullDeadline(t *testing.T) {
+	j, s := openObservedJournal(t)
+	j.experimentalV2, j.allowV2 = false, true
+	failed := make(chan error, 1)
+	s.startInspection(walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 1, maxBytes: 1024}, func(err error) { failed <- err }, func(bool) {})
+	t.Cleanup(func() { s.stopInspection(); require.NoError(t, s.Close()) })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w := s.scrub
+	start := w.lastVerified
+	appendValue := func(value string) error {
+		b := j.current.Boundary
+		return s.saveLocked(nil, []*raftpb.Entry{testMVCCWALEntry(b.Last+1, b.Term, value)})
+	}
+	const marker = "previously verified data"
+	require.NoError(t, appendValue(marker+strings.Repeat("x", 2048)))
+	require.Zero(t, w.debt)
+	damageV2Entry(t, j, marker)
+	require.NoError(t, appendValue("below limit"))
+	require.Positive(t, w.debt)
+	require.NoError(t, appendValue(strings.Repeat("y", 2048)))
+	require.Zero(t, w.debt)
+	require.Equal(t, start, w.lastVerified)
+	require.Nil(t, w.firstScan)
+	before := j.current
+	w.lastVerified = time.Now().Add(-w.policy.maxAge)
+	require.Error(t, appendValue("blocked"))
+	require.Equal(t, before, j.current)
+	require.True(t, j.pending)
+	require.Len(t, failed, 1)
+}
+
 type walV2FrameProbe struct {
 	mvccWALV2Writer
 	probe func()
@@ -181,6 +239,7 @@ func TestMVCCWALV2InspectionPausesBeforeSync(t *testing.T) {
 	defer s.mu.Unlock()
 	writer, ok := any(s.w).(mvccWALV2Writer)
 	require.True(t, ok)
+	lastFull := s.scrub.lastVerified
 	paused := false
 	framePaused := false
 	probe := walV2FrameProbe{writer, func() { framePaused = e.walV2AdmissionPaused() }}
@@ -189,6 +248,11 @@ func TestMVCCWALV2InspectionPausesBeforeSync(t *testing.T) {
 	require.True(t, framePaused)
 	require.True(t, paused)
 	require.False(t, e.walV2AdmissionPaused())
+	require.Nil(t, s.scrub.firstScan, "a suffix cannot qualify the replica")
+	require.Equal(t, lastFull, s.scrub.lastVerified)
+	require.Zero(t, s.scrub.debt)
+	s.scrub.lastVerified = time.Now().Add(-s.scrub.policy.maxAge)
+	require.NoError(t, s.checkBudgetLocked(nil))
 	require.NotNil(t, s.scrub.firstScan)
 	require.Equal(t, "exclusive", s.scrub.firstScan.mode)
 	require.Equal(t, j.current.Sequence, s.scrub.firstScan.Sequence)

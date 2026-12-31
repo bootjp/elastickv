@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -168,9 +169,20 @@ func proposeWALV2TestValue(t *testing.T, engine *Engine, timestamp uint64, value
 		Mutations: []*pb.Mutation{{Op: pb.Op_PUT, Key: []byte("wal-v2"), Value: []byte(value)}},
 	}}})
 	require.NoError(t, err)
-	result, err := engine.Propose(ctx, payload)
-	require.NoError(t, err)
-	return result.CommitIndex
+	// The async voter can win an election while reservePipelineProposal
+	// still refuses bulk work. Retry only that pre-enqueue refusal.
+	for {
+		result, err := engine.Propose(ctx, payload)
+		if !errors.Is(err, errStorageWorkBackpressure) {
+			require.NoError(t, err)
+			return result.CommitIndex
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("proposal admission did not resume: %v: %v", ctx.Err(), err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 }
 
 func requireWALV2TestCommits(t *testing.T, replicas []mvccWALV2ClusterReplica, minCommit uint64) {

@@ -57,6 +57,32 @@ func TestPrivateLabWALConversionRoundTrip(t *testing.T) {
 	require.NoError(t, (&mvccWALJournal{dir: dir, certificate: cert}).recover(t.Context(), nil))
 }
 
+func TestPrivateLabWALConversionChecksExistingArchive(t *testing.T) {
+	dir := t.TempDir()
+	_, initial := seedMVCCStartupReceipt(t, dir)
+	owner, err := AcquireRaftDirectoryOwnership(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, owner.Close()) })
+	cert := mvccStartupCertificate{keyID: initial.KeyID, key: testMVCCReceiptKey, binding: initial.Binding, receipt: initial}
+	j := &mvccWALJournal{dir: dir, certificate: cert}
+	require.NoError(t, j.initialize(t.Context()))
+	name := fmt.Sprintf("wal-conversion-source-%x.json", initial.Tag)
+	stale := initial
+	stale.Sequence++
+	require.NoError(t, writeMVCCWALJournalRecord(dir, name, stale))
+	before, err := os.ReadFile(filepath.Join(dir, mvccWALCommitFile))
+	require.NoError(t, err)
+	require.ErrorContains(t, j.convertOwnedPrivateLabWAL(t.Context(), owner, nil, mvccWALV2), "archive differs")
+	after, err := os.ReadFile(filepath.Join(dir, mvccWALCommitFile))
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	var got mvccWALRecoveryReceipt
+	require.NoError(t, readMVCCWALJournalRecord(dir, name, &got))
+	require.Equal(t, stale, got)
+	require.NoError(t, writeMVCCWALJournalRecord(dir, name, initial))
+	require.NoError(t, j.convertOwnedPrivateLabWAL(t.Context(), owner, nil, mvccWALV2))
+}
+
 func TestPrivateLabWALConversionSettlesPreparation(t *testing.T) {
 	dir := t.TempDir()
 	_, initial := seedMVCCStartupReceipt(t, dir)

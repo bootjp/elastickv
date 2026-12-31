@@ -136,10 +136,14 @@ after preparation blocks further saves and apply authorization until recovery.
 
 An engine using the v2 journal schedules an inspection every
 10 seconds. The worker pins the committed interval and targets 32 MiB/s.
-Writes after the pin still need verification. If 32 MiB of writes accrue
-or the last verification is a minute old, the engine pauses admission for
-a synchronous check. New client operations may return Unavailable during
-that check. These thresholds can put disk reads back on the write path.
+Writes after the pin still need verification. At 32 MiB of unverified
+writes the engine pauses admission and checks the new frames from the last
+verified cursor, including any segment transitions and padding. The write
+that crosses the limit and the unused file space can bring the read above
+32 MiB. This check neither qualifies a replica nor extends the deadline
+for inspecting the full history. If a minute elapses without a full check,
+the engine pauses admission for a full verification. Client operations can
+return Unavailable during either pause.
 
 A failed check stops the affected engine and blocks further acknowledgments.
 The three-voter test damages one replica and checks that the surviving pair
