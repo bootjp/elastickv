@@ -35,9 +35,9 @@ another voter. In the logs for the new process, require a
 `WAL v2 initial inspection completed` event for each converted
 `group_id` and `replica_id`. Its `sequence` and `commit` identify the inspected
 prefix. The mode is `background` for a completed pinned scan including
-padding, or `exclusive` for full inspection under the storage lock. A busy
-replica can complete the latter even when appends interrupt the padding
-check. After a received snapshot replaces the local WAL, require a fresh
+padding, or `exclusive` for full inspection under the storage lock. The
+background scan follows the record end of the active segment while appends
+continue. After a received snapshot replaces the local WAL, require a fresh
 inspection event with the new `generation` before continuing. Check current
 health and replication progress separately. A startup
 read or an aborted scan cannot emit this event. Stop on any mismatch,
@@ -138,7 +138,9 @@ after preparation blocks further saves and apply authorization until recovery.
 
 An engine using the v2 journal schedules an inspection every
 10 seconds. The worker pins the committed interval and targets 32 MiB/s.
-Writes after the pin still need verification. At 32 MiB of unverified
+It checks active-file padding backwards in rate-limited chunks, bounded by
+the current record end under the storage lock. Writes after the pin still
+need verification. At 32 MiB of unverified
 writes the engine pauses admission and checks the new frames from the last
 verified cursor, including any segment transitions and padding. The write
 that crosses the limit and the unused file space can bring the read above
