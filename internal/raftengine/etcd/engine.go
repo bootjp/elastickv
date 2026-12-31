@@ -455,6 +455,7 @@ type Engine struct {
 	readinessFailed            atomic.Bool
 	walV2Fault                 atomic.Pointer[walV2Quarantine]
 	walV2Checking              atomic.Bool
+	walV2Deadline              atomic.Pointer[time.Time]
 	// The Raft owner can publish a leadership change while applying a Ready.
 	// Only the normal refresh boundary may fail the remaining requests.
 	leadershipLossPending bool
@@ -1480,7 +1481,7 @@ func (e *Engine) ReadinessState() raftengine.ReadinessState {
 		return raftengine.ReadinessState{Stopped: true}
 	}
 	state := raftengine.ReadinessState{
-		Restoring: e.walV2Checking.Load() || e.snapshotRestoring.Load() || e.snapshotTransition.Load() || e.awaitingMVCCLearner.Load() != nil,
+		Restoring: e.walV2AdmissionPaused() || e.snapshotRestoring.Load() || e.snapshotTransition.Load() || e.awaitingMVCCLearner.Load() != nil,
 		Failed:    e.readinessFailed.Load(), Stopped: e.isClosing(),
 	}
 	select {
@@ -1757,7 +1758,7 @@ func (e *Engine) LastQuorumAck() monoclock.Instant {
 	// sneaks past recordQuorumAck (or a tracker entry that survived a
 	// brief step-down/step-up window) could leak stale liveness into
 	// the caller's fast-path validation.
-	if e.walV2Checking.Load() || e.walV2Fault.Load() != nil || !e.isLeader.Load() || e.configurationTransition.Load() || e.snapshotTransition.Load() {
+	if e.walV2AdmissionPaused() || e.walV2Fault.Load() != nil || !e.isLeader.Load() || e.configurationTransition.Load() || e.snapshotTransition.Load() {
 		return monoclock.Zero
 	}
 	if ns := e.singleNodeLeaderAckMonoNs.Load(); ns != 0 {

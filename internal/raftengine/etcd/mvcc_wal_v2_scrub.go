@@ -14,6 +14,7 @@ type walV2InspectionPolicy struct {
 	interval, maxAge time.Duration
 	rate             int64
 	maxBytes         uint64
+	deadline         *atomic.Pointer[time.Time]
 }
 
 func (e *Engine) startWALV2Scrub() {
@@ -24,7 +25,7 @@ func (e *Engine) startWALV2Scrub() {
 	const interval = 10 * time.Second
 	const limit = 32 << 20
 	s.startInspection(walV2InspectionPolicy{
-		interval: interval, maxAge: time.Minute, rate: limit, maxBytes: limit,
+		interval: interval, maxAge: time.Minute, rate: limit, maxBytes: limit, deadline: &e.walV2Deadline,
 	}, e.quarantineWALV2, e.walV2Checking.Store)
 }
 
@@ -67,7 +68,8 @@ func (s *nativeRaftStorage) startInspection(policy walV2InspectionPolicy, quaran
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	w := &walV2Scrubber{policy: policy, quarantine: quarantine, checking: checking, cancel: cancel, done: make(chan struct{}), lastVerified: time.Now()}
+	w := &walV2Scrubber{policy: policy, quarantine: quarantine, checking: checking, cancel: cancel, done: make(chan struct{})}
+	w.recordVerified(time.Now())
 	s.scrub = w
 	s.mvccJournal.inspection = w
 	go s.runInspection(ctx, w)
@@ -200,7 +202,7 @@ func (s *nativeRaftStorage) finishScanLocked(abort bool) error {
 		w.debt = job.afterPin
 		// A stream of small appends cannot keep postponing a padding check.
 		if job.pin.paddingVerified {
-			w.lastVerified = job.started
+			w.recordVerified(job.started)
 		}
 	}
 	return w.failure()
@@ -245,9 +247,17 @@ func (w *walV2Scrubber) failure() error {
 	return nil
 }
 
+func (w *walV2Scrubber) recordVerified(start time.Time) {
+	w.lastVerified = start
+	if w.policy.deadline != nil {
+		deadline := start.Add(w.policy.maxAge)
+		w.policy.deadline.Store(&deadline)
+	}
+}
+
 func (s *nativeRaftStorage) resetScrubLocked() {
 	if w := s.scrub; w != nil {
-		w.lastVerified = time.Now()
+		w.recordVerified(time.Now())
 		w.debt = 0
 		w.replacing = false
 	}

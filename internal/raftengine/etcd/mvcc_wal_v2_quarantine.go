@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"context"
+	"time"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
@@ -33,11 +34,18 @@ func (e *Engine) walV2QuarantineError() error {
 	return nil
 }
 
+// The inspection timer itself may be stuck behind a writer in Sync.
+// Read the monotonic deadline without touching the storage mutex.
+func (e *Engine) walV2AdmissionPaused() bool {
+	deadline := e.walV2Deadline.Load()
+	return e.walV2Checking.Load() || (deadline != nil && time.Until(*deadline) <= 0)
+}
+
 func (e *Engine) walV2AdmissionError() error {
 	if err := e.walV2QuarantineError(); err != nil {
 		return err
 	}
-	if e.walV2Checking.Load() {
+	if e.walV2AdmissionPaused() {
 		return errors.WithStack(status.Error(codes.Unavailable, "MVCC WAL v2 verification in progress"))
 	}
 	return nil

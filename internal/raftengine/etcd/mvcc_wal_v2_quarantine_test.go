@@ -17,6 +17,70 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+func TestMVCCWALV2QuarantineDeadlineWhileWriterBlocked(t *testing.T) {
+	_, s := openObservedJournal(t)
+	e := &Engine{closeCh: make(chan struct{}), status: raftengine.Status{State: raftengine.StateLeader}}
+	e.isLeader.Store(true)
+	e.singleNodeLeaderAckMonoNs.Store(123)
+	policy := walV2InspectionPolicy{deadline: &e.walV2Deadline, interval: time.Hour, maxAge: 300 * time.Millisecond, rate: 32 << 20, maxBytes: 1 << 20}
+	s.startInspection(policy, e.quarantineWALV2, e.walV2Checking.Store)
+	t.Cleanup(func() { s.stopInspection(); require.NoError(t, s.Close()) })
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		require.NoError(t, e.CheckServing(t.Context()))
+		require.False(t, e.LastQuorumAck().IsZero())
+		// Hold the same lock as a writer blocked in Sync. The inspection
+		// worker cannot take the lock to start its exclusive check.
+		<-time.After(time.Until(s.scrub.lastVerified.Add(policy.maxAge)))
+		require.Equal(t, codes.Unavailable, status.Code(e.CheckServing(t.Context())))
+		require.True(t, e.LastQuorumAck().IsZero())
+		require.True(t, e.ReadinessState().Restoring)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, err := e.Propose(ctx, []byte("late"))
+		require.Equal(t, codes.Unavailable, status.Code(err))
+	}()
+	require.Eventually(t, func() bool { return e.CheckServing(t.Context()) == nil }, 4*time.Second, time.Millisecond)
+}
+
+type walV2FaultDuringSync struct {
+	mvccWALV2Writer
+	notify func()
+}
+
+func (w walV2FaultDuringSync) Sync() error {
+	if err := w.mvccWALV2Writer.Sync(); err != nil {
+		return err
+	}
+	w.notify()
+	return nil
+}
+
+func TestMVCCWALV2ScrubFailurePreventsReceiptPublication(t *testing.T) {
+	j, s := openObservedJournal(t)
+	previous := j.current
+	fault := errors.New("pinned digest mismatch during sync")
+	e := &Engine{closeCh: make(chan struct{})}
+	policy := walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 32 << 20, maxBytes: 1 << 20}
+	s.startInspection(policy, e.quarantineWALV2, e.walV2Checking.Store)
+	t.Cleanup(func() { s.stopInspection(); require.NoError(t, s.Close()) })
+	writer, ok := any(s.w).(mvccWALV2Writer)
+	require.True(t, ok)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := previous.Boundary
+	entries := []*raftpb.Entry{testMVCCWALEntry(b.Last+1, b.Term, "must remain prepared")}
+	err := s.saveInspectedV2(nil, entries, walV2FaultDuringSync{writer, func() { s.scrub.notifyFailure(fault) }})
+	require.ErrorIs(t, err, fault)
+	require.True(t, j.pending)
+	require.Equal(t, previous, j.current)
+	var disk mvccWALRecoveryReceipt
+	require.NoError(t, readMVCCWALJournalRecord(j.dir, mvccWALCommitFile, &disk))
+	require.Equal(t, previous, disk)
+	require.FileExists(t, filepath.Join(j.dir, mvccWALPrepareFile))
+}
+
 func TestMVCCWALV2ScrubFailureRevokesLeaseDuringSave(t *testing.T) {
 	j, s := openObservedJournal(t)
 	e := &Engine{closeCh: make(chan struct{}), status: raftengine.Status{State: raftengine.StateLeader}}
