@@ -460,11 +460,20 @@ func mvccSnapshotValueEntry(t *testing.T, index, term, ts uint64, value string) 
 
 func TestMVCCReceivedSnapshotReopensAtNewGeneration(t *testing.T) {
 	for _, mode := range []string{"sync", "async"} {
-		t.Run(mode, func(t *testing.T) { checkMVCCReceivedSnapshotReopens(t, mode == "async") })
+		t.Run(mode, func(t *testing.T) { checkMVCCReceivedSnapshotReopens(t, mode == "async", false) })
 	}
 }
 
-func checkMVCCReceivedSnapshotReopens(t *testing.T, async bool) {
+func TestMVCCWALV2ReceivedSnapshot(t *testing.T) {
+	if !mvccWALV2Supported() {
+		t.Skip("requires the native WAL writer -overlay")
+	}
+	for _, mode := range []string{"sync", "async"} {
+		t.Run(mode, func(t *testing.T) { checkMVCCReceivedSnapshotReopens(t, mode == "async", true) })
+	}
+}
+
+func checkMVCCReceivedSnapshotReopens(t *testing.T, async, observed bool) {
 	t.Helper()
 	dir := t.TempDir()
 	activation, initial := seedMVCCStartupReceipt(t, dir)
@@ -472,7 +481,7 @@ func checkMVCCReceivedSnapshotReopens(t *testing.T, async bool) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, owner.Close()) })
 	cert := mvccStartupCertificate{keyID: initial.KeyID, key: testMVCCReceiptKey, binding: initial.Binding, receipt: initial}
-	j := &mvccWALJournal{dir: dir, certificate: cert}
+	j := &mvccWALJournal{dir: dir, certificate: cert, experimentalV2: observed}
 	require.NoError(t, j.initialize(t.Context()))
 
 	st, cfg := openMVCCSnapshotTarget(t, dir, owner, j)
@@ -492,7 +501,7 @@ func checkMVCCReceivedSnapshotReopens(t *testing.T, async bool) {
 	require.NoError(t, e.Close())
 	require.NoError(t, st.Close())
 
-	j = &mvccWALJournal{dir: dir, certificate: cert}
+	j = &mvccWALJournal{dir: dir, certificate: cert, experimentalV2: observed}
 	st, cfg = openMVCCSnapshotTarget(t, dir, owner, j)
 	cfg.asyncMVCCStorage = async
 	defer func() { require.NoError(t, st.Close()) }()

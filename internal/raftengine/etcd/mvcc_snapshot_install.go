@@ -739,7 +739,7 @@ func (g mvccSnapshotGeneration) verifySnapshotGenerationContents() error {
 }
 
 func (g mvccSnapshotGeneration) validExchangeBoundary() bool {
-	return g.Next.Sequence == 0 && g.Next.PreparedTag == [32]byte{} &&
+	return g.Next.Version == g.Previous.Version && g.Next.Sequence == 0 && g.Next.PreparedTag == [32]byte{} &&
 		g.Previous.Binding.Generation != g.Next.Binding.Generation &&
 		g.Next.Boundary.SnapshotIndex > g.Previous.Boundary.Commit &&
 		g.Next.Boundary.SnapshotIndex <= g.Next.Boundary.Commit
@@ -783,6 +783,7 @@ func (j *mvccWALJournal) sealSnapshotGeneration(observed mvccWALRecoveryBoundary
 	var err error
 	g := mvccSnapshotGeneration{Previous: j.current, Next: j.current, SnapshotPeers: peers, Configuration: config}
 	g.Next.Sequence, g.Next.PreparedTag, g.Next.Boundary = 0, [32]byte{}, observed
+	g.Next.Previous = [32]byte{}
 	if _, err := rand.Read(g.Next.Binding.Generation[:]); err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -856,7 +857,7 @@ func (j *mvccWALJournal) stageReceivedWAL(ctx context.Context, rd etcdraft.Ready
 	if err := syncDir(j.dir); err != nil {
 		return mvccWALRecoveryBoundary{}, err
 	}
-	observed, _, err := readMVCCWALAt(ctx, j.dir, stage)
+	observed, err := readJournalBoundary(ctx, j.dir, stage, j.current.Version)
 	if err != nil {
 		return observed, err
 	}
@@ -941,10 +942,10 @@ func (j *mvccWALJournal) publishReceivedWAL(ctx context.Context, next mvccWALRec
 		return err
 	}
 	canonical := filepath.Join(j.dir, walDirName)
-	active, _, err := readMVCCWALAt(ctx, j.dir, canonical)
+	active, err := readJournalBoundary(ctx, j.dir, canonical, next.Version)
 	if err != nil || active != next.Boundary {
 		stage := filepath.Join(j.dir, mvccReceivedWALDir)
-		candidate, _, stageErr := readMVCCWALAt(ctx, j.dir, stage)
+		candidate, stageErr := readJournalBoundary(ctx, j.dir, stage, next.Version)
 		if stageErr != nil || candidate != next.Boundary {
 			return errors.Join(errors.New("selected FSM has no authenticated WAL generation"), err, stageErr)
 		}
@@ -955,7 +956,7 @@ func (j *mvccWALJournal) publishReceivedWAL(ctx context.Context, next mvccWALRec
 	if err := syncDir(j.dir); err != nil {
 		return err
 	}
-	active, _, err = readMVCCWALAt(ctx, j.dir, canonical)
+	active, err = readJournalBoundary(ctx, j.dir, canonical, next.Version)
 	if err != nil || active != next.Boundary {
 		return errors.Join(errors.New("published WAL differs from the selected FSM generation"), err)
 	}

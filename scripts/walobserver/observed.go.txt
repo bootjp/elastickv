@@ -1,0 +1,273 @@
+package wal
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+
+	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
+)
+
+type walObserver = func(segment string, offset int64, typ int64, payload, frame []byte) error
+
+// SaveObserved saves through the native encoder and requires a successful sync.
+// The callback runs under the WAL lock. Its read-only slices are valid until
+// return. The caller may use the accumulated result only after a nil return.
+// After a write error, discard the result and recover the WAL before retrying.
+func (w *WAL) SaveObserved(st *raftpb.HardState, ents []*raftpb.Entry, observe walObserver) error {
+	return w.saveObserved(st, ents, nil, 0, false, observe)
+}
+
+// SaveObservedFrom supplies the validated predecessor for native cut naming and
+// the repeated HardState. ReadAll returns these values without restoring both
+// to the append-mode writer. The caller owns predecessor validation.
+func (w *WAL) SaveObservedFrom(st *raftpb.HardState, ents []*raftpb.Entry, priorState *raftpb.HardState, priorLast uint64, observe walObserver) error {
+	return w.saveObserved(st, ents, priorState, priorLast, true, observe)
+}
+
+type walObservation struct {
+	observe walObserver
+	initial *observedSegment
+	active  *observedSegment
+	encoder *encoder
+	writer  io.Writer
+}
+
+type observedSegment struct {
+	observe  walObserver
+	file     *os.File
+	identity os.FileInfo
+	name     string
+	end      int64
+	accepted int64
+	synced   bool
+	sealed   bool
+}
+
+func (w *WAL) saveObserved(st *raftpb.HardState, ents []*raftpb.Entry, priorState *raftpb.HardState, priorLast uint64, seeded bool, observe walObserver) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if observe == nil || w.unsafeNoSync || w.encoder == nil || w.tail() == nil || w.fp == nil || w.dirFile == nil {
+		return errors.New("wal: unavailable observed writer or unsafe sync")
+	}
+	if err := w.verifyObservedDir(); err != nil {
+		return err
+	}
+	locks := len(w.locks)
+	w.observation = &walObservation{observe: observe}
+	defer func() {
+		w.observation.detachEncoder()
+		w.observation = nil
+	}()
+
+	if err := w.attachObserved(filepath.Base(w.tail().Name()), false); err != nil {
+		return err
+	}
+	session := w.observation
+	session.initial = session.active
+	if seeded {
+		w.enti = priorLast
+		w.state = proto.CloneOf(priorState)
+	}
+	if err := w.save(st, ents); err != nil {
+		return err
+	}
+	if w.unsafeNoSync || w.tail() == nil || w.tail().File != session.active.file {
+		return errors.New("wal: observed writer changed during save")
+	}
+	if err := w.verifyObservedDir(); err != nil {
+		return err
+	}
+	if session.initial == session.active {
+		if len(w.locks) != locks || session.initial.sealed {
+			return errors.New("wal: unexpected observed rollover")
+		}
+	} else if len(w.locks) != locks+1 || !session.initial.sealed || w.locks[locks-1].File != session.initial.file {
+		return errors.New("wal: incomplete observed rollover")
+	}
+	if err := session.initial.verifyFinal(w.dir); err != nil {
+		return err
+	}
+	if session.initial != session.active {
+		return session.active.verifyFinal(w.dir)
+	}
+	return nil
+}
+
+func (w *WAL) verifyObservedDir() error {
+	descriptor, err := w.dirFile.Stat()
+	if err != nil {
+		return err
+	}
+	path, err := os.Stat(w.dir)
+	if err != nil {
+		return err
+	}
+	if !path.IsDir() || !os.SameFile(descriptor, path) {
+		return errors.New("wal: observed directory descriptor changed")
+	}
+	return nil
+}
+
+func (w *WAL) attachObserved(name string, fresh bool) error {
+	seq, index, err := parseWALName(name)
+	if err != nil || name != walName(seq, index) {
+		return fmt.Errorf("wal: invalid observed segment name %q", name)
+	}
+	file := w.tail().File
+	if w.encoder.bw.WALObserverBufferedBytes() != 0 {
+		return errors.New("wal: prior unobserved bytes are still buffered")
+	}
+	offset, err := file.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return err
+	}
+	if offset < 0 || offset%8 != 0 || fresh && offset != 0 {
+		return fmt.Errorf("wal: invalid observed start offset %d for %s", offset, name)
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() < offset {
+		return errors.New("wal: invalid observed backing file")
+	}
+	session := w.observation
+	segment := &observedSegment{
+		observe: session.observe, file: file, identity: info, name: name,
+		end: offset, accepted: offset,
+	}
+	if !fresh {
+		if err := segment.verifyName(w.dir); err != nil {
+			return err
+		}
+	}
+	previous := w.encoder.bw.WALObserverSwapWriter(segment)
+	if previous != file {
+		w.encoder.bw.WALObserverSwapWriter(previous)
+		return errors.New("wal: observed encoder's writer differs from tail")
+	}
+	session.active = segment
+	session.encoder = w.encoder
+	session.writer = previous
+	w.encoder.observation = segment
+	return nil
+}
+
+func (s *walObservation) detachEncoder() {
+	if s.encoder != nil {
+		s.encoder.bw.WALObserverSwapWriter(s.writer)
+		s.encoder.observation = nil
+		s.encoder = nil
+		s.writer = nil
+	}
+}
+
+// exactWALWriter checks both admission to the page writer and its backing
+// descriptor writes, since the native buffering can hide a short count.
+type exactWALWriter struct{ io.Writer }
+
+func (w exactWALWriter) Write(data []byte) (int, error) {
+	count, err := w.Writer.Write(data)
+	if err == nil && count != len(data) {
+		err = io.ErrShortWrite
+	}
+	return count, err
+}
+
+func (s *observedSegment) Write(data []byte) (int, error) {
+	n, err := (exactWALWriter{s.file}).Write(data)
+	if err != nil {
+		return n, err
+	}
+	if int64(n) > math.MaxInt64-s.accepted {
+		return n, errors.New("wal: observed descriptor offset overflow")
+	}
+	s.accepted += int64(n)
+	return n, nil
+}
+
+func (e *encoder) observeRecord(rec *walpb.Record, data []byte, lenField uint64) error {
+	segment := e.observation
+	if int64(len(data)) > math.MaxInt64-segment.end-8 {
+		return errors.New("wal: observed frame offset overflow")
+	}
+	if err := write(exactWALWriter{e.bw}, e.uint64buf, data, lenField); err != nil {
+		return err
+	}
+	offset := segment.end
+	segment.end += 8 + int64(len(data))
+	segment.synced = false
+	frame := make([]byte, 8+len(data))
+	copy(frame, e.uint64buf)
+	copy(frame[8:], data)
+	return segment.observe(segment.name, offset, rec.GetType(), rec.Data, frame)
+}
+
+func (w *WAL) flushObserved() error {
+	s := w.observation
+	if w.encoder == nil || w.encoder != s.encoder || w.tail() == nil || w.tail().File != s.active.file {
+		return errors.New("wal: cannot flush unexpected observed writer")
+	}
+	if err := w.encoder.flush(); err != nil {
+		return err
+	}
+	if w.encoder.bw.WALObserverBufferedBytes() != 0 {
+		return errors.New("wal: observed bytes remain buffered")
+	}
+	return s.active.verifyOffset()
+}
+
+func (s *observedSegment) verifyOffset() error {
+	offset, err := s.file.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return err
+	}
+	if offset != s.end || s.accepted != s.end {
+		return fmt.Errorf("wal: observed segment %s descriptor at %d, accepted %d, expected %d", s.name, offset, s.accepted, s.end)
+	}
+	return nil
+}
+
+func (s *observedSegment) verifyName(dir string) error {
+	path := filepath.Join(dir, s.name)
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	// WAL.Create keeps the descriptor it opened before renaming the WAL
+	// directory. Its basename and identity still match the final path.
+	if filepath.Base(s.file.Name()) != s.name || !info.Mode().IsRegular() ||
+		!os.SameFile(s.identity, info) || info.Size() < s.end || s.sealed && info.Size() != s.end {
+		return fmt.Errorf("wal: unexpected observed descriptor identity or size for %s", path)
+	}
+	return nil
+}
+
+func (s *observedSegment) reopen(file *os.File) error {
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !s.synced || !os.SameFile(s.identity, info) {
+		return errors.New("wal: observed rollover reopened the wrong file")
+	}
+	s.file = file
+	return s.verifyOffset()
+}
+
+func (s *observedSegment) verifyFinal(dir string) error {
+	if !s.synced {
+		return fmt.Errorf("wal: observed segment %s is missing sync", s.name)
+	}
+	if err := s.verifyOffset(); err != nil {
+		return err
+	}
+	return s.verifyName(dir)
+}

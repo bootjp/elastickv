@@ -26,6 +26,7 @@ const (
 )
 
 type mvccWALPreparation struct {
+	Version  uint8 `json:",omitempty"`
 	KeyID    string
 	Binding  mvccWALRecoveryBinding
 	Sequence uint64
@@ -40,6 +41,10 @@ type mvccWALPreparation struct {
 }
 
 type mvccWALJournal struct {
+	// Only selected by the isolated WAL experiment. Never infer a format
+	// change from async storage, a new binary, or the MVCC key version.
+	experimentalV2  bool
+	verifyEverySave bool
 	observeReadback func(float64)
 	dir             string
 	certificate     mvccStartupCertificate
@@ -52,13 +57,21 @@ type mvccWALJournal struct {
 }
 
 func (j *mvccWALJournal) tagPreparation(p mvccWALPreparation) ([32]byte, error) {
+	domain := "elastickv/mvcc/wal-prepare/v1\x00"
+	switch p.Version {
+	case 0:
+	case mvccWALV2:
+		domain = "elastickv/mvcc/wal-prepare/v2\x00"
+	default:
+		return [32]byte{}, errors.New("unsupported WAL preparation version")
+	}
 	p.Tag = [32]byte{}
 	body, err := json.Marshal(p)
 	if err != nil {
 		return [32]byte{}, errors.WithStack(err)
 	}
 	mac := hmac.New(sha256.New, j.certificate.key[:])
-	_, _ = mac.Write([]byte("elastickv/mvcc/wal-prepare/v1\x00"))
+	_, _ = mac.Write([]byte(domain))
 	_, _ = mac.Write(body)
 	return [32]byte(mac.Sum(nil)), nil
 }
@@ -68,10 +81,17 @@ func (j *mvccWALJournal) authenticatePrepared(p mvccWALPreparation) error {
 	if err != nil {
 		return err
 	}
-	if !hmac.Equal(tag[:], p.Tag[:]) || p.KeyID != j.current.KeyID || p.Binding != j.current.Binding {
+	if p.Version != j.current.Version || !hmac.Equal(tag[:], p.Tag[:]) || p.KeyID != j.current.KeyID || p.Binding != j.current.Binding {
 		return errors.New("WAL preparation authentication failed")
 	}
+	return j.checkPreparedSequence(p)
+}
+
+func (j *mvccWALJournal) checkPreparedSequence(p mvccWALPreparation) error {
 	if p.Sequence == j.current.Sequence && p.Tag == j.current.PreparedTag {
+		if p.Version == mvccWALV2 && j.current.Previous != p.Previous {
+			return errors.New("stale preparation has a different predecessor")
+		}
 		return nil // The commit replacement was durable before preparation removal.
 	}
 	if j.current.Sequence == math.MaxUint64 || p.Sequence != j.current.Sequence+1 || p.Previous != j.current.Tag {
@@ -116,7 +136,7 @@ func (j *mvccWALJournal) nextPreparation() (mvccWALPreparation, error) {
 		return mvccWALPreparation{}, errors.New("WAL journal sequence exhausted")
 	}
 	return mvccWALPreparation{
-		KeyID: j.current.KeyID, Binding: j.current.Binding,
+		Version: j.current.Version, KeyID: j.current.KeyID, Binding: j.current.Binding,
 		Sequence: j.current.Sequence + 1, Previous: j.current.Tag,
 	}, nil
 }
@@ -198,6 +218,9 @@ func (j *mvccWALJournal) save(state *raftpb.HardState, entries []*raftpb.Entry,
 	if j.pending {
 		return errors.New("WAL journal has an unresolved preparation")
 	}
+	if j.current.Version != 0 {
+		return errors.New("legacy WAL save requires a legacy receipt")
+	}
 	if raftHardStateEmpty(state) && len(entries) == 0 {
 		return nil
 	}
@@ -258,16 +281,28 @@ func (j *mvccWALJournal) readPreparedResult(ctx context.Context, walDir string, 
 			return mvccWALCommittedHash{}, nil, err
 		}
 	}
-	return readMVCCWALWithHash(ctx, j.dir, walDir, first)
+	return readJournalWAL(ctx, j.dir, walDir, first, j.current.Version)
 }
 
 func (j *mvccWALJournal) confirm(p mvccWALPreparation, committed mvccWALCommittedHash, entries []*raftpb.Entry) error {
-	observed := committed.boundary
+	if err := j.publishReceipt(p, committed.boundary); err != nil {
+		return err
+	}
+	j.log, j.committed = entries, committed
+	return nil
+}
+
+// The owner holds the native storage lock through installation of the
+// matching logical view. A cleanup error leaves the journal fenced.
+func (j *mvccWALJournal) publishReceipt(p mvccWALPreparation, observed mvccWALRecoveryBoundary) error {
 	if p.After != observed.logical() {
 		return errors.New("synchronized WAL differs from the authenticated preparation")
 	}
 	next := j.current
 	next.Sequence, next.PreparedTag, next.Boundary = p.Sequence, p.Tag, observed
+	if next.Version == mvccWALV2 {
+		next.Previous = j.current.Tag
+	}
 	var err error
 	next.Tag, err = next.tag(j.certificate.key)
 	if err != nil {
@@ -279,7 +314,7 @@ func (j *mvccWALJournal) confirm(p mvccWALPreparation, committed mvccWALCommitte
 	if err := removeMVCCWALPreparation(j.dir); err != nil {
 		return err
 	}
-	j.current, j.log, j.committed = next, entries, committed
+	j.current = next
 	return nil
 }
 
