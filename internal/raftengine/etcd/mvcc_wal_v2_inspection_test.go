@@ -10,6 +10,7 @@ import (
 
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/server/v3/storage/wal"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -75,7 +76,7 @@ func checkWALV2FaultyVoter(t *testing.T, async bool, victim int) {
 }
 
 func TestMVCCWALV2InspectionBudgets(t *testing.T) {
-	for _, mode := range []string{"age", "bytes"} {
+	for _, mode := range []string{"age", "bytes", "cut"} {
 		t.Run(mode, func(t *testing.T) {
 			j, s := openObservedJournal(t)
 			policy := walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 1, maxBytes: 1 << 20}
@@ -97,7 +98,7 @@ func TestMVCCWALV2InspectionBudgets(t *testing.T) {
 			b := j.current.Boundary
 			// The asynchronous read is deliberately too slow to meet the budget.
 			require.True(t, s.inspectOnce(t.Context(), s.scrub, true))
-			if mode == "bytes" {
+			if mode != "age" {
 				require.NoError(t, s.Save(nil, []*raftpb.Entry{testMVCCWALEntry(b.Last+1, b.Term, "small")}))
 				s.mu.Lock()
 				debt, after := s.scrub.debt, j.current.Boundary
@@ -106,7 +107,15 @@ func TestMVCCWALV2InspectionBudgets(t *testing.T) {
 				require.Greater(t, after.LastRecordEnd, b.LastRecordEnd)
 				require.EqualValues(t, after.LastRecordEnd-b.LastRecordEnd, debt)
 				require.Zero(t, checks.Load())
+				if mode == "cut" {
+					orig := wal.SegmentSizeBytes
+					t.Cleanup(func() { wal.SegmentSizeBytes = orig })
+					wal.SegmentSizeBytes = after.LastRecordEnd
+				}
 				require.NoError(t, s.Save(nil, []*raftpb.Entry{testMVCCWALEntry(after.Last+1, b.Term, strings.Repeat("x", 2048))}))
+				if mode == "cut" {
+					require.NotEqual(t, after.LastSegment, j.current.Boundary.LastSegment)
+				}
 				require.EqualValues(t, 1, checks.Load())
 			}
 			require.Eventually(t, func() bool { return checks.Load() > 0 && !busy.Load() }, 4*time.Second, time.Millisecond)

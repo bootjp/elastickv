@@ -5272,16 +5272,16 @@ func (e *Engine) fail(err error) {
 func (e *Engine) failPending(err error) {
 	proposals, reads, configs := e.drainPending()
 	e.failPendingProtectedBatchEvent(err)
-	for _, req := range proposals {
-		req.done <- proposalResult{err: err}
-	}
 	for _, req := range reads {
 		req.done <- readResult{err: err}
 	}
-	// Only pending configurations have reached Raft. A rejected
+	// Only pending mutations have reached Raft. A rejected
 	// pre-admission request keeps its original, definitive error.
 	if fault := e.walV2ResultError(); fault != nil {
 		err = errors.Join(err, fault)
+	}
+	for _, req := range proposals {
+		req.done <- proposalResult{err: err}
 	}
 	for _, req := range configs {
 		req.done <- adminResult{err: err}

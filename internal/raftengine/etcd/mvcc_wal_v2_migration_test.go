@@ -161,6 +161,9 @@ func TestPrivateLabWALRollbackRejectsV2SnapshotGeneration(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, writeMVCCWALJournalRecord(fsmDir, atomicdir.SnapshotGenerationFile, generation))
 	require.ErrorContains(t, j.convertOwnedPrivateLabWAL(t.Context(), owner, nil, 0), "selected snapshot encryption sidecar")
+	sidecar := filepath.Join(dir, "sidecar")
+	require.ErrorContains(t, j.recoverSnapshotEncryption(t.Context(), sidecar, nil), "WAL receipt requires an explicitly supported version")
+	require.NoFileExists(t, sidecar)
 	require.NoError(t, readMVCCWALJournalRecord(dir, mvccWALCommitFile, &readback))
 	require.Equal(t, previous, readback)
 }

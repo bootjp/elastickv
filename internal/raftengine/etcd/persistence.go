@@ -314,7 +314,11 @@ func minEntryCapacity(entryCount uint32) int {
 	return int(entryCount)
 }
 
-func replaceFile(path string, write func(io.Writer) error) (err error) {
+func replaceFile(path string, write func(io.Writer) error) error {
+	return replaceGuardedFile(path, write, func(op func() error) error { return op() })
+}
+
+func replaceGuardedFile(path string, write func(io.Writer) error, guard func(func() error) error) (err error) {
 	dir := filepath.Dir(path)
 	// Create the replacement file in the destination directory so the final
 	// rename stays on the same filesystem and remains atomic.
@@ -353,7 +357,7 @@ func replaceFile(path string, write func(io.Writer) error) (err error) {
 	if err := closeFile(); err != nil {
 		return err
 	}
-	if err := atomicdir.RenameSibling(tmpPath, path); err != nil {
+	if err := guard(func() error { return atomicdir.RenameSibling(tmpPath, path) }); err != nil {
 		return errors.WithStack(err)
 	}
 	renamed = true

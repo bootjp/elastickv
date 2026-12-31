@@ -78,6 +78,9 @@ func (e *Engine) latchWALV2Fault(fault *walV2Quarantine) bool {
 }
 
 func (e *Engine) finishWALV2Proposal(ctx context.Context, result proposalResult) (*raftengine.ProposalResult, error) {
+	if result.err != nil {
+		return nil, result.err
+	}
 	res, err := e.nativeProposalResult(ctx, result)
 	if fault := e.walV2ResultError(); fault != nil {
 		return nil, fault

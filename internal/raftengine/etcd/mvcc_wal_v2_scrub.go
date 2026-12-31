@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -46,6 +47,7 @@ type walV2Scrubber struct {
 	quarantine   func(error)
 	checking     func(bool)
 	active       *walV2Scan
+	publication  sync.Mutex
 	fault        atomic.Pointer[walV2Quarantine]
 	replacing    bool
 	lastVerified time.Time
@@ -233,9 +235,26 @@ func (s *nativeRaftStorage) failInspectionLocked(err error) error {
 
 func (w *walV2Scrubber) notifyFailure(err error) {
 	fault := &walV2Quarantine{err: errors.Wrap(err, "WAL inspection failed")}
-	if w.fault.CompareAndSwap(nil, fault) {
+	w.publication.Lock()
+	first := w.fault.CompareAndSwap(nil, fault)
+	w.publication.Unlock()
+	if first {
 		w.quarantine(fault.err)
 	}
+}
+
+// Order the two directory mutations against fault notification. No write,
+// sync, storage lock acquisition or callback runs under publication.
+func (w *walV2Scrubber) mutateDirectory(op func() error) error {
+	if w == nil {
+		return op()
+	}
+	w.publication.Lock()
+	defer w.publication.Unlock()
+	if err := w.failure(); err != nil {
+		return err
+	}
+	return op()
 }
 
 func (w *walV2Scrubber) failure() error {

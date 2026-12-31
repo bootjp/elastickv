@@ -3,6 +3,7 @@ package etcd
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -234,6 +235,48 @@ func TestMVCCWALV2QuarantineFencesQueuedResults(t *testing.T) {
 	require.ErrorIs(t, err, fault)
 	require.ErrorIs(t, err, raftengine.ErrLeadershipLost)
 	require.Zero(t, res.index)
+}
+
+func TestMVCCWALV2QuarantinePreservesRejection(t *testing.T) {
+	done := make(chan proposalResult, 1)
+	e := &Engine{closeCh: make(chan struct{}), doneCh: make(chan struct{}), pendingProposals: map[uint64]proposalRequest{1: {done: done}}}
+	fault := errors.New("failed scan")
+	e.quarantineWALV2(fault)
+	_, err := e.finishWALV2Proposal(t.Context(), proposalResult{err: raftengine.ErrStaleAdmissionTerm})
+	require.ErrorIs(t, err, raftengine.ErrStaleAdmissionTerm)
+	require.NotErrorIs(t, err, raftengine.ErrLeadershipLost)
+	e.failPending(fault)
+	_, err = e.finishWALV2Proposal(t.Context(), <-done)
+	require.ErrorIs(t, err, raftengine.ErrLeadershipLost)
+	require.ErrorIs(t, err, fault)
+}
+
+func TestMVCCWALV2QuarantineAtReceiptRename(t *testing.T) {
+	j, s := openObservedJournal(t)
+	b := j.current.Boundary
+	i := b.Last + 1
+	data := []*raftpb.Entry{testMVCCWALEntry(i, b.Term+1, "apply")}
+	require.NoError(t, s.Save(&raftpb.HardState{Term: new(b.Term + 1), Commit: &i}, data))
+	s.startInspection(walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 32 << 20, maxBytes: 1 << 20}, func(error) {}, func(bool) {})
+	t.Cleanup(func() { s.stopInspection(); require.NoError(t, s.Close()) })
+	require.NoError(t, authorizeMVCCApply(s, i-1, data))
+	path := filepath.Join(j.dir, mvccWALCommitFile)
+	before, err := os.ReadFile(path)
+	require.NoError(t, err)
+	fault := errors.New("failed while syncing temporary receipt")
+	err = replaceGuardedFile(path, func(dst io.Writer) error {
+		_, err := dst.Write([]byte("replacement"))
+		return err
+	}, func(rename func() error) error {
+		s.scrub.notifyFailure(fault)
+		return s.scrub.mutateDirectory(rename)
+	})
+	require.ErrorIs(t, err, fault)
+	require.ErrorIs(t, authorizeMVCCApply(s, i-1, data), fault)
+	require.ErrorIs(t, j.publishReceipt(mvccWALPreparation{Sequence: j.current.Sequence + 1, After: j.current.Boundary.logical()}, j.current.Boundary), fault)
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
 }
 
 func TestMVCCWALV2DispatchedProposalResult(t *testing.T) {
