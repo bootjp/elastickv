@@ -197,7 +197,19 @@ func (s *nativeRaftStorage) Close() error {
 	if s.Storage == nil {
 		return nil
 	}
-	return errors.WithStack(s.Storage.Close())
+	if err := s.Storage.Close(); err != nil {
+		return errors.WithStack(err)
+	}
+	// The factory can reuse the journal for offline redo. Detach only this
+	// storage's joined worker. Its fault remains latched on the old engine.
+	if s.scrub != nil && s.mvccJournal != nil && s.mvccJournal.inspection == s.scrub {
+		select {
+		case <-s.scrub.done:
+			s.mvccJournal.inspection = nil
+		default:
+		}
+	}
+	return nil
 }
 
 type diskState struct {

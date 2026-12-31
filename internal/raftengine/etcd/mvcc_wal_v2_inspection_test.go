@@ -75,6 +75,49 @@ func checkWALV2FaultyVoter(t *testing.T, async bool, victim int) {
 	}
 }
 
+func TestMVCCWALV2InspectionReopenAfterSyncFailure(t *testing.T) {
+	j, s := openObservedJournal(t)
+	s.startInspection(walV2InspectionPolicy{interval: time.Hour, maxAge: time.Hour, rate: 32 << 20, maxBytes: 1 << 20}, func(error) {}, func(bool) {})
+	t.Cleanup(s.stopInspection)
+	b := j.current.Boundary
+	i := b.Last + 1
+	writer, ok := any(s.w).(mvccWALV2Writer)
+	require.True(t, ok)
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		err := s.saveInspectedV2(&raftpb.HardState{Term: new(b.Term + 1), Commit: &i}, []*raftpb.Entry{testMVCCWALEntry(i, b.Term+1, "redo")}, interruptedV2Writer{writer})
+		require.ErrorContains(t, err, "injected failure after sync")
+	}()
+	s.stopInspection()
+	require.Error(t, j.inspection.failure())
+	require.NoError(t, s.Close())
+	require.NoError(t, j.startOwnedWAL(OpenConfig{}))
+	require.Equal(t, i, j.current.Boundary.Commit)
+	require.False(t, j.pending)
+	require.NoFileExists(t, filepath.Join(j.dir, mvccWALPrepareFile))
+	require.Error(t, s.scrub.failure())
+}
+
+func TestMVCCWALV2InspectionRejectsIdleTail(t *testing.T) {
+	j, s := openObservedJournal(t)
+	b := j.current.Boundary
+	f, err := os.OpenFile(filepath.Join(j.dir, walDirName, b.LastSegment), os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = f.WriteAt([]byte{1}, b.LastRecordEnd+1024)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	failed := make(chan error, 1)
+	s.startInspection(walV2InspectionPolicy{interval: 25 * time.Millisecond, maxAge: time.Hour, rate: 32 << 20, maxBytes: 1 << 20}, func(err error) { failed <- err }, func(bool) {})
+	t.Cleanup(func() { s.stopInspection(); require.NoError(t, s.Close()) })
+	select {
+	case err := <-failed:
+		require.ErrorContains(t, err, "nonzero data after WAL end")
+	case <-time.After(4 * time.Second):
+		t.Fatal("worker did not propagate padding damage")
+	}
+}
+
 func TestMVCCWALV2InspectionBudgets(t *testing.T) {
 	for _, mode := range []string{"age", "bytes", "cut"} {
 		t.Run(mode, func(t *testing.T) {
@@ -100,6 +143,7 @@ func TestMVCCWALV2InspectionBudgets(t *testing.T) {
 			require.True(t, s.inspectOnce(t.Context(), s.scrub, true))
 			if mode != "age" {
 				require.NoError(t, s.Save(nil, []*raftpb.Entry{testMVCCWALEntry(b.Last+1, b.Term, "small")}))
+				require.NoError(t, s.Save(nil, []*raftpb.Entry{testMVCCWALEntry(b.Last+2, b.Term, "second")}))
 				s.mu.Lock()
 				debt, after := s.scrub.debt, j.current.Boundary
 				s.mu.Unlock()
