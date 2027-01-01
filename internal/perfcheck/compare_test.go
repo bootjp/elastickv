@@ -1,0 +1,125 @@
+package perfcheck
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func fixture(p profile, ns int64) []trial {
+	trials := make([]trial, p.rounds)
+	for i := range trials {
+		t := make(trial)
+		for _, phase := range p.phases {
+			t[phase] = make(streams)
+			for _, role := range p.roles {
+				t[phase][role] = make(map[string][]sample)
+				for _, op := range p.operations {
+					stream := make([]sample, p.count)
+					for i := range stream {
+						stream[i] = sample{Sequence: &i, Wire: ns, Scheduled: ns, Bytes: 100, Outcome: "ok"}
+					}
+					t[phase][role][op] = stream
+				}
+			}
+		}
+		trials[i] = t
+	}
+	return trials
+}
+
+func TestExactPairedLatencyThresholds(t *testing.T) {
+	cases := []struct {
+		profile         string
+		pairs           int
+		base, candidate time.Duration
+		want            bool
+	}{
+		{Legacy, 3, time.Millisecond, 10 * time.Millisecond, false},
+		{Legacy, 4, time.Millisecond, 4 * time.Millisecond, true},
+		{Legacy, 4, 1353 * time.Microsecond, 2353 * time.Microsecond, false},
+		{Legacy, 4, 1353 * time.Microsecond, 2353*time.Microsecond + 1, true},
+		{API, 1, 10 * time.Millisecond, 99 * time.Millisecond, false},
+		{API, 2, 10 * time.Millisecond, 31 * time.Millisecond, true},
+		{GRPC, 2, 40 * time.Millisecond, 60 * time.Millisecond, false},
+		{GRPC, 2, 40 * time.Millisecond, 60*time.Millisecond + 1, true},
+	}
+	for _, test := range cases {
+		t.Run(fmt.Sprintf("%s/%v/%v/%d", test.profile, test.base, test.candidate, test.pairs), func(t *testing.T) {
+			p, err := selectProfile(test.profile, 0)
+			require.NoError(t, err)
+			base, head := fixture(p, test.base.Nanoseconds()), fixture(p, test.base.Nanoseconds())
+			bad := fixture(p, test.candidate.Nanoseconds())
+			copy(head[:test.pairs], bad)
+			rows, err := p.compare(base, head)
+			require.NoError(t, err)
+			for _, r := range rows {
+				if r.Metric == "p95" || r.Metric == "wire p99" {
+					require.Equal(t, test.want, r.Regression, "%+v", r)
+				}
+			}
+		})
+	}
+}
+
+func TestLegacyAlsoRequiresTheMedianToBreach(t *testing.T) {
+	p, err := selectProfile(Legacy, 0)
+	require.NoError(t, err)
+	base := fixture(p, time.Millisecond.Nanoseconds())
+	head := fixture(p, (10 * time.Millisecond).Nanoseconds())
+	base[0] = fixture(p, (11 * time.Millisecond).Nanoseconds())[0]
+	base[1] = fixture(p, (9 * time.Millisecond).Nanoseconds())[0]
+	base[2] = fixture(p, (9 * time.Millisecond).Nanoseconds())[0]
+	head[0] = fixture(p, (20 * time.Millisecond).Nanoseconds())[0]
+	head[1] = fixture(p, (20 * time.Millisecond).Nanoseconds())[0]
+	head[2] = fixture(p, (8 * time.Millisecond).Nanoseconds())[0]
+	rows, err := p.compare(base, head)
+	require.NoError(t, err)
+	for _, r := range rows {
+		require.Equal(t, 4, r.Hits)
+	}
+	require.False(t, regressions(rows))
+}
+
+func TestGRPCNoncommitsAreSeparateFromSuccessfulLatency(t *testing.T) {
+	p, err := selectProfile(GRPC, 0)
+	require.NoError(t, err)
+	base, head := fixture(p, 2_000_000), fixture(p, 2_000_000)
+	for i := range 2 {
+		for j := range 2 {
+			s := &head[i][healthy][follower][put][j]
+			s.Outcome, s.Bytes, s.Wire = noncommit, 0, 100_000
+		}
+	}
+	rows, err := p.compare(base, head)
+	require.NoError(t, err)
+	nBad := 0
+	for _, r := range rows {
+		if r.Regression {
+			require.Equal(t, signal{healthy, follower, put, rejectMetric}, r.signal())
+			nBad++
+		}
+	}
+	require.Equal(t, 1, nBad)
+}
+
+func TestPhaseRejectsMissingAndInvalidMeasurements(t *testing.T) {
+	p, err := selectProfile(GRPC, 0)
+	require.NoError(t, err)
+	stream := func() streams { return fixture(p, 1_000_000)[0][healthy] }
+	missing := stream()
+	delete(missing[leader], "Scan")
+	require.ErrorContains(t, p.validatePhase(missing), "unexpected APIs")
+	partial := stream()
+	partial[leader][put] = partial[leader][put][:299]
+	require.ErrorContains(t, p.validatePhase(partial), "299/300")
+	invalid := stream()
+	invalid[leader][put][0].Sequence = nil
+	require.ErrorContains(t, p.validatePhase(invalid), "invalid sample")
+	rejected := stream()
+	r := &rejected[leader]["RawPut"][0]
+	r.Outcome, r.Bytes = noncommit, 0
+	require.ErrorContains(t, p.validatePhase(rejected), "invalid sample")
+}

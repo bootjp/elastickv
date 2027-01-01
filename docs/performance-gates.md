@@ -54,11 +54,13 @@ in #1802, which the default API fixture does not activate. It checks
 - Download `wal-performance-<test-merge-sha>-<attempt>` for the WAL job.
   Its summary includes time, allocations and multi-segment readback time.
   The raw outputs include the verified-read test while WAL Save is blocked.
-- Use `python3 -B scripts/api_latency_gate.py --help` to replay with two
-  locally built server binaries and a new output directory. `--seconds`
-  increases the number of requests at the same offered rate. `--healthy-only`
-  is available for local diagnosis. Run the default profile for a gate
-  comparison.
+- Build the Go driver with `go build ./cmd/perfcheck`. Use
+  `perfcheck measure --profile api -help` to replay with two locally built
+  server binaries and a new output directory. `--seconds` increases the
+  number of requests at the same offered rate. `--healthy-only` is
+  available for local diagnosis. Run the default profile for a gate
+  comparison. The standalone API check, the three-node profiles, the
+  retained WAL comparison and the PR diagnosis use this driver.
 
 ## Enable after shadow runs
 

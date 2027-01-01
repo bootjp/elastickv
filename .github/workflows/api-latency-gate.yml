@@ -11,137 +11,25 @@ permissions:
 
 jobs:
   compare:
-    name: API latency (3-node)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    env:
-      BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-      CANDIDATE: ${{ github.sha }}
-      PR_HEAD: ${{ github.event.pull_request.head.sha }}
-      QUEUE_HEAD: ${{ github.event.merge_group.head_sha }}
-      GOPROXY: https://golang.flatt.tech
-      GOTOOLCHAIN: local
-      CGO_ENABLED: '0'
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ env.CANDIDATE }}
-          fetch-depth: 2
-          persist-credentials: false
-          path: candidate
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ env.BASE }}
-          persist-credentials: false
-          path: baseline
-      - name: Verify the comparison revisions
-        run: |
-          set -euo pipefail
-          for sha in "$BASE" "$CANDIDATE"; do
-            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          done
-          [[ "$(git -C baseline rev-parse HEAD)" == "$BASE" ]]
-          [[ "$(git -C candidate rev-parse HEAD)" == "$CANDIDATE" ]]
-          case "$GITHUB_EVENT_NAME" in
-            pull_request)
-              [[ "$(git -C candidate rev-parse HEAD^1)" == "$BASE" ]]
-              [[ "$(git -C candidate rev-parse HEAD^2)" == "$PR_HEAD" ]]
-              ;;
-            merge_group)
-              [[ "$CANDIDATE" == "$QUEUE_HEAD" ]]
-              ;;
-            *) exit 1 ;;
-          esac
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: candidate/go.mod
-          cache: false
-      - name: Build both measured servers
-        run: |
-          set -euo pipefail
-          mkdir "$RUNNER_TEMP/api-gate-binaries" "$RUNNER_TEMP/api-gate-evidence"
-          for side in baseline candidate; do
-            binary="$RUNNER_TEMP/api-gate-binaries/$side.server"
-            build_log="$RUNNER_TEMP/api-gate-evidence/$side-build.log"
-            (
-              cd "$side"
-              go build -mod=readonly -buildvcs=true -o "$binary" .
-            ) >"$build_log" 2>&1
-            metadata="$RUNNER_TEMP/api-gate-evidence/$side-build-info.txt"
-            go version -m "$binary" >"$metadata"
-            sha=$(git -C "$side" rev-parse HEAD)
-            [[ "$(awk '$2 ~ /^vcs.revision=/ {sub(/^vcs.revision=/, "", $2); print $2}' "$metadata")" == "$sha" ]]
-            [[ "$(awk '$2 ~ /^vcs.modified=/ {print $2}' "$metadata")" == "vcs.modified=false" ]]
-          done
-      - name: Compare isolated clusters
-        env:
-          IMAGE: python:3.14-slim@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0
-        run: |
-          set -euo pipefail
-          harness="$GITHUB_WORKSPACE/baseline/scripts"
-          if [[ ! -f "$harness/api_latency_gate.py" ]]; then
-            # Bootstrap the shadow check before the harness is on main.
-            harness="$GITHUB_WORKSPACE/candidate/scripts"
-          fi
-          docker run --rm --network none --read-only --pids-limit 512 \
-            --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add KILL \
-            --cap-add SETUID --cap-add SETGID --security-opt no-new-privileges \
-            --env TMPDIR=/scratch --env GITHUB_RUN_ID --env GITHUB_RUN_ATTEMPT \
-            --env GITHUB_WORKFLOW_SHA \
-            --volume /scratch \
-            --mount "type=bind,src=$harness,dst=/harness,readonly" \
-            --mount "type=bind,src=$RUNNER_TEMP/api-gate-binaries,dst=/binaries,readonly" \
-            --mount "type=bind,src=$RUNNER_TEMP/api-gate-evidence,dst=/evidence" \
-            "$IMAGE" sh -ec '
-              python3 -B -m unittest discover -s /harness -p test_api_latency_gate.py
-              exec python3 -B /harness/api_latency_gate.py "$@"
-            ' gate \
-              --server-uid 65534 --baseline /binaries/baseline.server \
-              --candidate /binaries/candidate.server --base-sha "$BASE" \
-              --candidate-sha "$CANDIDATE" --output /evidence/results
-      - name: Verify the result for this run
-        run: |
-          python3 - <<'PY'
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-
-          root = Path(os.environ["RUNNER_TEMP"]) / "api-gate-evidence" / "results"
-          raw = (root / "run.json").read_bytes()
-          run = json.loads(raw)
-          verdict = json.loads((root / "verdict.json").read_bytes())
-          expected = {
-              "baseline_sha": os.environ["BASE"],
-              "candidate_sha": os.environ["CANDIDATE"],
-              "run_id": os.environ["GITHUB_RUN_ID"],
-              "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
-              "workflow_sha": os.environ["GITHUB_WORKFLOW_SHA"],
-          }
-          if any(run.get(k) != v for k, v in expected.items()):
-              raise SystemExit("Result revisions or run identity do not match")
-          if verdict.get("metadata_sha256") != hashlib.sha256(raw).hexdigest() or verdict.get("result") != "PASS":
-              raise SystemExit("Missing passing verdict for this result")
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-              summary.write((root / "summary.md").read_text())
-          PY
-      - uses: actions/upload-artifact@v7
-        if: ${{ always() && !cancelled() }}
-        with:
-          name: api-latency-gate-${{ github.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/api-gate-evidence/
-          if-no-files-found: error
-          retention-days: 30
-
-  grpc:
-    name: gRPC latency (3-node)
+    name: ${{ matrix.check }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: api
+            check: API latency (3-node)
+            artifact: api-latency-gate
+          - profile: grpc
+            check: gRPC latency (3-node)
+            artifact: grpc-latency-gate
     env:
       BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
       CANDIDATE: ${{ github.sha }}
       PR_HEAD: ${{ github.event.pull_request.head.sha }}
       QUEUE_HEAD: ${{ github.event.merge_group.head_sha }}
+      PROFILE: ${{ matrix.profile }}
       GOPROXY: https://golang.flatt.tech
       GOTOOLCHAIN: local
     steps:
@@ -160,21 +48,26 @@ jobs:
         with:
           go-version-file: candidate/go.mod
           cache: false
-      - name: Compare public gRPC operations on isolated clusters
+      - name: Build and run the paired Go comparison
         run: |
+          set -euo pipefail
           harness=baseline
-          if [[ ! -f baseline/scripts/grpc_latency_ci.py ]]; then
-            # The first shadow run introduces the probe.
+          if [[ ! -f baseline/cmd/perfcheck/main.go ]]; then
+            # Bootstrap the Go harness during the transition.
             harness=candidate
           fi
-          python3 -B "$harness/scripts/grpc_latency_ci.py" \
-            --base-sha "$BASE" --candidate-sha "$CANDIDATE" \
-            --scratch "$RUNNER_TEMP/grpc-build" --evidence "$RUNNER_TEMP/grpc-evidence" \
-            pr --baseline baseline --candidate candidate
+          (
+            cd "$harness"
+            go test ./internal/perfcheck/... ./cmd/perfcheck
+            CGO_ENABLED=0 go build -mod=readonly -o "$RUNNER_TEMP/perfcheck" ./cmd/perfcheck
+          )
+          "$RUNNER_TEMP/perfcheck" run --profile "$PROFILE" --harness "$harness" \
+            --baseline baseline --candidate candidate --base-sha "$BASE" --candidate-sha "$CANDIDATE" \
+            --scratch "$RUNNER_TEMP/perf-build" --output "$RUNNER_TEMP/perf-evidence"
       - uses: actions/upload-artifact@v7
         if: ${{ always() && !cancelled() }}
         with:
-          name: grpc-latency-gate-${{ github.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/grpc-evidence/
+          name: ${{ matrix.artifact }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/perf-evidence/
           if-no-files-found: error
           retention-days: 30

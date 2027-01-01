@@ -42,31 +42,25 @@ jobs:
           persist-credentials: false
           path: baseline
           ref: ${{ env.BASE }}
-      - name: Verify the comparison revisions
-        run: |
-          set -euo pipefail
-          for sha in "$BASE" "$CANDIDATE"; do
-            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          done
-          [[ "$(git -C baseline rev-parse HEAD)" == "$BASE" ]]
-          [[ "$(git -C candidate rev-parse HEAD)" == "$CANDIDATE" ]]
-          case "$GITHUB_EVENT_NAME" in
-            pull_request)
-              [[ "$(git -C candidate rev-parse HEAD^1)" == "$BASE" ]]
-              [[ "$(git -C candidate rev-parse HEAD^2)" == "$PR_HEAD" ]]
-              ;;
-            merge_group) [[ "$CANDIDATE" == "$QUEUE_HEAD" ]] ;;
-            push|workflow_dispatch) ;;
-            *) exit 1 ;;
-          esac
       - uses: actions/setup-go@v7
         with:
           go-version-file: candidate/go.mod
           cache-dependency-path: candidate/go.sum
-      - name: Test comparison rules
-        run: python3 -B -m unittest discover -s candidate/scripts -p test_wal_performance.py
-      - name: Compare retained WAL workloads on one runner
-        run: python3 candidate/scripts/wal_performance.py
+      - name: Run the paired Go comparison
+        run: |
+          set -euo pipefail
+          harness=baseline
+          if [[ ! -f baseline/cmd/perfcheck/main.go ]]; then
+            harness=candidate
+          fi
+          (
+            cd "$harness"
+            go test ./internal/perfcheck/... ./cmd/perfcheck
+            go build -mod=readonly -o "$RUNNER_TEMP/perfcheck" ./cmd/perfcheck
+          )
+          "$RUNNER_TEMP/perfcheck" run --profile wal \
+            --baseline baseline --candidate candidate --base-sha "$BASE" --candidate-sha "$CANDIDATE" \
+            --scratch "$RUNNER_TEMP/perf-build" --output results
       - uses: actions/upload-artifact@v7
         if: always()
         with:
