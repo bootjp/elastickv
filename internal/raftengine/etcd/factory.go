@@ -20,9 +20,6 @@ type FactoryConfig struct {
 	directoryOwnership *RaftDirectoryOwnership
 	mvccRecovery       *MVCCRecovery
 	peerMVCCAuth       *MVCCPeerAuthentication
-	// AsyncMVCCStorage opts provisioned MVCC groups into the ordered actors.
-	// Their authenticated snapshot exchange still has exclusive ownership.
-	AsyncMVCCStorage bool
 	// BootstrapStartup configures protected transport before any RawNode or
 	// dispatch worker starts. It must use explicitly provisioned identity.
 	BootstrapStartup func(raftengine.FactoryConfig, *GRPCTransport) (*BootstrapStartup, error)
@@ -196,7 +193,7 @@ func closeFailedEngineOpen(startup *BootstrapStartup, transport *GRPCTransport, 
 }
 
 func (f *Factory) usesAsyncRecovery(startup *BootstrapStartup) bool {
-	return f.cfg.AsyncMVCCStorage && f.cfg.mvccRecovery != nil && startup.NativeAdmission == nil
+	return f.cfg.mvccRecovery != nil && startup.NativeAdmission == nil
 }
 
 func (f *Factory) mvccJournalForOpen() *mvccWALJournal {

@@ -27,7 +27,6 @@ import (
 )
 
 func TestWALJournalOperatorServerRoundTrip(t *testing.T) {
-	t.Setenv("ELASTICKV_MVCC_ASYNC_STORAGE", "1")
 	f := seedProvisionedMVCCGroup(t, false)
 	registry := monitoring.NewRegistry(f.id, f.group.Address)
 	commit := filepath.Join(f.dir, "mvcc-wal.commit")
@@ -67,7 +66,9 @@ func TestWALJournalOperatorServerRoundTrip(t *testing.T) {
 	requireVersion(0)
 	require.Error(t, convert("upgrade"), "conversion requires a stopped replica")
 	// Get a selected snapshot while the journal still uses v1.
+	beforeApply := raftPhaseSamples(t, registry, "pipeline_apply")
 	proposeWALJournalMarker(t, live, "before-conversion")
+	require.Greater(t, raftPhaseSamples(t, registry, "pipeline_apply"), beforeApply)
 	require.Eventually(t, func() bool { return live.Engine.Status().LastSnapshotIndex > 0 }, 10*time.Second, 20*time.Millisecond)
 	live.Close()
 	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "10000")
@@ -93,7 +94,7 @@ func TestWALJournalOperatorServerRoundTrip(t *testing.T) {
 		t.Setenv(walV2VerifyEverySaveEnv, strconv.FormatBool(verify))
 		live, err = open("")
 		require.NoError(t, err)
-		before := getWALReadbacks(t, registry)
+		before := raftPhaseSamples(t, registry, "wal_readback")
 		key := "after-conversion-" + strconv.FormatBool(verify)
 		payload, err := proto.Marshal(&pb.RaftCommand{Requests: []*pb.Request{{Ts: 99,
 			Mutations: []*pb.Mutation{{Op: pb.Op_PUT, Key: []byte(key), Value: []byte("v2")}},
@@ -102,7 +103,7 @@ func TestWALJournalOperatorServerRoundTrip(t *testing.T) {
 		_, err = live.Engine.Propose(t.Context(), payload)
 		require.NoError(t, err)
 		live.Close()
-		after := getWALReadbacks(t, registry)
+		after := raftPhaseSamples(t, registry, "wal_readback")
 		if verify {
 			require.Greater(t, after, before)
 		} else {
@@ -133,7 +134,7 @@ func TestWALJournalOperatorServerRoundTrip(t *testing.T) {
 
 }
 
-func getWALReadbacks(t *testing.T, registry *monitoring.Registry) uint64 {
+func raftPhaseSamples(t *testing.T, registry *monitoring.Registry, phase string) uint64 {
 	t.Helper()
 	families, err := registry.Gatherer().Gather()
 	require.NoError(t, err)
@@ -143,13 +144,13 @@ func getWALReadbacks(t *testing.T, registry *monitoring.Registry) uint64 {
 		}
 		for _, metric := range family.GetMetric() {
 			for _, label := range metric.GetLabel() {
-				if label.GetName() == "phase" && label.GetValue() == "wal_readback" {
+				if label.GetName() == "phase" && label.GetValue() == phase {
 					return metric.GetHistogram().GetSampleCount()
 				}
 			}
 		}
 	}
-	t.Fatal("WAL readback histogram is missing")
+	t.Fatalf("Raft phase histogram %q is missing", phase)
 	return 0
 }
 
