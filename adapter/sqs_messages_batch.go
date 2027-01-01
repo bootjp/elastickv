@@ -287,8 +287,7 @@ func (s *SQSServer) sendBatchStandardOnce(
 //     poisoning successful entries.
 //
 // We never need the outer batch retry loop here because each entry
-// already carries its own retry budget through sendMessageFifoLoop's
-// counterpart, sendFifoMessage's reply contract.
+// already has its own retry budget from runFifoSendWithRetry.
 func (s *SQSServer) sendBatchFifoEntries(
 	ctx context.Context,
 	queueName string,
@@ -354,10 +353,8 @@ func (s *SQSServer) sendOneFifoBatchEntry(
 	}, sqsBatchResultErrorEntry{}
 }
 
-// runFifoSendWithRetry is the entry-loop counterpart of
-// sendMessageFifoLoop. It exists separately so the batch path can
-// surface per-entry errors as Failed[] entries rather than as a
-// whole-call failure.
+// runFifoSendWithRetry retries a single FIFO entry. The batch caller
+// projects an error into Failed[] without failing the whole call.
 //
 // Each attempt — including the first — re-loads queue metadata at the
 // same readTS used for the OCC dispatch *and* re-derives the FIFO
