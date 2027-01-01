@@ -80,6 +80,13 @@ func TestQuorumWriteIngressAuthenticatesPinnedSender(t *testing.T) {
 	secondReq := &pb.EtcdRaftOfferQuorumWriteReceiptRequest{Statement: statement, Signature: ed25519.Sign(signers[2], statement)}
 	wireProbe.observeHeldReceipt(second, secondReq)
 	require.EqualValues(t, 1, wireProbe.heldReceiptPeers.Load(), "an invalid signature cannot count as the second sender")
+	stale := second
+	stale.Configuration--
+	staleStatement := encodeQuorumWriteStatement(stale)
+	wireProbe.observeHeldReceipt(stale, &pb.EtcdRaftOfferQuorumWriteReceiptRequest{
+		Statement: staleStatement, Signature: ed25519.Sign(signers[3], staleStatement),
+	})
+	require.EqualValues(t, 1, wireProbe.heldReceiptPeers.Load(), "an offer from the old configuration cannot count")
 	secondReq.Signature = ed25519.Sign(signers[3], statement)
 	wireProbe.observeHeldReceipt(second, secondReq)
 	require.EqualValues(t, 3, wireProbe.heldReceiptPeers.Load(), "both distinct signed senders are counted")

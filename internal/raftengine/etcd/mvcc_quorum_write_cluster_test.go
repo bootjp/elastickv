@@ -42,12 +42,13 @@ type quorumLabReplica struct {
 }
 
 type quorumLabConfig struct {
-	Replicas      []quorumLabReplica
-	Index         int
-	PrivateKey    ed25519.PrivateKey
-	Roster        string
-	SyncMode      string
-	SnapshotCount string
+	Replicas       []quorumLabReplica
+	Index          int
+	PrivateKey     ed25519.PrivateKey
+	Roster         string
+	SyncMode       string
+	SnapshotCount  string
+	MaxInflightMsg int
 }
 
 type quorumLabStatus struct {
@@ -102,6 +103,7 @@ func TestWALV2QuorumWriteReplica(t *testing.T) {
 	factory := NewFactory(FactoryConfig{
 		SharedGRPCListener: true, AsyncMVCCStorage: true, QuorumWriteRoster: roster,
 		testBeforeStorageAppend: wire.beforeAppend, TickInterval: 30 * time.Millisecond, ElectionTick: 15,
+		MaxInflightMsg: cfg.MaxInflightMsg,
 	}).WithDirectoryOwnership(owner).WithMVCCPeerAuthentication(auth).WithMVCCRecovery(recovery)
 	result, err := factory.Create(raftengine.FactoryConfig{
 		GroupID: local.Binding.Group, LocalID: local.Peer.ID, LocalAddress: local.Peer.Address,
@@ -649,6 +651,9 @@ func TestMVCCWALV2QuorumWriteAfterSnapshotExchange(t *testing.T) {
 	}
 	lab := newQuorumWriteLab(t)
 	lab.cfg.SnapshotCount = "8"
+	// A single outstanding append cannot carry the compacted interval to the
+	// returning voter. Restarting the process also discards its gRPC buffers.
+	lab.cfg.MaxInflightMsg = 1
 	for i := range lab.cfg.Replicas {
 		lab.start(i)
 	}
@@ -658,7 +663,7 @@ func TestMVCCWALV2QuorumWriteAfterSnapshotExchange(t *testing.T) {
 	target := (leader + 1) % 3
 	require.True(t, lab.requireStatus(target).QuorumWriteEnabled)
 	before := lab.journal(target)
-	require.NoError(t, lab.children[target].Process.Signal(syscall.SIGSTOP))
+	lab.kill(target)
 	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
 	defer cancel()
 	tx := pb.NewTransactionalKVClient(lab.dial(leader))
@@ -670,7 +675,8 @@ func TestMVCCWALV2QuorumWriteAfterSnapshotExchange(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return lab.journal(leader).Boundary.SnapshotIndex > before.Boundary.Last+1
 	}, 10*time.Second, 40*time.Millisecond)
-	require.NoError(t, lab.children[target].Process.Signal(syscall.SIGCONT))
+	lab.start(target)
+	require.True(t, lab.requireStatus(target).QuorumWriteEnabled)
 	require.Eventually(t, func() bool {
 		var installed mvccWALRecoveryReceipt
 		err := readMVCCWALJournalRecord(lab.cfg.Replicas[target].Data, mvccWALCommitFile, &installed)
@@ -680,13 +686,18 @@ func TestMVCCWALV2QuorumWriteAfterSnapshotExchange(t *testing.T) {
 	transferQuorumLabLeadership(t, lab, leader, target)
 	require.True(t, lab.requireStatus(target).QuorumWriteEnabled, "the old link is retained for apply audits and read fences")
 	require.NoError(t, lab.admin(target, http.MethodPost, "/delay?ms=420", nil))
-	reply, err := pb.NewTransactionalKVClient(lab.dial(target)).Put(ctx, &pb.PutRequest{
-		Key: []byte("post-snapshot-fallback"), Value: []byte("ordinary"),
-	})
+	last := lab.journal(target).Boundary.Last
+	client := pb.NewTransactionalKVClient(lab.dial(target))
+	key := []byte("post-snapshot-fallback")
+	reply, err := client.Put(ctx, &pb.PutRequest{Key: key, Value: []byte("ordinary")})
 	require.NoError(t, err)
 	require.True(t, reply.GetSuccess())
+	require.Greater(t, reply.GetCommitIndex(), last)
 	require.GreaterOrEqual(t, lab.journal(target).Boundary.Last, reply.GetCommitIndex())
 	lab.waitApply(reply.GetCommitIndex())
+	value, err := client.Get(ctx, &pb.GetRequest{Key: key})
+	require.NoError(t, err)
+	require.Equal(t, "ordinary", string(value.GetValue()))
 
 	var suspended bool
 	require.NoError(t, lab.admin(target, http.MethodPost, "/stop-and-report-quorum-write", &suspended))
