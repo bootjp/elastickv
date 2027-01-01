@@ -1,0 +1,77 @@
+name: Verify performance run provenance
+
+on:
+  workflow_run:
+    workflows: [API latency gate]
+    types: [requested, in_progress, completed]
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  verify:
+    if: ${{ github.event.action == 'completed' && github.event.workflow_run.event == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GOPROXY: https://golang.flatt.tech
+      GOTOOLCHAIN: local
+    steps:
+      # Only the default branch executes here. Candidate workflows and artifacts
+      # are inspected through the API as data and never downloaded or run.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify the approved measurement and current PR revisions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MEASUREMENT_RUN: ${{ github.event.workflow_run.id }}
+          MEASUREMENT_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          go run -mod=readonly ./cmd/perfcheck verify-policy \
+            --repository "$GITHUB_REPOSITORY" --policy-sha "$GITHUB_SHA" \
+            --run-id "$MEASUREMENT_RUN" --attempt "$MEASUREMENT_ATTEMPT"
+
+  publish:
+    if: ${{ vars.API_LATENCY_APP_CLIENT_ID != '' && github.event.workflow_run.event == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: api-latency-publisher
+    concurrency:
+      group: api-latency-status-${{ github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
+    env:
+      GOPROXY: https://golang.flatt.tech
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - id: publisher-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.API_LATENCY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.API_LATENCY_APP_PRIVATE_KEY }}
+          permission-statuses: write
+      - name: Reconcile the API-only merge status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PERFCHECK_STATUS_TOKEN: ${{ steps.publisher-token.outputs.token }}
+          MEASUREMENT_RUN: ${{ github.event.workflow_run.id }}
+          MEASUREMENT_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          go run -mod=readonly ./cmd/perfcheck reconcile-api-status \
+            --repository "$GITHUB_REPOSITORY" --policy-sha "$GITHUB_SHA" \
+            --run-id "$MEASUREMENT_RUN" --attempt "$MEASUREMENT_ATTEMPT"
