@@ -97,6 +97,7 @@ records the hashes of the fixture sources and both binaries.
    wrong-publisher results block an actual merge. Check that a valid current
    result permits a merge and that updating the PR creates a fresh requirement.
    Verify the published status belongs to the dedicated App before enabling it.
+   Read the status on the exact PR head with `gh api repos/OWNER/REPO/commits/HEAD/status`.
 5. After approval, add only `API latency (3-node)` with the dedicated App's
    numeric integration ID and require an up-to-date base. Keep the existing
    checks. Treat changes to the API measurement, validator, publisher and its
