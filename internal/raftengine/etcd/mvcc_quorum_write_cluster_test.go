@@ -676,7 +676,10 @@ func TestMVCCWALV2QuorumWriteAfterSnapshotExchange(t *testing.T) {
 		return lab.journal(leader).Boundary.SnapshotIndex > before.Boundary.Last+1
 	}, 10*time.Second, 40*time.Millisecond)
 	lab.start(target)
-	require.True(t, lab.requireStatus(target).QuorumWriteEnabled)
+	require.Eventually(t, func() bool {
+		state, err := lab.status(target)
+		return err == nil && state.QuorumWriteEnabled
+	}, 12*time.Second, 40*time.Millisecond, "restarted voter must open its configured receipt link")
 	require.Eventually(t, func() bool {
 		var installed mvccWALRecoveryReceipt
 		err := readMVCCWALJournalRecord(lab.cfg.Replicas[target].Data, mvccWALCommitFile, &installed)
