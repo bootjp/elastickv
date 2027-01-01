@@ -17,26 +17,31 @@ import (
 // Async execution derives duplicate from the apply actor's ordered cursor,
 // not a stale owner-published applied index. Both paths capture on the owner.
 type normalApplyInput struct {
-	index        uint64
-	entry        raftpb.Entry
-	data         []byte
-	duplicate    bool
-	cutover      RaftCutoverIndex
-	cipher       *encryption.Cipher
-	fsm          StateMachine
-	nativeConfig *raftengine.NativeConfiguration
-	configEpoch  uint64
-	beforeApply  func(raftpb.Entry, []byte) error
+	index              uint64
+	entry              raftpb.Entry
+	data               []byte
+	duplicate          bool
+	cutover            RaftCutoverIndex
+	cipher             *encryption.Cipher
+	fsm                StateMachine
+	nativeConfig       *raftengine.NativeConfiguration
+	configEpoch        uint64
+	beforeApply        func(raftpb.Entry, []byte) error
+	shareQuorumSuccess *bool
+	walV2              walV2ApplyEvidence
 }
 
 // normalApplyReceipt is execution's verdict, not a published applied index or
 // client receipt. Even a successful volatile replay must not resolve a proposal.
 type normalApplyReceipt struct {
-	index     uint64
-	data      []byte
-	duplicate bool
-	response  any
-	err       error
+	term               uint64
+	shareQuorumSuccess bool
+	walV2              walV2ApplyEvidence
+	index              uint64
+	data               []byte
+	duplicate          bool
+	response           any
+	err                error
 }
 
 // prepareNormalApply runs on the owner. Copy the configured references, not the
@@ -76,7 +81,8 @@ func executeNormalApply(input normalApplyInput) normalApplyReceipt {
 	}
 	return normalApplyReceipt{
 		index: input.index, data: input.data, duplicate: input.duplicate,
-		response: response, err: err,
+		response: response, err: err, term: input.entry.GetTerm(),
+		shareQuorumSuccess: input.shareQuorumSuccess != nil && *input.shareQuorumSuccess, walV2: input.walV2,
 	}
 }
 
@@ -140,7 +146,13 @@ func (input normalApplyInput) applyCleartext(payload []byte) (any, error) {
 	// Without encryption payload aliases committed data; decrypt allocates its
 	// own plaintext. In either case the FSM must copy if it retains bytes after
 	// Apply returns. No per-user-payload copy is added at this boundary.
-	return input.fsm.Apply(payload), nil
+	response := input.fsm.Apply(payload)
+	if input.shareQuorumSuccess != nil && response == nil && !input.duplicate {
+		if classifier, ok := input.fsm.(quorumWriteSuccess); ok {
+			*input.shareQuorumSuccess = classifier.CanShareQuorumWriteSuccess(payload)
+		}
+	}
+	return response, nil
 }
 
 // publishNormalApply runs only on the owner, in committed-entry order. Failure

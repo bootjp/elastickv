@@ -166,3 +166,36 @@ newer writes.
 
 The full-readback benchmark control is for healthy replicas. A successful
 storage benchmark alone does not demonstrate a safe rollout.
+
+## Run the three-process quorum write experiment
+
+Using the observer modfile and overlay from above:
+
+```sh
+go test -modfile="$out/walobserver/observer.mod" \
+  -overlay="$out/walobserver/overlay.json" -count=3 -v \
+  -run '^TestMVCCWALV2QuorumWrite$' ./internal/raftengine/etcd
+```
+
+The test starts three independent replicas on loopback with separate Raft WAL
+and Pebble directories. It uses the real RawKV and TransactionalKV gRPC
+handlers. A separate, bounded test channel carries signed follower results to
+the Raft owner. No server flag enables the experiment.
+
+Followers share a terminal point-write result after authentication of the
+WAL v2 committed prefix, successful MVCC apply with sync enabled, and
+confirmation of the corresponding MVCC applied index. The leader checks both
+follower identities, the WAL generations, the configuration, the exact
+entry digest, and the live Raft commit. It compares the later local apply
+result with the published result. Reads in this mode use the applied
+ReadIndex path and honor the greatest position acknowledged to a writer.
+Other results continue through the ordinary proposal completion path.
+
+The test delays the leader WAL append while the followers proceed. Its control
+suppresses follower results and otherwise uses the same engine and read path.
+It verifies RPC results and KV state. It checks fallback when one follower
+replays its result and the other sends none, then with a stopped follower.
+It kills the leader after an RPC has succeeded
+while its WAL still precedes the target. It reads that value following an
+election and after restarting all three processes. The timings characterize
+the injected stall at low concurrency.

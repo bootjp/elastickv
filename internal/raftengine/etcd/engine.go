@@ -264,6 +264,7 @@ type OpenConfig struct {
 	ProtectedLearnerCandidate ProtectedLearnerCandidate
 
 	asyncMVCCStorage       bool
+	quorumWriteExperiment  *quorumWriteLink
 	asyncSnapshotView      *pipelineSnapshotStorageView
 	receivedConfiguration  *receivedSnapshotConfiguration
 	receivedCommit         uint64
@@ -657,6 +658,7 @@ type proposalRequest struct {
 	ctx           context.Context
 	id            uint64
 	expectedTerm  uint64
+	quorumTerm    uint64
 	payload       []byte
 	payloadDigest [32]byte
 	ttlInlineCut  *ttlInlineProposalCut
@@ -1702,7 +1704,7 @@ func (e *Engine) RecoveryLinearizableRead(ctx context.Context) (uint64, error) {
 // expires before a successor leader could realistically be elected and
 // accept new writes elsewhere.
 func (e *Engine) LeaseDuration() time.Duration {
-	if e == nil {
+	if e == nil || (e.storagePipeline != nil && e.storagePipeline.quorumWrites.link != nil) {
 		return 0
 	}
 	tick := e.tickInterval

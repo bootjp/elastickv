@@ -328,17 +328,36 @@ func hasMVCCWALJournal(persist etcdstorage.Storage) bool {
 	return ok && native.mvccJournal != nil
 }
 
-// authorizeMVCCApply compares the whole batch before executing either an
-// application or a configuration entry. Checkpoints and new WAL commits can
-// run concurrently with the apply worker, but cannot replace committed bytes.
+type walV2ApplyEvidence struct {
+	binding mvccWALRecoveryBinding
+	term    uint64
+}
+
 func authorizeMVCCApply(persist etcdstorage.Storage, applied uint64, entries []*raftpb.Entry) error {
+	_, err := authorizeMVCCApplyWithEvidence(persist, applied, entries)
+	return err
+}
+
+func authorizeMVCCApplyWithEvidence(persist etcdstorage.Storage, applied uint64, entries []*raftpb.Entry) (walV2ApplyEvidence, error) {
 	native, ok := nativeStorageFor(persist)
 	if !ok || native.mvccJournal == nil || len(entries) == 0 {
-		return nil
+		return walV2ApplyEvidence{}, nil
 	}
 	native.mu.Lock()
 	defer native.mu.Unlock()
 	j := native.mvccJournal
+	if err := j.authorizeApplyBatch(applied, entries); err != nil {
+		return walV2ApplyEvidence{}, err
+	}
+	if j.current.Version == mvccWALV2 {
+		return walV2ApplyEvidence{binding: j.current.Binding, term: j.current.Boundary.Term}, nil
+	}
+	return walV2ApplyEvidence{}, nil
+}
+
+// authorizeApplyBatch compares the complete batch under the storage lock.
+// A checkpoint may change the base, but cannot replace committed bytes.
+func (j *mvccWALJournal) authorizeApplyBatch(applied uint64, entries []*raftpb.Entry) error {
 	boundary := j.current.Boundary
 	if j.pending || applied < boundary.SnapshotIndex || applied > boundary.Commit ||
 		uint64(len(entries)) > boundary.Commit-applied {

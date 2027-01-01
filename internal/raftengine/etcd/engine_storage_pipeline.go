@@ -111,8 +111,9 @@ type engineStoragePipeline struct {
 	readPreferred                     bool
 	configurationDiskFence            uint64
 	shutdownCommit                    uint64
-	applyCursor                       uint64 // durable FSM frontier, apply actor only
-	walApplyCursor                    uint64 // native replay frontier, apply actor only
+	applyCursor                       uint64           // durable FSM frontier, apply actor only
+	walApplyCursor                    uint64           // native replay frontier, apply actor only
+	quorumWrites                      quorumWriteState // owner only
 	failedReady                       *etcdraft.Ready
 	failedReadyPermit                 *storageWorkPermit
 	startupQueued, startupDone        bool
@@ -494,7 +495,7 @@ func (e *Engine) handlePipelineReadStates(states []etcdraft.ReadState) {
 				if req.target == 0 {
 					e.observeReadIndex(&req)
 				}
-				req.target, req.waitApplied = state.Index, true
+				req.target, req.waitApplied = max(state.Index, e.storagePipeline.quorumWrites.floor), true
 				e.pendingReads[id] = req
 			}
 			e.pending.Unlock()
@@ -522,6 +523,7 @@ func (e *Engine) queuePipelineAppend(message *raftpb.Message) error {
 	if err := p.ledger.retain(message); err != nil {
 		return errors.Wrap(errStoragePipelineResource, err.Error())
 	}
+	e.trackQuorumWrites(message.Entries)
 	budget := p.diskBulk
 	if len(message.Entries) == 0 {
 		budget = p.diskControl
@@ -537,6 +539,13 @@ func (e *Engine) queuePipelineAppend(message *raftpb.Message) error {
 	if err != nil {
 		permit.Release()
 		return err
+	}
+	if link := p.quorumWrites.link; link != nil && link.beforeAppend != nil {
+		run := work.run
+		work.run = func() (any, error) {
+			link.beforeAppend(message.Entries)
+			return run()
+		}
 	}
 	p.queuePipelineAppendWork(&pipelineTask{permit: permit, message: message}, work, size)
 	return nil
@@ -615,7 +624,8 @@ func (e *Engine) queuePipelineApply(message *raftpb.Message) error {
 func (p *engineStoragePipeline) executePipelineApply(task *pipelineTask) error {
 	entries := task.message.Entries
 	walCursor := max(p.walApplyCursor, p.receivedApplyFloor)
-	if err := authorizeMVCCApply(p.persist, walCursor, entries); err != nil {
+	evidence, err := authorizeMVCCApplyWithEvidence(p.persist, walCursor, entries)
+	if err != nil {
 		return err
 	}
 	var refreshed pipelineNormalConfiguration
@@ -634,6 +644,7 @@ func (p *engineStoragePipeline) executePipelineApply(task *pipelineTask) error {
 			}
 			continue
 		}
+		input.walV2 = evidence
 		if err := p.applyPipelineNormalEntry(task, &input, &refreshed); err != nil {
 			return err
 		}
@@ -650,6 +661,10 @@ func (p *engineStoragePipeline) applyPipelineNormalEntry(task *pipelineTask, inp
 		return err
 	}
 	var receipt normalApplyReceipt
+	var share bool
+	if p.quorumWrites.link != nil && input.walV2.term != 0 {
+		input.shareQuorumSuccess = &share
+	}
 	if p.observeApply == nil {
 		receipt = executeNormalApply(*input)
 	} else {
@@ -837,6 +852,9 @@ func (e *Engine) publishPipelineReceipts(receipts []normalApplyReceipt) error {
 	// Preserve completed prefix verdicts even if this task (or the other actor)
 	// subsequently failed. The failed entry never has a successful receipt.
 	for _, receipt := range receipts {
+		if err := e.verifyQuorumWriteApply(receipt); err != nil {
+			return err
+		}
 		if p.quiescing && receipt.index > p.shutdownCommit && !receipt.duplicate {
 			// Drain real FSM effects, but shutdown did not confirm the caller's
 			// outcome when this entry only became committed during quiescence.
@@ -846,6 +864,7 @@ func (e *Engine) publishPipelineReceipts(receipts []normalApplyReceipt) error {
 		if err := e.publishNormalApply(receipt); err != nil {
 			return err
 		}
+		e.sendQuorumWriteReceipt(receipt)
 	}
 	return nil
 }
@@ -1213,6 +1232,7 @@ type pipelineInputStreams struct {
 	read           <-chan readRequest
 	bulk, priority <-chan pipelineIngress
 	reports        <-chan dispatchReport
+	quorumWrites   <-chan quorumWriteReceipt
 	close          <-chan struct{}
 }
 
@@ -1229,6 +1249,9 @@ func (e *Engine) pipelineInputs(tick <-chan time.Time) pipelineInputStreams {
 	inputs.close, inputs.priority, inputs.reports = e.closeCh, p.priority, e.dispatchReportCh
 	if p.started {
 		inputs.tick, inputs.read = tick, e.readCh
+		if link := p.quorumWrites.link; link != nil {
+			inputs.quorumWrites = link.incoming
+		}
 	}
 	if !p.bulkPaused.Load() {
 		inputs.proposal, inputs.bulk = e.proposeCh, p.bulk
@@ -1244,12 +1267,15 @@ func (e *Engine) selectPipelineEvent(tick <-chan time.Time, completions *pipelin
 	return e.waitPipelineEvent(inputs, completions)
 }
 
+//nolint:cyclop // Each case dispatches a distinct owner queue or lifecycle event.
 func (e *Engine) waitPipelineEvent(inputs pipelineInputStreams, completions *pipelineCompletionStreams) error {
 	select {
 	case <-inputs.close:
 		e.beginPipelineShutdown(e.walV2QuarantineError())
 	case <-inputs.tick:
 		e.tickPipeline()
+	case receipt := <-inputs.quorumWrites:
+		e.receiveQuorumWrite(receipt)
 	case request := <-inputs.proposal:
 		e.handlePipelineProposal(request)
 	case request := <-inputs.read:
@@ -1327,6 +1353,9 @@ func (e *Engine) handlePipelineProposal(request proposalRequest) {
 	if failure := e.storagePipeline.firstFailure(nil); failure != nil {
 		request.done <- proposalResult{err: failure}
 		return
+	}
+	if e.storagePipeline.quorumWrites.link != nil {
+		request.quorumTerm = e.rawNode.BasicStatus().GetTerm()
 	}
 	e.handleProposal(request)
 }
