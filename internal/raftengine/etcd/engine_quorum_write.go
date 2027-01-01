@@ -11,14 +11,12 @@ import (
 	"go.etcd.io/raft/v3/tracker"
 )
 
-// The link is installed only by the isolated WAL v2 experiment. Its receiver
-// must bind Peer to the authenticated sender, independent of the receipt body.
-// A full or unavailable link may drop a receipt. It never carries Raft traffic.
+// A link binds receipts to the authenticated sender and the pinned WAL
+// generation. Full or unavailable links may drop receipts without blocking Raft.
 type quorumWriteLink struct {
-	incoming     <-chan quorumWriteReceipt
-	send         func(leader uint64, receipt quorumWriteReceipt)
-	beforeAppend func(entries []*raftpb.Entry)
-	voters       map[uint64]mvccWALRecoveryBinding
+	incoming <-chan quorumWriteReceipt
+	send     func(leader uint64, receipt quorumWriteReceipt)
+	voters   map[uint64]mvccWALRecoveryBinding
 }
 
 type quorumWriteReceipt struct {
@@ -38,6 +36,7 @@ type quorumWriteState struct {
 	candidates map[uint64]quorumWriteCandidate
 	published  map[uint64][sha256.Size]byte
 	floor      uint64
+	suspended  bool // Raft owner only. An installed snapshot can replace local WAL identity.
 }
 
 // quorumWriteSuccess is an opt-in FSM contract. It permits forwarding an exact
@@ -45,6 +44,12 @@ type quorumWriteState struct {
 // an application error, or a local side effect use ordinary completion.
 type quorumWriteSuccess interface {
 	CanShareQuorumWriteSuccess(payload []byte) bool
+}
+
+type quorumWriteEligibility interface {
+	quorumWriteSuccess
+	QuorumWriteSyncEnabled() bool
+	CanAttemptQuorumWriteSuccess(payload []byte) bool
 }
 
 const (
@@ -55,10 +60,10 @@ const (
 func newQuorumWriteState(link *quorumWriteLink, local mvccWALRecoveryReceipt, nodeID uint64) (quorumWriteState, error) {
 	if local.Version != mvccWALV2 || link.incoming == nil || link.send == nil ||
 		len(link.voters) != quorumWriteVoterCount || link.voters[nodeID] != local.Binding {
-		return quorumWriteState{}, errors.New("quorum write experiment requires three pinned WAL v2 voters")
+		return quorumWriteState{}, errors.New("quorum write requires three pinned WAL v2 voters")
 	}
 	if !link.matchesLineage(local.Binding) {
-		return quorumWriteState{}, errors.New("quorum write experiment voter has invalid WAL binding")
+		return quorumWriteState{}, errors.New("quorum write voter has invalid WAL binding")
 	}
 	copyLink := *link
 	copyLink.voters = maps.Clone(link.voters)
@@ -80,7 +85,7 @@ func (link *quorumWriteLink) matchesLineage(local mvccWALRecoveryBinding) bool {
 }
 
 func (p *engineStoragePipeline) canShareQuorumWrites() bool {
-	return p.quorumWrites.link != nil && p.started && !p.quiescing && p.receiving == nil &&
+	return p.quorumWrites.link != nil && !p.quorumWrites.suspended && p.started && !p.quiescing && p.receiving == nil &&
 		p.configuration == nil && p.configurationDiskFence <= p.diskRetired && p.firstFailure(nil) == nil
 }
 
@@ -112,6 +117,12 @@ func (e *Engine) quorumWriteTermDurable(s etcdraft.BasicStatus) bool {
 	hs, _, err := e.storage.InitialState()
 	return err == nil && hs.GetTerm() == s.GetTerm() &&
 		(s.RaftState != etcdraft.StateLeader || hs.GetVote() == e.nodeID)
+}
+
+func (q *quorumWriteState) suspendForSnapshot() {
+	q.suspended = true
+	clear(q.candidates)
+	// Keep already published results and the applied-read floor.
 }
 
 func (q *quorumWriteState) pruneCandidates(applied, term, configuration uint64) {
@@ -152,7 +163,7 @@ func (e *Engine) trackQuorumWrite(entry *raftpb.Entry, term, configuration uint6
 		return
 	}
 	id, payload, ok := decodeProposalEnvelope(entry.GetData())
-	if !ok {
+	if !ok || !e.quorumWritePayloadEligible(payload) {
 		return
 	}
 	digest := sha256.Sum256(payload)
@@ -166,6 +177,11 @@ func (e *Engine) trackQuorumWrite(entry *raftpb.Entry, term, configuration uint6
 		id: id, term: term, configuration: configuration,
 		digest: sha256.Sum256(entry.GetData()), payload: digest,
 	}
+}
+
+func (e *Engine) quorumWritePayloadEligible(payload []byte) bool {
+	fsm, ok := e.fsm.(quorumWriteEligibility)
+	return ok && fsm.CanAttemptQuorumWriteSuccess(payload)
 }
 
 func (e *Engine) sendQuorumWriteReceipt(receipt normalApplyReceipt) {

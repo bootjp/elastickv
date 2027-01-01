@@ -11,6 +11,8 @@ service EtcdRaft {
   // Confirms signed snapshot route support for the named Raft member.
   rpc CheckSnapshotRoutes(EtcdRaftSnapshotRouteProbe) returns (EtcdRaftSnapshotRouteProbe) {}
   rpc ObserveRedisFenceGC(EtcdRaftRedisFenceGCProbe) returns (EtcdRaftRedisFenceGCProbe) {}
+  // Best-effort signed result of a durable follower apply.
+  rpc OfferQuorumWriteReceipt(EtcdRaftOfferQuorumWriteReceiptRequest) returns (EtcdRaftOfferQuorumWriteReceiptResponse) {}
 }
 
 message EtcdRaftMessage {
@@ -42,3 +44,10 @@ message EtcdRaftRedisFenceGCProbe {
   bytes nonce = 5;
   uint32 protocol = 6;
 }
+
+message EtcdRaftOfferQuorumWriteReceiptRequest {
+  bytes statement = 1;
+  bytes signature = 2;
+}
+
+message EtcdRaftOfferQuorumWriteReceiptResponse {}

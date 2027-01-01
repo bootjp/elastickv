@@ -1547,6 +1547,10 @@ func (c *testEtcdRaftClient) CheckSnapshotRoutes(_ context.Context, _ *pb.EtcdRa
 	return nil, status.Error(codes.Unimplemented, "no snapshot route capability probe")
 }
 
+func (c *testEtcdRaftClient) OfferQuorumWriteReceipt(_ context.Context, _ *pb.EtcdRaftOfferQuorumWriteReceiptRequest, _ ...grpc.CallOption) (*pb.EtcdRaftOfferQuorumWriteReceiptResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "test peer does not implement quorum writes")
+}
+
 func (c *testEtcdRaftClient) ObserveRedisFenceGC(_ context.Context, _ *pb.EtcdRaftRedisFenceGCProbe, _ ...grpc.CallOption) (*pb.EtcdRaftRedisFenceGCProbe, error) {
 	return nil, status.Error(codes.Unimplemented, "test peer does not implement Redis fence GC")
 }

@@ -315,6 +315,94 @@ func (x *EtcdRaftRedisFenceGCProbe) GetProtocol() uint32 {
 	return 0
 }
 
+type EtcdRaftOfferQuorumWriteReceiptRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Statement     []byte                 `protobuf:"bytes,1,opt,name=statement,proto3" json:"statement,omitempty"`
+	Signature     []byte                 `protobuf:"bytes,2,opt,name=signature,proto3" json:"signature,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EtcdRaftOfferQuorumWriteReceiptRequest) Reset() {
+	*x = EtcdRaftOfferQuorumWriteReceiptRequest{}
+	mi := &file_etcd_raft_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EtcdRaftOfferQuorumWriteReceiptRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EtcdRaftOfferQuorumWriteReceiptRequest) ProtoMessage() {}
+
+func (x *EtcdRaftOfferQuorumWriteReceiptRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_etcd_raft_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EtcdRaftOfferQuorumWriteReceiptRequest.ProtoReflect.Descriptor instead.
+func (*EtcdRaftOfferQuorumWriteReceiptRequest) Descriptor() ([]byte, []int) {
+	return file_etcd_raft_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *EtcdRaftOfferQuorumWriteReceiptRequest) GetStatement() []byte {
+	if x != nil {
+		return x.Statement
+	}
+	return nil
+}
+
+func (x *EtcdRaftOfferQuorumWriteReceiptRequest) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
+type EtcdRaftOfferQuorumWriteReceiptResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EtcdRaftOfferQuorumWriteReceiptResponse) Reset() {
+	*x = EtcdRaftOfferQuorumWriteReceiptResponse{}
+	mi := &file_etcd_raft_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EtcdRaftOfferQuorumWriteReceiptResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EtcdRaftOfferQuorumWriteReceiptResponse) ProtoMessage() {}
+
+func (x *EtcdRaftOfferQuorumWriteReceiptResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_etcd_raft_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EtcdRaftOfferQuorumWriteReceiptResponse.ProtoReflect.Descriptor instead.
+func (*EtcdRaftOfferQuorumWriteReceiptResponse) Descriptor() ([]byte, []int) {
+	return file_etcd_raft_proto_rawDescGZIP(), []int{6}
+}
+
 var File_etcd_raft_proto protoreflect.FileDescriptor
 
 const file_etcd_raft_proto_rawDesc = "" +
@@ -338,7 +426,11 @@ const file_etcd_raft_proto_rawDesc = "" +
 	"\x04term\x18\x03 \x01(\x04R\x04term\x12/\n" +
 	"\x13configuration_index\x18\x04 \x01(\x04R\x12configurationIndex\x12\x14\n" +
 	"\x05nonce\x18\x05 \x01(\fR\x05nonce\x12\x1a\n" +
-	"\bprotocol\x18\x06 \x01(\rR\bprotocol2\x88\x03\n" +
+	"\bprotocol\x18\x06 \x01(\rR\bprotocol\"d\n" +
+	"&EtcdRaftOfferQuorumWriteReceiptRequest\x12\x1c\n" +
+	"\tstatement\x18\x01 \x01(\fR\tstatement\x12\x1c\n" +
+	"\tsignature\x18\x02 \x01(\fR\tsignature\")\n" +
+	"'EtcdRaftOfferQuorumWriteReceiptResponse2\xf8\x03\n" +
 	"\bEtcdRaft\x12(\n" +
 	"\x04Send\x12\x10.EtcdRaftMessage\x1a\f.EtcdRaftAck\"\x00\x120\n" +
 	"\n" +
@@ -346,7 +438,8 @@ const file_etcd_raft_proto_rawDesc = "" +
 	"\fSendSnapshot\x12\x16.EtcdRaftSnapshotChunk\x1a\f.EtcdRaftAck\"\x00(\x01\x12B\n" +
 	"\x16SendSnapshotWithRoutes\x12\x16.EtcdRaftSnapshotChunk\x1a\f.EtcdRaftAck\"\x00(\x01\x12Q\n" +
 	"\x13CheckSnapshotRoutes\x12\x1b.EtcdRaftSnapshotRouteProbe\x1a\x1b.EtcdRaftSnapshotRouteProbe\"\x00\x12O\n" +
-	"\x13ObserveRedisFenceGC\x12\x1a.EtcdRaftRedisFenceGCProbe\x1a\x1a.EtcdRaftRedisFenceGCProbe\"\x00B#Z!github.com/bootjp/elastickv/protob\x06proto3"
+	"\x13ObserveRedisFenceGC\x12\x1a.EtcdRaftRedisFenceGCProbe\x1a\x1a.EtcdRaftRedisFenceGCProbe\"\x00\x12n\n" +
+	"\x17OfferQuorumWriteReceipt\x12'.EtcdRaftOfferQuorumWriteReceiptRequest\x1a(.EtcdRaftOfferQuorumWriteReceiptResponse\"\x00B#Z!github.com/bootjp/elastickv/protob\x06proto3"
 
 var (
 	file_etcd_raft_proto_rawDescOnce sync.Once
@@ -360,13 +453,15 @@ func file_etcd_raft_proto_rawDescGZIP() []byte {
 	return file_etcd_raft_proto_rawDescData
 }
 
-var file_etcd_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_etcd_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_etcd_raft_proto_goTypes = []any{
-	(*EtcdRaftMessage)(nil),            // 0: EtcdRaftMessage
-	(*EtcdRaftSnapshotChunk)(nil),      // 1: EtcdRaftSnapshotChunk
-	(*EtcdRaftAck)(nil),                // 2: EtcdRaftAck
-	(*EtcdRaftSnapshotRouteProbe)(nil), // 3: EtcdRaftSnapshotRouteProbe
-	(*EtcdRaftRedisFenceGCProbe)(nil),  // 4: EtcdRaftRedisFenceGCProbe
+	(*EtcdRaftMessage)(nil),                         // 0: EtcdRaftMessage
+	(*EtcdRaftSnapshotChunk)(nil),                   // 1: EtcdRaftSnapshotChunk
+	(*EtcdRaftAck)(nil),                             // 2: EtcdRaftAck
+	(*EtcdRaftSnapshotRouteProbe)(nil),              // 3: EtcdRaftSnapshotRouteProbe
+	(*EtcdRaftRedisFenceGCProbe)(nil),               // 4: EtcdRaftRedisFenceGCProbe
+	(*EtcdRaftOfferQuorumWriteReceiptRequest)(nil),  // 5: EtcdRaftOfferQuorumWriteReceiptRequest
+	(*EtcdRaftOfferQuorumWriteReceiptResponse)(nil), // 6: EtcdRaftOfferQuorumWriteReceiptResponse
 }
 var file_etcd_raft_proto_depIdxs = []int32{
 	0, // 0: EtcdRaft.Send:input_type -> EtcdRaftMessage
@@ -375,14 +470,16 @@ var file_etcd_raft_proto_depIdxs = []int32{
 	1, // 3: EtcdRaft.SendSnapshotWithRoutes:input_type -> EtcdRaftSnapshotChunk
 	3, // 4: EtcdRaft.CheckSnapshotRoutes:input_type -> EtcdRaftSnapshotRouteProbe
 	4, // 5: EtcdRaft.ObserveRedisFenceGC:input_type -> EtcdRaftRedisFenceGCProbe
-	2, // 6: EtcdRaft.Send:output_type -> EtcdRaftAck
-	2, // 7: EtcdRaft.SendStream:output_type -> EtcdRaftAck
-	2, // 8: EtcdRaft.SendSnapshot:output_type -> EtcdRaftAck
-	2, // 9: EtcdRaft.SendSnapshotWithRoutes:output_type -> EtcdRaftAck
-	3, // 10: EtcdRaft.CheckSnapshotRoutes:output_type -> EtcdRaftSnapshotRouteProbe
-	4, // 11: EtcdRaft.ObserveRedisFenceGC:output_type -> EtcdRaftRedisFenceGCProbe
-	6, // [6:12] is the sub-list for method output_type
-	0, // [0:6] is the sub-list for method input_type
+	5, // 6: EtcdRaft.OfferQuorumWriteReceipt:input_type -> EtcdRaftOfferQuorumWriteReceiptRequest
+	2, // 7: EtcdRaft.Send:output_type -> EtcdRaftAck
+	2, // 8: EtcdRaft.SendStream:output_type -> EtcdRaftAck
+	2, // 9: EtcdRaft.SendSnapshot:output_type -> EtcdRaftAck
+	2, // 10: EtcdRaft.SendSnapshotWithRoutes:output_type -> EtcdRaftAck
+	3, // 11: EtcdRaft.CheckSnapshotRoutes:output_type -> EtcdRaftSnapshotRouteProbe
+	4, // 12: EtcdRaft.ObserveRedisFenceGC:output_type -> EtcdRaftRedisFenceGCProbe
+	6, // 13: EtcdRaft.OfferQuorumWriteReceipt:output_type -> EtcdRaftOfferQuorumWriteReceiptResponse
+	7, // [7:14] is the sub-list for method output_type
+	0, // [0:7] is the sub-list for method input_type
 	0, // [0:0] is the sub-list for extension type_name
 	0, // [0:0] is the sub-list for extension extendee
 	0, // [0:0] is the sub-list for field type_name
@@ -399,7 +496,7 @@ func file_etcd_raft_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_etcd_raft_proto_rawDesc), len(file_etcd_raft_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   5,
+			NumMessages:   7,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -25,11 +25,16 @@ import (
 func newRaftFactory(engineType noderuntime.RaftEngineType, registry *monitoring.Registry) (raftengine.Factory, error) {
 	switch engineType {
 	case noderuntime.RaftEngineEtcd:
+		roster, err := etcdraftengine.LoadQuorumWriteRoster(os.Getenv("ELASTICKV_MVCC_QUORUM_WRITE_ROSTER"))
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
 		return etcdraftengine.NewFactory(etcdraftengine.FactoryConfig{
 			// startRaftServers registers Internal and Raft together.
 			SharedGRPCListener: true,
 
 			AsyncMVCCStorage:  os.Getenv("ELASTICKV_MVCC_ASYNC_STORAGE") == "1",
+			QuorumWriteRoster: roster,
 			TickInterval:      etcdTickInterval,
 			HeartbeatTick:     durationToTicks(heartbeatTimeout, etcdTickInterval, etcdHeartbeatMinTicks),
 			ElectionTick:      durationToTicks(electionTimeout, etcdTickInterval, etcdElectionMinTicks),
