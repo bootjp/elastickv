@@ -42,11 +42,12 @@ type quorumLabReplica struct {
 }
 
 type quorumLabConfig struct {
-	Replicas   []quorumLabReplica
-	Index      int
-	PrivateKey ed25519.PrivateKey
-	Roster     string
-	SyncMode   string
+	Replicas      []quorumLabReplica
+	Index         int
+	PrivateKey    ed25519.PrivateKey
+	Roster        string
+	SyncMode      string
+	SnapshotCount string
 }
 
 type quorumLabStatus struct {
@@ -130,6 +131,13 @@ func TestWALV2QuorumWriteReplica(t *testing.T) {
 		if err := coord.ProposeHLCLease(r.Context(), time.Now().Add(60*time.Second).UnixMilli()); err != nil {
 			http.Error(w, err.Error(), http.StatusConflict)
 		}
+	})
+	mux.HandleFunc("POST /stop-and-report-quorum-write", func(w http.ResponseWriter, _ *http.Request) {
+		if err := e.Close(); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(e.storagePipeline.quorumWrites.suspended)
 	})
 	mux.HandleFunc("POST /transfer", func(w http.ResponseWriter, r *http.Request) {
 		target, err := strconv.Atoi(r.URL.Query().Get("target"))
@@ -365,7 +373,8 @@ func (l *quorumLab) start(i int) {
 	executable, err := os.Executable()
 	require.NoError(l.t, err)
 	cmd := exec.Command(executable, "-test.run=^TestWALV2QuorumWriteReplica$", "-test.v")
-	cmd.Env = append(os.Environ(), quorumLabConfigEnv+"="+path, "ELASTICKV_FSM_SYNC_MODE="+cfg.SyncMode)
+	cmd.Env = append(os.Environ(), quorumLabConfigEnv+"="+path, "ELASTICKV_FSM_SYNC_MODE="+cfg.SyncMode,
+		snapshotEveryEnvVar+"="+cfg.SnapshotCount)
 	logPath := filepath.Join(dir, "replica.log")
 	log, err := os.Create(logPath)
 	require.NoError(l.t, err)
@@ -593,13 +602,23 @@ func testQuorumWriteNosyncLeader(t *testing.T, lab *quorumLab, ctx context.Conte
 	lab.cfg.SyncMode = "sync"
 	lab.waitApply(lab.requireStatus(current).CommitIndex)
 	require.False(t, lab.requireStatus(target).QuorumWriteEnabled)
+	transferQuorumLabLeadership(t, lab, current, target)
+	checkQuorumWriteFallbackWithOffers(t, lab, ctx, target)
+	t.Log("nosync leader used ordinary completion despite receipt offers from both sync followers")
+}
+
+func transferQuorumLabLeadership(t *testing.T, lab *quorumLab, current, target int) {
+	t.Helper()
 	require.Eventually(t, func() bool {
 		return lab.admin(current, http.MethodPost, fmt.Sprintf("/transfer?target=%d", target), nil) == nil
 	}, 5*time.Second, 100*time.Millisecond)
 	require.Equal(t, target, lab.waitLeader())
 	require.NoError(t, lab.admin(target, http.MethodPost, "/warm", nil))
 	lab.waitApply(lab.requireStatus(target).CommitIndex)
+}
 
+func checkQuorumWriteFallbackWithOffers(t *testing.T, lab *quorumLab, ctx context.Context, target int) {
+	t.Helper()
 	require.NoError(t, lab.admin(target, http.MethodPost, "/hold-append", nil))
 	tx := pb.NewTransactionalKVClient(lab.dial(target))
 	type writeResult struct {
@@ -608,21 +627,71 @@ func testQuorumWriteNosyncLeader(t *testing.T, lab *quorumLab, ctx context.Conte
 	}
 	result := make(chan writeResult, 1)
 	go func() {
-		reply, err := tx.Put(ctx, &pb.PutRequest{Key: []byte("nosync-leader-fallback"), Value: []byte("ordinary")})
+		reply, err := tx.Put(ctx, &pb.PutRequest{Key: []byte("lab-fallback-with-offers"), Value: []byte("ordinary")})
 		result <- writeResult{response: reply, err: err}
 	}()
 	require.Eventually(t, func() bool {
 		status := lab.requireStatus(target)
 		return status.Stalled > 0 && status.ReceiptsDuringStall >= 2
 	}, 5*time.Second, 10*time.Millisecond, "both sync followers must offer a receipt while the local WAL is held")
-	require.Empty(t, result, "nosync leader must wait for its normal apply")
+	require.Empty(t, result, "leader must wait for its normal apply")
 	require.NoError(t, lab.admin(target, http.MethodPost, "/release-append", nil))
 	done := <-result
 	require.NoError(t, done.err)
 	require.True(t, done.response.GetSuccess())
 	require.GreaterOrEqual(t, lab.journal(target).Boundary.Last, done.response.GetCommitIndex())
 	lab.waitApply(done.response.GetCommitIndex())
-	t.Log("nosync leader used ordinary completion despite receipt offers from both sync followers")
+}
+
+func TestMVCCWALV2QuorumWriteAfterSnapshotExchange(t *testing.T) {
+	if !mvccWALV2Supported() {
+		t.Skip("requires native WAL observer overlay")
+	}
+	lab := newQuorumWriteLab(t)
+	lab.cfg.SnapshotCount = "8"
+	for i := range lab.cfg.Replicas {
+		lab.start(i)
+	}
+	leader := lab.waitLeader()
+	require.NoError(t, lab.admin(leader, http.MethodPost, "/warm", nil))
+	lab.waitApply(lab.requireStatus(leader).CommitIndex)
+	target := (leader + 1) % 3
+	require.True(t, lab.requireStatus(target).QuorumWriteEnabled)
+	before := lab.journal(target)
+	require.NoError(t, lab.children[target].Process.Signal(syscall.SIGSTOP))
+	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
+	defer cancel()
+	tx := pb.NewTransactionalKVClient(lab.dial(leader))
+	for i := range 24 {
+		reply, err := tx.Put(ctx, &pb.PutRequest{Key: []byte(fmt.Sprintf("snapshot-gap-%d", i)), Value: []byte("checkpoint")})
+		require.NoError(t, err)
+		require.True(t, reply.GetSuccess())
+	}
+	require.Eventually(t, func() bool {
+		return lab.journal(leader).Boundary.SnapshotIndex > before.Boundary.Last+1
+	}, 10*time.Second, 40*time.Millisecond)
+	require.NoError(t, lab.children[target].Process.Signal(syscall.SIGCONT))
+	require.Eventually(t, func() bool {
+		var installed mvccWALRecoveryReceipt
+		err := readMVCCWALJournalRecord(lab.cfg.Replicas[target].Data, mvccWALCommitFile, &installed)
+		return err == nil && installed.Binding.Generation != before.Binding.Generation
+	}, 15*time.Second, 50*time.Millisecond, "the stopped voter must replace its WAL through a received snapshot")
+	lab.waitApply(lab.requireStatus(leader).CommitIndex)
+	transferQuorumLabLeadership(t, lab, leader, target)
+	require.True(t, lab.requireStatus(target).QuorumWriteEnabled, "the old link is retained for apply audits and read fences")
+	require.NoError(t, lab.admin(target, http.MethodPost, "/delay?ms=420", nil))
+	reply, err := pb.NewTransactionalKVClient(lab.dial(target)).Put(ctx, &pb.PutRequest{
+		Key: []byte("post-snapshot-fallback"), Value: []byte("ordinary"),
+	})
+	require.NoError(t, err)
+	require.True(t, reply.GetSuccess())
+	require.GreaterOrEqual(t, lab.journal(target).Boundary.Last, reply.GetCommitIndex())
+	lab.waitApply(reply.GetCommitIndex())
+
+	var suspended bool
+	require.NoError(t, lab.admin(target, http.MethodPost, "/stop-and-report-quorum-write", &suspended))
+	require.True(t, suspended, "the true snapshot exchange must suspend the installed link")
+	t.Log("leader with a replaced WAL generation used ordinary completion without changing membership")
 }
 
 func checkQuorumWriteLatencies(t *testing.T, lab *quorumLab, leader int, ctx context.Context,

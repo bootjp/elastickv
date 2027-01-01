@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/raftengine"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -64,6 +65,24 @@ func TestQuorumWriteIngressAuthenticatesPinnedSender(t *testing.T) {
 	_, err = transport.OfferQuorumWriteReceipt(t.Context(), req)
 	require.Equal(t, codes.ResourceExhausted, status.Code(err))
 	require.Equal(t, good, <-incoming)
+
+	wireProbe := &quorumLabWire{
+		peerBits: map[uint64]uint32{2: 1, 3: 2}, auth: auth, pins: voters,
+		status: func() raftengine.Status { return raftengine.Status{ConfigurationIndex: good.Configuration} },
+	}
+	wireProbe.heldEntry.Store(&quorumLabHeldEntry{index: good.Index, term: good.Term, digest: good.Digest})
+	wireProbe.observeHeldReceipt(good, req)
+	wireProbe.observeHeldReceipt(good, req)
+	require.EqualValues(t, 1, wireProbe.heldReceiptPeers.Load(), "repeated offers count as one sender")
+	second := good
+	second.Peer, second.Binding = 3, voters[3]
+	statement := encodeQuorumWriteStatement(second)
+	secondReq := &pb.EtcdRaftOfferQuorumWriteReceiptRequest{Statement: statement, Signature: ed25519.Sign(signers[2], statement)}
+	wireProbe.observeHeldReceipt(second, secondReq)
+	require.EqualValues(t, 1, wireProbe.heldReceiptPeers.Load(), "an invalid signature cannot count as the second sender")
+	secondReq.Signature = ed25519.Sign(signers[3], statement)
+	wireProbe.observeHeldReceipt(second, secondReq)
+	require.EqualValues(t, 3, wireProbe.heldReceiptPeers.Load(), "both distinct signed senders are counted")
 
 	transport.setStartupIngressBlocked(true)
 	_, err = transport.OfferQuorumWriteReceipt(t.Context(), req)
