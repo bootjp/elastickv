@@ -65,6 +65,7 @@ func (e *Engine) installQuorumWriteTransport(roster *QuorumWriteRoster) {
 	}
 	t.mu.Unlock()
 	go t.runQuorumWriteSender(auth, out)
+	slog.Info("quorum write receipt transport enabled", "group", e.groupID, "replica", e.nodeID)
 }
 
 func (e *Engine) quorumWriteLocalBinding() (mvccWALRecoveryReceipt, bool) {

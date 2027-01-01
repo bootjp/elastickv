@@ -256,6 +256,9 @@ func (e *Engine) publishQuorumWrite(receipt quorumWriteReceipt, candidate quorum
 	q.published[receipt.Index] = receipt.Digest
 	q.floor = max(q.floor, receipt.Index)
 	req.done <- proposalResult{result: &raftengine.ProposalResult{CommitIndex: receipt.Index}}
+	if observe := e.phases.QuorumWriteAcknowledged; observe != nil {
+		observe()
+	}
 }
 
 // Ordinary apply continues after an early result. Detect a local divergence
