@@ -2,6 +2,7 @@ package perfcheck
 
 import (
 	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -129,6 +130,58 @@ func TestGRPCNoncommitsAreSeparateFromSuccessfulLatency(t *testing.T) {
 		}
 	}
 	require.Equal(t, 1, nBad)
+}
+
+func TestGRPCTotalPutRejectionIsDiagnosable(t *testing.T) {
+	p, err := selectProfile(GRPC, 0)
+	require.NoError(t, err)
+	base, head := fixture(p, 2_000_000), fixture(p, 2_000_000)
+	for i, pair := range head {
+		stream := pair[healthy][follower][put]
+		for j := range stream {
+			stream[j].Outcome, stream[j].Bytes = noncommit, 0
+		}
+		if i == 0 {
+			_, err := p.compare(base, head)
+			require.ErrorContains(t, err, "without a confirmed noncommit regression")
+		}
+	}
+	rows, err := p.compare(base, head)
+	require.NoError(t, err)
+	require.Len(t, rows, 100)
+	selected, other := regressionSignals(rows)
+	require.Equal(t, signal{healthy, follower, put, rejectMetric}, selected)
+	require.Empty(t, other)
+	for _, r := range rows {
+		if r.signal() == selected {
+			require.Equal(t, []float64{100, 100, 100}, r.CandidateRounds)
+			require.Equal(t, p.rounds, r.Hits)
+		}
+	}
+
+	root := t.TempDir()
+	m := runMetadata{Profile: GRPC}
+	require.NoError(t, writeJSON(filepath.Join(root, "run.json"), m))
+	report := p.table(rows)
+	require.Contains(t, report, "| healthy | follower | Put | wire p95 | 2.000 ms | — | — | unavailable |")
+	require.NoError(t, writeVerdict(root, report, rows, verdict{Result: regression}))
+	verified, err := verifyResult(root, m, p, regressionExit)
+	require.NoError(t, err)
+	zero := 0.0
+	for i, r := range verified {
+		if r.signal() == (signal{healthy, follower, put, "wire p95"}) {
+			require.NotNil(t, r.BaselineMS)
+			require.Nil(t, r.CandidateMS)
+			verified[i].CandidateMS = &zero
+		}
+	}
+	require.ErrorContains(t, p.verifyRows(verified), "invalid comparison value")
+	for i, r := range rows {
+		if r.signal() == selected {
+			rows[i].CandidateRounds = []float64{99, 99, 99}
+		}
+	}
+	require.ErrorContains(t, p.verifyRows(rows), "invalid comparison value")
 }
 
 func TestGRPCNoncommitThresholdUsesExactCounts(t *testing.T) {

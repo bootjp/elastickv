@@ -120,3 +120,38 @@ func TestReconcileAPIStatusPublishesOnlyForCurrentPRHead(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcileAPIStatusRechecksBeforePublishing(t *testing.T) {
+	base, head, merge, next := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40), strings.Repeat("f", 40)
+	fixture := policyFixture(base, head, merge)
+	fixture[policyRepo+"/git/commits/"+next] = fixture[policyRepo+"/git/commits/"+merge]
+	cfg := PolicyConfig{Repository: "owner/project", BaseSHA: base, Run: 123, Attempt: 2}
+	for _, tc := range []struct{ name, path, old, replacement, want string }{
+		{"merge revision", policyRepo + "/pulls/1", merge, next, "changed during verification"},
+		{"run status", policyRunPath, `"completed"`, `"in_progress"`, "changed during verification"},
+		{"run attempt", policyRunPath, `"run_attempt":2`, `"run_attempt":3`, "expected the current API"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var observedEvidence, changed bool
+			lookup := func(_ context.Context, path string, out any) error {
+				data := fixture[path]
+				require.NotEmpty(t, data, path)
+				if observedEvidence && path == tc.path {
+					require.Contains(t, data, tc.old)
+					data = strings.Replace(data, tc.old, tc.replacement, 1)
+					changed = true
+				}
+				if path == policyArtifactPath {
+					observedEvidence = true
+				}
+				return json.Unmarshal([]byte(data), out)
+			}
+			publish := func(context.Context, string, apiStatus) error {
+				t.Fatal("published after the measurement or merge changed")
+				return nil
+			}
+			require.ErrorContains(t, reconcileAPIStatus(t.Context(), cfg, lookup, publish), tc.want)
+			require.True(t, changed, "GitHub state changed only after the evidence lookup")
+		})
+	}
+}

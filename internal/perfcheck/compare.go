@@ -253,24 +253,31 @@ func (p profile) latencyRows(base, head []trial, phase, role, op string, schedul
 	if err != nil {
 		return nil, err
 	}
+	prefix := "wire "
+	if scheduled {
+		prefix = "scheduled "
+	} else if p.name == Legacy {
+		prefix = ""
+	}
 	var rows []row
 	for _, point := range p.percentiles {
-		a, b := atPercentile(before, point.rank), atPercentile(after, point.rank)
-		m, n := median(a), median(b)
-		x, y := float64(m)/float64(time.Millisecond), float64(n)/float64(time.Millisecond)
-		exceeds := func(x, y int64) bool {
-			return percent*y > x*p.ratio && y-x > int64(point.floor*float64(time.Millisecond))
+		a := atPercentile(before, point.rank)
+		m := median(a)
+		x := float64(m) / float64(time.Millisecond)
+		r := row{Phase: phase, Role: role, Operation: op,
+			Metric: fmt.Sprintf("%sp%d", prefix, point.rank), BaselineMS: &x}
+		if len(after) != 0 {
+			b := atPercentile(after, point.rank)
+			n := median(b)
+			y := float64(n) / float64(time.Millisecond)
+			exceeds := func(x, y int64) bool {
+				return percent*y > x*p.ratio && y-x > int64(point.floor*float64(time.Millisecond))
+			}
+			r.CandidateMS = &y
+			r.Hits = paired(a, b, exceeds)
+			r.Regression = r.Hits >= p.hits && (!p.medianRequired || exceeds(m, n))
 		}
-		hits := paired(a, b, exceeds)
-		prefix := "wire "
-		if scheduled {
-			prefix = "scheduled "
-		} else if p.name == Legacy {
-			prefix = ""
-		}
-		rows = append(rows, row{Phase: phase, Role: role, Operation: op,
-			Metric: fmt.Sprintf("%sp%d", prefix, point.rank), BaselineMS: &x, CandidateMS: &y,
-			Hits: hits, Regression: hits >= p.hits && (!p.medianRequired || exceeds(m, n))})
+		rows = append(rows, r)
 	}
 	return rows, nil
 }
@@ -317,25 +324,43 @@ func (p profile) rejectionRow(base, head []trial, phase, role string) (row, erro
 }
 
 func (p profile) roleRows(base, head []trial, phase, role string) ([]row, error) {
+	if p.name != GRPC {
+		return p.roleLatencies(base, head, phase, role, false)
+	}
+	outcome, err := p.rejectionRow(base, head, phase, role)
+	if err != nil {
+		return nil, err
+	}
+	putLatencyUnavailable := slices.Contains(outcome.CandidateRounds, percent)
+	if putLatencyUnavailable && !outcome.Regression {
+		return nil, fmt.Errorf("%s %s Put: no successful samples in a candidate round without a confirmed noncommit regression", phase, role)
+	}
+	rows, err := p.roleLatencies(base, head, phase, role, putLatencyUnavailable)
+	if err != nil {
+		return nil, err
+	}
+	return append(rows, outcome), nil
+}
+
+func (p profile) roleLatencies(base, head []trial, phase, role string, putLatencyUnavailable bool) ([]row, error) {
 	var all []row
 	for _, op := range p.operations {
+		latencyHead := head
+		if op == put && putLatencyUnavailable {
+			// A missing round prevents a paired latency comparison. Keep the
+			// baseline summary and use the noncommit regression as the signal.
+			latencyHead = nil
+		}
 		for _, scheduled := range []bool{false, true} {
 			if scheduled && p.name == Legacy {
 				break
 			}
-			rows, err := p.latencyRows(base, head, phase, role, op, scheduled)
+			rows, err := p.latencyRows(base, latencyHead, phase, role, op, scheduled)
 			if err != nil {
 				return nil, err
 			}
 			all = append(all, rows...)
 		}
-	}
-	if p.name == GRPC {
-		outcome, err := p.rejectionRow(base, head, phase, role)
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, outcome)
 	}
 	return all, nil
 }
@@ -377,8 +402,15 @@ func (p profile) table(rows []row) string {
 		if r.Regression {
 			result = "REGRESSION"
 		}
-		fmt.Fprintf(&output, "| %s | %s | %s | %s | %.3f %s | %.3f %s | %d/%d | %s |\n",
-			r.Phase, r.Role, r.Operation, r.Metric, *x, unit, *y, unit, r.Hits, p.rounds, result)
+		candidate, pairs := "—", "—"
+		if y != nil {
+			candidate = fmt.Sprintf("%.3f %s", *y, unit)
+			pairs = fmt.Sprintf("%d/%d", r.Hits, p.rounds)
+		} else {
+			result = "unavailable"
+		}
+		fmt.Fprintf(&output, "| %s | %s | %s | %s | %.3f %s | %s | %s | %s |\n",
+			r.Phase, r.Role, r.Operation, r.Metric, *x, unit, candidate, pairs, result)
 	}
 	return output.String()
 }
