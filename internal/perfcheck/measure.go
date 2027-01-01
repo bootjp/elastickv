@@ -198,12 +198,22 @@ func writeLegacySamples(path string, data trial) error {
 	return writeJSON(path, raw)
 }
 
+func validateMeasurementUID(profile string, uid int) error {
+	if profile == Legacy && uid != 0 {
+		return errors.New("standalone measurement does not support --server-uid")
+	}
+	if uid < 0 || uid > maxServerUID || (uid != 0 && os.Geteuid() != 0) {
+		return errors.New("server UID requires a root driver and a valid unprivileged UID")
+	}
+	return nil
+}
+
 func validateMeasurement(cfg *MeasurementConfig) error {
 	if !fullSHA.MatchString(cfg.BaseSHA) || !fullSHA.MatchString(cfg.HeadSHA) {
 		return errors.New("expected full commit SHAs")
 	}
-	if cfg.UID < 0 || cfg.UID > maxServerUID || (cfg.UID != 0 && os.Geteuid() != 0) {
-		return errors.New("server UID requires a root driver and a valid unprivileged UID")
+	if err := validateMeasurementUID(cfg.Profile, cfg.UID); err != nil {
+		return err
 	}
 	if err := normalize(&cfg.BaseBinary, &cfg.HeadBinary, &cfg.Output); err != nil {
 		return err

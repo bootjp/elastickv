@@ -22,8 +22,8 @@ func runFlags(flags *flag.FlagSet, cfg *perfcheck.RunConfig) {
 	flags.StringVar(&cfg.Harness, "harness", ".", "trusted checkout containing the gRPC probe")
 	flags.StringVar(&cfg.BaseSHA, "base-sha", "", "baseline commit")
 	flags.StringVar(&cfg.HeadSHA, "candidate-sha", "", "candidate commit")
-	flags.StringVar(&cfg.Output, "output", "results", "new evidence directory")
-	flags.StringVar(&cfg.Scratch, "scratch", "perfcheck-build", "new binary and scratch directory")
+	flags.StringVar(&cfg.Output, "output", "", "new evidence directory (defaults to a temporary location)")
+	flags.StringVar(&cfg.Scratch, "scratch", "", "new binary and scratch directory (defaults to a temporary location)")
 	flags.IntVar(&cfg.Seconds, "seconds", 0, "override cluster phase duration")
 }
 

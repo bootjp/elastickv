@@ -45,6 +45,24 @@ func normalize(paths ...*string) error {
 	return nil
 }
 
+func defaultRunPaths(cfg *RunConfig) error {
+	if cfg.Output != "" && cfg.Scratch != "" {
+		return nil
+	}
+	root, err := os.MkdirTemp("", "elastickv-perfcheck-")
+	if err != nil {
+		return fmt.Errorf("create temporary performance run directory: %w", err)
+	}
+	if cfg.Output == "" {
+		cfg.Output = filepath.Join(root, "results")
+	}
+	if cfg.Scratch == "" {
+		cfg.Scratch = filepath.Join(root, "build")
+	}
+	fmt.Printf("Performance evidence %s\nPerformance scratch %s\n", cfg.Output, cfg.Scratch)
+	return nil
+}
+
 func command(ctx context.Context, dir, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
@@ -135,6 +153,9 @@ func toolchain(ctx context.Context) string {
 // Run builds the measured binaries and runs a standalone, API, gRPC or WAL
 // comparison. CI event metadata is checked before either source tree is built.
 func Run(ctx context.Context, cfg RunConfig) (int, error) {
+	if err := defaultRunPaths(&cfg); err != nil {
+		return failedExit, err
+	}
 	if err := normalize(&cfg.BaseDir, &cfg.HeadDir, &cfg.Output, &cfg.Scratch, &cfg.Harness); err != nil {
 		return failedExit, err
 	}
@@ -358,7 +379,7 @@ func (r runner) compare(ctx context.Context, base, head string, confirmation boo
 		name += "-confirmation"
 	}
 	runPath := filepath.Join(r.cfg.Output, name)
-	args := []string{"run", "--rm", "--network", "none", "--read-only", "--pids-limit", "512",
+	args := []string{"--network", "none", "--read-only", "--pids-limit", "512",
 		"--cap-drop", "ALL", capabilityFlag, "CHOWN", capabilityFlag, "DAC_OVERRIDE", capabilityFlag, "KILL",
 		capabilityFlag, "SETUID", capabilityFlag, "SETGID", "--security-opt", "no-new-privileges",
 		envFlag, "TMPDIR=/scratch", "--volume", "/scratch",
@@ -375,14 +396,9 @@ func (r runner) compare(ctx context.Context, base, head string, confirmation boo
 	if r.probe != "" {
 		args = append(args, "--probe", "/binaries/probe")
 	}
-	exit := 0
-	err := logged(ctx, "", filepath.Join(r.cfg.Output, name+"-docker.log"), "docker", args...)
+	exit, err := runContainer(ctx, filepath.Join(r.cfg.Output, name+"-docker.log"), args...)
 	if err != nil {
-		var state *exec.ExitError
-		if !errors.As(err, &state) {
-			return nil, err
-		}
-		exit = state.ExitCode()
+		return nil, err
 	}
 	cfg := MeasurementConfig{BaseSHA: base, HeadSHA: head, BaseBinary: r.server(base),
 		HeadBinary: r.server(head), Probe: r.probe, UID: serverUID}

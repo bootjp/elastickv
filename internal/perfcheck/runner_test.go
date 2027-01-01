@@ -2,11 +2,34 @@ package perfcheck
 
 import (
 	"maps"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestDefaultRunPathsStayOutsideWorkingDirectory(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("TMPDIR", base)
+	checkout := t.TempDir()
+	t.Chdir(checkout)
+	cfg := RunConfig{HeadDir: ".", Harness: "."}
+	require.NoError(t, defaultRunPaths(&cfg))
+	require.Equal(t, base, filepath.Dir(filepath.Dir(cfg.Output)))
+	require.Equal(t, filepath.Dir(cfg.Output), filepath.Dir(cfg.Scratch))
+	require.NoDirExists(t, cfg.Output)
+	require.NoDirExists(t, cfg.Scratch)
+}
+
+func TestStandaloneRejectsUnsupportedUIDBeforeCreatingEvidence(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	output := filepath.Join(t.TempDir(), "results")
+	exit, err := Measure(t.Context(), MeasurementConfig{Profile: Legacy, BaseSHA: sha, HeadSHA: sha, Output: output, UID: 65534})
+	require.Equal(t, failedExit, exit)
+	require.ErrorContains(t, err, "standalone measurement does not support --server-uid")
+	require.NoDirExists(t, output)
+}
 
 func TestVerifyResultRejectsWrongRevisionAndOutput(t *testing.T) {
 	p, err := selectProfile(GRPC, 0)

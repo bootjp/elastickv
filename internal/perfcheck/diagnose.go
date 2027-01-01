@@ -241,6 +241,9 @@ func (h historyRunner) evaluate(base, head string, confirm bool) ([]row, error) 
 // regression only after reproducing the selected signal across adjacent PRs.
 func Diagnose(ctx context.Context, cfg DiagnosisConfig) (int, error) {
 	defer showElapsed(time.Now())
+	if err := defaultRunPaths(&cfg.RunConfig); err != nil {
+		return failedExit, err
+	}
 	if err := normalize(&cfg.Output, &cfg.Scratch, &cfg.Harness, &cfg.History); err != nil {
 		return failedExit, err
 	}

@@ -131,6 +131,38 @@ func TestGRPCNoncommitsAreSeparateFromSuccessfulLatency(t *testing.T) {
 	require.Equal(t, 1, nBad)
 }
 
+func TestGRPCNoncommitThresholdUsesExactCounts(t *testing.T) {
+	p, err := selectProfile(GRPC, 48)
+	require.NoError(t, err)
+	require.Equal(t, 600, p.count)
+	for _, headCount := range []int{7, 8} {
+		base, head := fixture(p, 2_000_000), fixture(p, 2_000_000)
+		for i := range p.rounds {
+			for j := range 5 {
+				s := &base[i][healthy][leader][put][j]
+				s.Outcome, s.Bytes = noncommit, 0
+			}
+			for j := range headCount {
+				s := &head[i][healthy][leader][put][j]
+				s.Outcome, s.Bytes = noncommit, 0
+			}
+		}
+		rows, err := p.compare(base, head)
+		require.NoError(t, err)
+		var matching []row
+		for _, r := range rows {
+			if r.signal() == (signal{healthy, leader, put, rejectMetric}) {
+				matching = append(matching, r)
+			}
+		}
+		require.Len(t, matching, 1)
+		require.Equal(t, headCount == 8, matching[0].Regression)
+		if headCount == 8 {
+			require.Equal(t, 3, matching[0].Hits)
+		}
+	}
+}
+
 func TestPhaseRejectsMissingAndInvalidMeasurements(t *testing.T) {
 	p, err := selectProfile(GRPC, 0)
 	require.NoError(t, err)

@@ -39,7 +39,7 @@ const (
 	percent        = 100
 	rejectMetric   = "proven noncommit rate"
 	rejectFloor    = 0.5
-	baselineReject = 1.0
+	baselineReject = 1
 	noncommit      = "proven_noncommit"
 	failedExit     = 2
 	regressionExit = 1
@@ -275,31 +275,45 @@ func (p profile) latencyRows(base, head []trial, phase, role, op string, schedul
 	return rows, nil
 }
 
-func rejectionRates(runs []trial, phase, role string) []float64 {
-	result := make([]float64, 0, len(runs))
+func rejectionCounts(runs []trial, phase, role string) []int64 {
+	result := make([]int64, 0, len(runs))
 	for _, run := range runs {
 		stream := run[phase][role][put]
-		count := 0
+		var count int64
 		for _, s := range stream {
 			if s.Outcome == noncommit {
 				count++
 			}
 		}
-		result = append(result, percent*float64(count)/float64(len(stream)))
+		result = append(result, count)
 	}
 	return result
 }
 
+func displayRejectionRates(counts []int64, total int64) []float64 {
+	rates := make([]float64, len(counts))
+	for i, n := range counts {
+		rates[i] = percent * float64(n) / float64(total)
+	}
+	return rates
+}
+
 func (p profile) rejectionRow(base, head []trial, phase, role string) (row, error) {
-	a, b := rejectionRates(base, phase, role), rejectionRates(head, phase, role)
-	if slices.Max(a) > baselineReject {
+	a, b := rejectionCounts(base, phase, role), rejectionCounts(head, phase, role)
+	total := int64(p.count)
+	if percent*slices.Max(a) > baselineReject*total {
 		return row{}, fmt.Errorf("%s %s Put: baseline noncommit rate exceeded 1%%", phase, role)
 	}
-	x, y := median(a), median(b)
-	hits := paired(a, b, func(x, y float64) bool { return percent*y > x*float64(p.ratio) && y-x >= rejectFloor })
+	hits := paired(a, b, func(x, y int64) bool {
+		// The validated streams have the same denominator. One half of a
+		// percentage point is one request per 200 scheduled requests.
+		return percent*y > x*p.ratio && 2*percent*(y-x) >= total
+	})
+	baseRates, headRates := displayRejectionRates(a, total), displayRejectionRates(b, total)
+	x, y := median(baseRates), median(headRates)
 	return row{Phase: phase, Role: role, Operation: put, Metric: rejectMetric,
-		BaselinePercent: &x, CandidatePercent: &y, BaselineRounds: a,
-		CandidateRounds: b, Hits: hits, Regression: hits >= p.hits}, nil
+		BaselinePercent: &x, CandidatePercent: &y, BaselineRounds: baseRates,
+		CandidateRounds: headRates, Hits: hits, Regression: hits >= p.hits}, nil
 }
 
 func (p profile) roleRows(base, head []trial, phase, role string) ([]row, error) {

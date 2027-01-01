@@ -68,6 +68,8 @@ records the hashes of the fixture sources and both binaries.
   available for local diagnosis. Run the default profile for a gate
   comparison. The standalone API check, the three-node profiles, the
   retained WAL comparison and the PR diagnosis use this driver.
+  For `run` and `diagnose`, omitted output and scratch paths go into a
+  temporary run directory. Standalone `measure` uses the invoking user.
 
 ## Prepare the API-only merge requirement
 

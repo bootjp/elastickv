@@ -328,9 +328,16 @@ func checkWAL(ctx context.Context, cfg RunConfig, binaries map[string]string, ex
 }
 
 func walContainer(ctx context.Context, log, binary string, args ...string) error {
-	command := []string{"run", "--rm", "--network", "none", "--read-only", "--pids-limit", "512",
+	command := []string{"--network", "none", "--read-only", "--pids-limit", "512",
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 		"--env", "GOMAXPROCS=2", "--env", "TMPDIR=/scratch", "--volume", "/scratch",
 		mountFlag, "type=bind,src=" + binary + ",dst=/wal.test,readonly", containerImage, "/wal.test"}
-	return logged(ctx, "", log, "docker", append(command, args...)...)
+	exit, err := runContainer(ctx, log, append(command, args...)...)
+	if err != nil {
+		return err
+	}
+	if exit != 0 {
+		return fmt.Errorf("WAL test container exited %d (see %s)", exit, log)
+	}
+	return nil
 }
