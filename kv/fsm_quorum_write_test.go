@@ -3,6 +3,7 @@ package kv
 import (
 	"testing"
 
+	"github.com/bootjp/elastickv/distribution"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
@@ -49,6 +50,10 @@ func TestQuorumWriteRejectsIneligibleEvidence(t *testing.T) {
 		}},
 		{"timestamp binding", "sync", raftEncodeSingle, func(req *pb.Request) proto.Message {
 			req.TimestampBindingOperationId = []byte("operation")
+			return req
+		}},
+		{"fixed catalog", "sync", raftEncodeSingle, func(req *pb.Request) proto.Message {
+			req.Mutations[0].Key = distribution.CatalogVersionKey()
 			return req
 		}},
 		{"mixed mutations", "sync", raftEncodeSingle, func(req *pb.Request) proto.Message {

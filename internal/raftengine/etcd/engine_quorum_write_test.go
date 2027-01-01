@@ -122,15 +122,28 @@ func TestQuorumWriteReceiptMatchesExactEntry(t *testing.T) {
 		{"configuration", func(r *quorumWriteReceipt) { r.Configuration++ }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newCommittedQuorumWrite(t)
-			bad := f.first
-			tc.change(&bad)
-			f.engine.receiveQuorumWrite(bad)
-			require.Zero(t, f.engine.storagePipeline.quorumWrites.candidates[bad.Index].witness)
-			f.engine.receiveQuorumWrite(f.second)
-			require.Len(t, f.result, 0, "only the second sender has matched the entry")
-			f.engine.receiveQuorumWrite(f.first)
-			f.requireSuccess(t)
+			t.Run("invalid receipt first", func(t *testing.T) {
+				f := newCommittedQuorumWrite(t)
+				bad := f.first
+				tc.change(&bad)
+				f.engine.receiveQuorumWrite(bad)
+				require.Zero(t, f.engine.storagePipeline.quorumWrites.candidates[bad.Index].witness)
+				f.engine.receiveQuorumWrite(f.second)
+				require.Len(t, f.result, 0, "only the second sender has matched the entry")
+				f.engine.receiveQuorumWrite(f.first)
+				f.requireSuccess(t)
+			})
+			t.Run("valid receipt first", func(t *testing.T) {
+				f := newCommittedQuorumWrite(t)
+				bad := f.first
+				tc.change(&bad)
+				f.engine.receiveQuorumWrite(f.second)
+				f.engine.receiveQuorumWrite(bad)
+				require.Len(t, f.result, 0, "an invalid receipt cannot complete the quorum")
+				require.Equal(t, f.second.Peer, f.engine.storagePipeline.quorumWrites.candidates[bad.Index].witness)
+				f.engine.receiveQuorumWrite(f.first)
+				f.requireSuccess(t)
+			})
 		})
 	}
 }
