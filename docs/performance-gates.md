@@ -84,3 +84,54 @@ in #1802, which the default API fixture does not activate. It checks
    once it is on `main`. The first shadow run boots from the PR checkout.
 
 [GitHub required status checks](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)
+
+## Public gRPC shadow check
+
+`gRPC latency (3-node)` runs on a separate runner so the HTTP and Redis
+load stays unchanged. It measures `RawGet`, `RawPut`, `RawScanAt`, `Get`,
+`Put` and `Scan` against both the leader and a live follower, before and
+during the loss of the third voter. `TransactionalKV.Put` measures a
+single-key mutation. The deployed `PreWrite`, `Commit` and `Rollback`
+handlers return unimplemented.
+
+The same Go client binary measures both servers. Each stream offers 300
+requests at 80 ms intervals, with staggered starts across streams. The
+driver keeps one write in flight across the cluster. Queuing for that slot
+counts toward scheduled latency. Mixed-load controls returned proven
+noncommits for follower `Put` on identical builds, so transactional `Put`
+runs in a separate wave. The scan workload verifies 64 ordered rows
+and 16 KiB of values. Before timing, it checks the complete fixture and its
+page boundaries. Both write streams use unique keys and verify every
+acknowledged write. The gate also checks the Raft term before and after each
+phase and apply progress after restarting the stopped voter.
+
+The PR artifact is `grpc-latency-gate-<test-merge-sha>-<attempt>`. It contains
+wire and scheduled times, response bytes, per-node logs and metrics, the
+comparison table, and the hashes of both servers and the client. The job
+checks the verdict against the run and attempt, the tested revisions, the
+profile and the regression rows. The shadow check starts with the same
+paired p95 and p99 criteria as the adapter check.
+
+## Diagnose a gRPC regression
+
+`gRPC latency diagnosis` compares the latest `main` with its eighth
+first-parent ancestor on its daily schedule. To investigate a known
+interval, dispatch it from GitHub Actions with full `baseline` and
+`candidate` SHAs on `main`'s first-parent history. The job accepts up to 32
+first-parent transitions and measures 48 seconds per phase.
+
+When the comparison detects a regression, the job looks up the merged PRs
+for the first-parent commits and searches their boundaries against the
+original baseline. It selects a reproducible percentile row and keeps the
+same API, endpoint, phase and metric throughout the search. Contiguous
+rebase-merge commits are grouped at the PR's last commit when GitHub
+identifies that boundary. After narrowing the interval, the job compares the
+two adjacent boundaries directly and reports the PR only when GitHub
+associates it and that comparison reproduces the signal. Other failing rows
+in the original comparison are listed separately.
+
+Download `grpc-latency-diagnosis-<run-id>-<attempt>` for the raw comparisons,
+the PR-to-commit map and `diagnosis.json`. Build failures, missing samples,
+stale evidence and an inconclusive adjacent comparison do not produce a
+confirmed PR attribution. A cumulative regression can cross the original
+threshold without a single adjacent PR crossing it.

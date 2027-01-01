@@ -260,11 +260,11 @@ def run_worker(port, op, prefix, start, count, rate):
     return samples
 
 
-def require_phase(roles, count, location):
+def require_phase(roles, count, location, ops_expected=OPS):
     if set(roles) != set(ROLES):
         raise ValueError(f"{location}: missing roles")
     for role, ops in roles.items():
-        if set(ops) != set(OPS):
+        if set(ops) != set(ops_expected):
             raise ValueError(f"{location} {role}: missing APIs")
         for op, values in ops.items():
             context = f"{location} {role} {op}"
@@ -304,7 +304,14 @@ def phase(cluster, leader, follower, name, count, rate):
     return samples
 
 
-def trial(binary, output, count, rate, phases, server_uid=None):
+def verify_recovered(cluster, spare, count):
+    with closing(http.client.HTTPConnection(HOST, cluster.ports[spare]["dynamo"],
+                                             timeout=TIMEOUT)) as conn:
+        get(conn, f"one_follower_down:leader:{count-1}", f"{count-1:08d}" + "x" * 255)
+
+
+def trial(binary, output, count, rate, phases, server_uid=None, *,
+          seed_fixture=seed, measure_phase=phase, verify_restart=verify_recovered):
     output.mkdir()
     with tempfile.TemporaryDirectory() as root:
         cluster = Cluster(binary, Path(root), output, allocate_ports(), server_uid)
@@ -312,26 +319,24 @@ def trial(binary, output, count, rate, phases, server_uid=None):
             for node in range(3):
                 cluster.launch(node)
             leader = cluster.ready("initial")
-            seed(cluster, leader)
+            seed_fixture(cluster, leader)
             segments = cluster.require_retained_wal()
             follower, spare = [i for i in range(3) if i != leader]
             (output / "fixture.json").write_text(json.dumps({
                 "ports": cluster.ports, "leader": leader + 1, "follower": follower + 1,
                 "spare": spare + 1, "segments": segments, "server_env": cluster.env,
             }, indent=2))
-            samples = {"healthy": phase(cluster, leader, follower, "healthy", count, rate)}
+            samples = {"healthy": measure_phase(cluster, leader, follower, "healthy", count, rate)}
             if "one_follower_down" in phases:
                 cluster.stop(spare)
-                samples["one_follower_down"] = phase(
+                samples["one_follower_down"] = measure_phase(
                     cluster, leader, follower, "one_follower_down", count, rate)
                 before_restart = (output / f"one_follower_down-node-{leader+1}.prom").read_text()
                 applied, = APPLIED.findall(before_restart)
                 recovery_start = time.monotonic()
                 cluster.launch(spare)
                 recovered = cluster.ready("recovered", catch_up=(spare, float(applied)))
-                with closing(http.client.HTTPConnection(HOST, cluster.ports[spare]["dynamo"],
-                                                         timeout=TIMEOUT)) as conn:
-                    get(conn, f"one_follower_down:leader:{count-1}", f"{count-1:08d}" + "x" * 255)
+                verify_restart(cluster, spare, count)
                 (output / "recovery.json").write_text(json.dumps({
                     "recovery_seconds": time.monotonic() - recovery_start, "leader": recovered + 1,
                 }))
@@ -340,20 +345,17 @@ def trial(binary, output, count, rate, phases, server_uid=None):
             cluster.close()
 
 
-def compare(samples, count, phases):
+def comparison_rows(samples, count, phases, ops=OPS):
     for side in ("baseline", "candidate"):
         if len(samples[side]) != ROUNDS or any(set(run) != set(phases) for run in samples[side]):
             raise ValueError(f"{side}: missing pairs or phases")
         for i, run in enumerate(samples[side], 1):
             for name, roles in run.items():
-                require_phase(roles, count, f"{side} pair {i} {name}")
-
-    lines = ["| Phase | Endpoint | API | Metric | Base ms | Candidate ms | Breached pairs | Result |",
-             "|---|---|---|---|---:|---:|---:|---|"]
-    failed = False
+                require_phase(roles, count, f"{side} pair {i} {name}", ops)
+    rows = []
     for name in phases:
         for role in ROLES:
-            for op in OPS:
+            for op in ops:
                 for key in ("wire_ns", "scheduled_ns"):
                     ranked = [[sorted(v[key] for v in r[name][role][op]) for r in samples[side]]
                               for side in ("baseline", "candidate")]
@@ -362,13 +364,28 @@ def compare(samples, count, phases):
                         a, b = ([row[rank] for row in side] for side in ranked)
                         hits = sum(100 * y > LIMIT_PERCENT * x and y - x > floor * 1_000_000
                                    for x, y in zip(a, b, strict=True))
-                        regression = hits >= 2
-                        failed |= regression
                         metric = "wire" if key == "wire_ns" else "scheduled"
-                        lines.append(f"| {name} | {role} | {op} | {metric} p{p} | "
-                                     f"{median(a)/1e6:.3f} | {median(b)/1e6:.3f} | {hits}/{ROUNDS} | "
-                                     f"{'REGRESSION' if regression else 'ok'} |")
-    return failed, "\n".join(lines)
+                        rows.append({
+                            "phase": name, "role": role, "operation": op, "metric": f"{metric} p{p}",
+                            "baseline_ms": median(a) / 1e6, "candidate_ms": median(b) / 1e6,
+                            "breached_pairs": hits, "regression": hits >= 2,
+                        })
+    return rows
+
+
+def format_rows(rows):
+    lines = ["| Phase | Endpoint | API | Metric | Base ms | Candidate ms | Breached pairs | Result |",
+             "|---|---|---|---|---:|---:|---:|---|"]
+    for r in rows:
+        result = "REGRESSION" if r["regression"] else "ok"
+        lines.append(f"| {r['phase']} | {r['role']} | {r['operation']} | {r['metric']} | "
+                     f"{r['baseline_ms']:.3f} | {r['candidate_ms']:.3f} | {r['breached_pairs']}/{ROUNDS} | {result} |")
+    return "\n".join(lines)
+
+
+def compare(samples, count, phases):
+    rows = comparison_rows(samples, count, phases)
+    return any(row["regression"] for row in rows), format_rows(rows)
 
 
 def digest(path):
