@@ -382,7 +382,7 @@ func (r *runtimeServerRunner) startRaftTransport() error {
 		adminGRPCOpts.Unary = append(adminGRPCOpts.Unary, r.publicKVGate.UnaryInterceptor)
 		adminGRPCOpts.Stream = append(adminGRPCOpts.Stream, r.publicKVGate.StreamInterceptor)
 	}
-	adminGRPCOpts.Unary = append(adminGRPCOpts.Unary, r.metricsRegistry.ObserveGRPCWrite)
+	adminGRPCOpts.Unary = append(adminGRPCOpts.Unary, observeGRPCWrite(r.metricsRegistry.ObserveGRPCWrite))
 	var s3BlobPushBlocked func() bool
 	if r.publicKVGate != nil {
 		s3BlobPushBlocked = r.publicKVGate.Blocked

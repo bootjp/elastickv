@@ -1,14 +1,6 @@
 package monitoring
 
-import (
-	"context"
-	"time"
-
-	pb "github.com/bootjp/elastickv/proto"
-	"github.com/prometheus/client_golang/prometheus"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/status"
-)
+import "github.com/prometheus/client_golang/prometheus"
 
 func newGRPCWriteDuration(reg prometheus.Registerer) *prometheus.HistogramVec {
 	histogram := prometheus.NewHistogramVec(prometheus.HistogramOpts{
@@ -20,19 +12,9 @@ func newGRPCWriteDuration(reg prometheus.Registerer) *prometheus.HistogramVec {
 	return histogram
 }
 
-// ObserveGRPCWrite records the handler duration for the point-write RPCs.
-func (r *Registry) ObserveGRPCWrite(ctx context.Context, request any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-	if r == nil {
-		return handler(ctx, request)
-	}
-	switch info.FullMethod {
-	case pb.RawKV_RawPut_FullMethodName, pb.RawKV_RawDelete_FullMethodName,
-		pb.TransactionalKV_Put_FullMethodName, pb.TransactionalKV_Delete_FullMethodName:
-		start := time.Now()
-		result, err := handler(ctx, request)
-		r.grpcWriteDuration.WithLabelValues(info.FullMethod, status.Code(err).String()).Observe(time.Since(start).Seconds())
-		return result, err
-	default:
-		return handler(ctx, request)
+// ObserveGRPCWrite records the server duration of a point-write call.
+func (r *Registry) ObserveGRPCWrite(method, code string, seconds float64) {
+	if r != nil {
+		r.grpcWriteDuration.WithLabelValues(method, code).Observe(seconds)
 	}
 }
