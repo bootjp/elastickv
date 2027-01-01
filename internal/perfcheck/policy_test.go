@@ -76,7 +76,7 @@ func TestVerifyPolicyRequiresApprovedWorkflowAndCurrentAttempt(t *testing.T) {
 	}
 }
 
-func TestReconcileAPIStatusPublishesOnlyForCurrentTestMerge(t *testing.T) {
+func TestReconcileAPIStatusPublishesOnlyForCurrentPRHead(t *testing.T) {
 	base, head, merge, next := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40), strings.Repeat("f", 40)
 	fixture := policyFixture(base, head, merge)
 	latest := policyRepo + "/actions/workflows/api-latency-gate.yml/runs?event=pull_request&per_page=1&head_sha=" + head
@@ -103,7 +103,7 @@ func TestReconcileAPIStatusPublishesOnlyForCurrentTestMerge(t *testing.T) {
 			}
 			var recorded []apiStatus
 			publish := func(_ context.Context, route string, status apiStatus) error {
-				require.Equal(t, policyRepo+"/statuses/"+merge, route)
+				require.Equal(t, policyRepo+"/statuses/"+head, route)
 				require.Equal(t, apiGateContext, status.Context)
 				recorded = append(recorded, status)
 				return nil

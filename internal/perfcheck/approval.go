@@ -20,7 +20,7 @@ type apiStatus struct {
 
 type statusWriter func(context.Context, string, apiStatus) error
 
-// ReconcileAPIStatus publishes a status for the live test-merge commit. A
+// ReconcileAPIStatus publishes a status for the live PR head. A
 // separate installation token keeps measurement jobs outside the trust boundary.
 func ReconcileAPIStatus(ctx context.Context, cfg PolicyConfig) error {
 	token := os.Getenv("PERFCHECK_STATUS_TOKEN")
@@ -45,7 +45,7 @@ func reconcileAPIStatus(ctx context.Context, cfg PolicyConfig, lookup policyLook
 			status.State, status.Description = "failure", "Current API measurement could not be approved"
 			fmt.Printf("API evidence rejected: %v\n", err)
 		} else {
-			status.State, status.Description = successConclusion, "Approved API measurement for this PR head and base"
+			status.State, status.Description = successConclusion, fmt.Sprintf("Approved API measurement against main %s", pr.Base.SHA[:12])
 		}
 	}
 	// Recheck mutable GitHub state after inspecting artifacts. A newer delivery
@@ -57,7 +57,7 @@ func reconcileAPIStatus(ctx context.Context, cfg PolicyConfig, lookup policyLook
 	if pr.Merge != live.Merge || current.Status != run.Status {
 		return errors.New("API measurement or test merge changed during verification")
 	}
-	if err := publish(ctx, repo+"/statuses/"+pr.Merge, status); err != nil {
+	if err := publish(ctx, repo+"/statuses/"+pr.Head.SHA, status); err != nil {
 		return err
 	}
 	fmt.Printf("Published %s for PR #%d head %s, base %s, test merge %s, run %d attempt %d\n",
@@ -122,7 +122,7 @@ func postAPIStatus(ctx context.Context, route string, status apiStatus, token st
 	if err != nil {
 		return fmt.Errorf("encode API commit status: %w", err)
 	}
-	// Route consists of a validated repository and the verified test-merge SHA.
+	// Route consists of a validated repository and the verified PR head SHA.
 	cmd := exec.CommandContext(ctx, "gh", "api", "--hostname", "github.com", "--method", "POST", route, "--input", "-") //nolint:gosec // Fixed API operation and argument vector.
 	cmd.Env = append(publisherEnv(), "GH_TOKEN="+token)
 	cmd.Stdin = bytes.NewReader(payload)

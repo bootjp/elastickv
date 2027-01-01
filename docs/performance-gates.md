@@ -84,9 +84,10 @@ records the hashes of the fixture sources and both binaries.
    `API_LATENCY_APP_CLIENT_ID` after protecting the environment.
 3. The default-branch publisher checks the newest run and attempt, live `main`,
    both merge parents, approved workflow, measurement step and artifact. It
-   posts the `API latency (3-node)` commit status on the current test merge.
-   Its second parent is the current PR head. An earlier test merge gets no
-   status for a changed head or base. For a rerun on the same merge SHA,
+   posts the `API latency (3-node)` commit status on the current PR head,
+   the second parent of the tested merge. A new PR head requires a new
+   status, and an outdated base is blocked by the strict rule. For a rerun
+   on the same PR head,
    the publisher reconciles to pending when it observes the current run in
    progress, then to success or failure when it finishes. Delivery of those
    workflow-run events is asynchronous.
