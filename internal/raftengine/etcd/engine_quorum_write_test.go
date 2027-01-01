@@ -6,76 +6,162 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	etcdraft "go.etcd.io/raft/v3"
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
 )
 
-func TestQuorumWriteReceiptMatchesExactEntry(t *testing.T) {
-	binding := mvccWALRecoveryBinding{Group: 1, Replica: 2, Lineage: [16]byte{1}, Generation: [16]byte{2}}
-	candidate := quorumWriteCandidate{term: 4, configuration: 7, digest: sha256.Sum256([]byte("expected entry"))}
-	valid := quorumWriteReceipt{
-		Peer: 2, Leader: 1, Index: 12, Term: candidate.term, Configuration: candidate.configuration,
-		Binding: binding, Digest: candidate.digest,
-	}
-	e := &Engine{nodeID: 1, storagePipeline: &engineStoragePipeline{
-		quorumWrites: quorumWriteState{link: &quorumWriteLink{
-			voters: map[uint64]mvccWALRecoveryBinding{binding.Replica: binding},
-		}},
-	}}
-	e.configIndex.Store(candidate.configuration)
-	require.True(t, e.matchesQuorumWriteReceipt(valid, candidate, valid.Term))
+type committedQuorumWrite struct {
+	engine *Engine
+	data   []byte
+	first  quorumWriteReceipt
+	second quorumWriteReceipt
+	result chan proposalResult
+}
 
-	wrongDigest := valid
-	wrongDigest.Digest[0] ^= 1
-	wrongGeneration := valid
-	wrongGeneration.Binding.Generation[0] ^= 1
-	wrongConfiguration := valid
-	wrongConfiguration.Configuration++
+func newCommittedQuorumWrite(t *testing.T) committedQuorumWrite {
+	t.Helper()
+	const leader, first, second, proposalID, configuration = 1, 2, 3, 1, 7
+	storage := etcdraft.NewMemoryStorage()
+	require.NoError(t, storage.ApplySnapshot(&raftpb.Snapshot{Metadata: &raftpb.SnapshotMetadata{
+		Index: proto.Uint64(1), Term: proto.Uint64(1),
+		ConfState: &raftpb.ConfState{Voters: []uint64{leader, first, second}},
+	}}))
+	require.NoError(t, storage.SetHardState(&raftpb.HardState{Term: proto.Uint64(1), Commit: proto.Uint64(1)}))
+	raw, err := etcdraft.NewRawNode(&etcdraft.Config{
+		ID: leader, ElectionTick: defaultElectionTick, HeartbeatTick: defaultHeartbeatTick,
+		Storage: storage, MaxInflightMsgs: defaultMaxInflightMsg, MaxSizePerMsg: defaultMaxSizePerMsg,
+	})
+	require.NoError(t, err)
+	persistReady := func() {
+		ready := raw.Ready()
+		require.NoError(t, storage.Append(ready.Entries))
+		if !etcdraft.IsEmptyHardState(ready.HardState) {
+			require.NoError(t, storage.SetHardState(ready.HardState))
+		}
+		raw.Advance(ready)
+	}
+	require.NoError(t, raw.Campaign())
+	persistReady()
+	term := raw.BasicStatus().GetTerm()
+	require.NoError(t, raw.Step(&raftpb.Message{
+		Type: raftpb.MsgVoteResp.Enum(), From: proto.Uint64(first), To: proto.Uint64(leader), Term: proto.Uint64(term),
+	}))
+	require.Equal(t, etcdraft.StateLeader, raw.BasicStatus().RaftState)
+	persistReady()
+	applied, err := storage.LastIndex()
+	require.NoError(t, err)
+	require.NoError(t, raw.Step(&raftpb.Message{
+		Type: raftpb.MsgAppResp.Enum(), From: proto.Uint64(first), To: proto.Uint64(leader),
+		Term: proto.Uint64(term), Index: proto.Uint64(applied),
+	}))
+	require.Equal(t, applied, raw.BasicStatus().GetCommit())
+	persistReady()
+
+	payload := []byte("acknowledged payload")
+	data := encodeProposalEnvelope(proposalID, payload)
+	require.NoError(t, raw.Propose(data))
+	index := applied + 1
+	for _, peer := range []uint64{first, second} {
+		require.NoError(t, raw.Step(&raftpb.Message{
+			Type: raftpb.MsgAppResp.Enum(), From: proto.Uint64(peer), To: proto.Uint64(leader),
+			Term: proto.Uint64(term), Index: proto.Uint64(index),
+		}))
+	}
+	require.Equal(t, index, raw.BasicStatus().GetCommit())
+
+	voters := make(map[uint64]mvccWALRecoveryBinding)
+	for _, peer := range []uint64{leader, first, second} {
+		voters[peer] = mvccWALRecoveryBinding{Group: 1, Replica: peer, Lineage: [16]byte{1}, Generation: [16]byte{byte(peer)}}
+	}
+	result := make(chan proposalResult, 1)
+	e := &Engine{
+		nodeID: leader, rawNode: raw, storage: storage,
+		pendingProposals: map[uint64]proposalRequest{
+			proposalID: {ctx: t.Context(), id: proposalID, payloadDigest: sha256.Sum256(payload), done: result},
+		},
+		storagePipeline: &engineStoragePipeline{
+			started: true,
+			quorumWrites: quorumWriteState{
+				link: &quorumWriteLink{voters: voters},
+				candidates: map[uint64]quorumWriteCandidate{
+					index: {id: proposalID, term: term, configuration: configuration, digest: sha256.Sum256(data), payload: sha256.Sum256(payload)},
+				},
+				published: make(map[uint64][sha256.Size]byte),
+			},
+		},
+	}
+	e.setApplied(applied)
+	e.configIndex.Store(configuration)
+	receipt := func(peer uint64) quorumWriteReceipt {
+		return quorumWriteReceipt{
+			Peer: peer, Leader: leader, Index: index, Term: term, Configuration: configuration,
+			Binding: voters[peer], Digest: sha256.Sum256(data),
+		}
+	}
+	return committedQuorumWrite{engine: e, data: data, first: receipt(first), second: receipt(second), result: result}
+}
+
+func (f committedQuorumWrite) requireSuccess(t *testing.T) {
+	t.Helper()
+	require.Len(t, f.result, 1)
+	result := <-f.result
+	require.NoError(t, result.err)
+	require.NotNil(t, result.result)
+	require.Equal(t, f.first.Index, result.result.CommitIndex)
+	require.Nil(t, result.result.Response)
+}
+
+func TestQuorumWriteReceiptMatchesExactEntry(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		receipt quorumWriteReceipt
+		name   string
+		change func(*quorumWriteReceipt)
 	}{
-		{"entry digest", wrongDigest},
-		{"WAL generation", wrongGeneration},
-		{"configuration", wrongConfiguration},
+		{"entry digest", func(r *quorumWriteReceipt) { r.Digest[0] ^= 1 }},
+		{"WAL generation", func(r *quorumWriteReceipt) { r.Binding.Generation[0] ^= 1 }},
+		{"configuration", func(r *quorumWriteReceipt) { r.Configuration++ }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.False(t, e.matchesQuorumWriteReceipt(tc.receipt, candidate, valid.Term))
+			f := newCommittedQuorumWrite(t)
+			bad := f.first
+			tc.change(&bad)
+			f.engine.receiveQuorumWrite(bad)
+			require.Zero(t, f.engine.storagePipeline.quorumWrites.candidates[bad.Index].witness)
+			f.engine.receiveQuorumWrite(f.second)
+			require.Len(t, f.result, 0, "only the second sender has matched the entry")
+			f.engine.receiveQuorumWrite(f.first)
+			f.requireSuccess(t)
 		})
 	}
 }
 
 func TestQuorumWriteDivergenceBlocksAppliedPublication(t *testing.T) {
-	const index = 12
-	data := encodeProposalEnvelope(1, []byte("acknowledged payload"))
-	matching := normalApplyReceipt{index: index, data: data, shareQuorumSuccess: true}
-	wrongResult := matching
-	wrongResult.response = errors.New("local apply rejected the write")
-	wrongEntry := matching
-	wrongEntry.data = encodeProposalEnvelope(1, []byte("different payload"))
-	noSuccess := matching
-	noSuccess.shareQuorumSuccess = false
 	for _, tc := range []struct {
 		name    string
-		receipt normalApplyReceipt
+		change  func(*normalApplyReceipt)
 		wantErr bool
 	}{
-		{"matching result advances", matching, false},
-		{"different result", wrongResult, true},
-		{"different entry", wrongEntry, true},
-		{"uncertified success", noSuccess, true},
+		{"matching result advances", func(*normalApplyReceipt) {}, false},
+		{"different result", func(r *normalApplyReceipt) { r.response = errors.New("local apply rejected the write") }, true},
+		{"different entry", func(r *normalApplyReceipt) { r.data = encodeProposalEnvelope(1, []byte("different payload")) }, true},
+		{"uncertified success", func(r *normalApplyReceipt) { r.shareQuorumSuccess = false }, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := &Engine{storagePipeline: &engineStoragePipeline{
-				quorumWrites: quorumWriteState{published: map[uint64][sha256.Size]byte{index: sha256.Sum256(data)}},
-			}}
-			e.setApplied(index - 1)
-			err := e.publishPipelineReceipts([]normalApplyReceipt{tc.receipt})
+			f := newCommittedQuorumWrite(t)
+			before := f.engine.AppliedIndex()
+			f.engine.receiveQuorumWrite(f.first)
+			f.engine.receiveQuorumWrite(f.second)
+			f.requireSuccess(t)
+			receipt := normalApplyReceipt{index: f.first.Index, data: f.data, shareQuorumSuccess: true}
+			tc.change(&receipt)
+			err := f.engine.publishPipelineReceipts([]normalApplyReceipt{receipt})
 			if tc.wantErr {
 				require.ErrorContains(t, err, "local MVCC result differs from quorum write receipt")
-				require.EqualValues(t, index-1, e.AppliedIndex())
+				require.Equal(t, before, f.engine.AppliedIndex())
 				return
 			}
 			require.NoError(t, err)
-			require.EqualValues(t, index, e.AppliedIndex())
+			require.Equal(t, f.first.Index, f.engine.AppliedIndex())
 		})
 	}
 }

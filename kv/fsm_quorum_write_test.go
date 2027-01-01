@@ -51,6 +51,10 @@ func TestQuorumWriteRejectsIneligibleEvidence(t *testing.T) {
 			req.TimestampBindingOperationId = []byte("operation")
 			return req
 		}},
+		{"mixed mutations", "sync", raftEncodeSingle, func(req *pb.Request) proto.Message {
+			req.Mutations = append(req.Mutations, &pb.Mutation{Op: pb.Op_DEL_PREFIX, Key: []byte("prefix")})
+			return req
+		}},
 		{"mixed batch", "sync", raftEncodeBatch, func(req *pb.Request) proto.Message {
 			return &pb.RaftCommand{Requests: []*pb.Request{req, {
 				Ts:        11,
