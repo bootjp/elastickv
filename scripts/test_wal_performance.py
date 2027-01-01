@@ -13,12 +13,15 @@ WORKLOADS = {
     "BenchmarkMVCCWALResumePair/full",
     "BenchmarkMVCCWALResumePair/resume",
     "BenchmarkMVCCWALUncommitted42MiB",
+    "BenchmarkMVCCWALMultiSegmentResume/full",
+    "BenchmarkMVCCWALMultiSegmentResume/resume",
 }
 
 
 def benchmark_output(ns=100, size=0, allocations=0):
     return "\n".join(
         f"{name}-2 100 {ns} ns/op {size} B/op {allocations} allocs/op"
+        + (" 10 ms/readback" if name.startswith("BenchmarkMVCCWALMultiSegmentResume/") else "")
         for name in sorted(WORKLOADS)
     )
 
@@ -106,6 +109,9 @@ class RegressionTest(unittest.TestCase):
         for i, name in enumerate(sorted(WORKLOADS, reverse=True), start=1):
             rows.append(f"{name}-16\t1000\t{i*30} B/op\t{i*10}.5 ns/op\t{i} allocs/op")
             expected[name] = {"ns/op": i * 10 + 0.5, "B/op": i * 30, "allocs/op": i}
+            if name.startswith("BenchmarkMVCCWALMultiSegmentResume/"):
+                rows[-1] += "\t10 ms/readback"
+                expected[name]["ms/readback"] = 10
         self.assertEqual(wal.parse("\n".join(rows + ["PASS"])), expected)
 
     def test_invalid_benchmark_row(self):
@@ -120,7 +126,7 @@ class RegressionTest(unittest.TestCase):
     def test_complete_unique_metrics(self):
         raw = benchmark_output()
         self.assertEqual(wal.parse(raw).keys(), WORKLOADS)
-        for metric in ("100 ns/op", "0 B/op", "0 allocs/op"):
+        for metric in ("100 ns/op", "0 B/op", "0 allocs/op", "10 ms/readback"):
             with self.subTest(missing=metric), self.assertRaises(ValueError):
                 wal.parse(raw.replace(metric, "", 1))
         with self.assertRaises(ValueError):

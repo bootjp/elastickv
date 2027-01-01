@@ -1,0 +1,86 @@
+# Performance checks for pull requests
+
+Two GitHub Actions jobs compare the PR test merge commit with its first
+parent on the same runner. The PR event must supply both parents exactly.
+For a merge queue run, the job checks the event's base and merge-group
+head. The API job also checks the build revisions and binds its verdict to
+the current workflow SHA, run ID and attempt.
+
+| Check | Measures |
+| --- | --- |
+| `API latency (3-node)` | `PutItem`, consistent `GetItem` and `SMEMBERS` through both a leader and a follower |
+| `Retained WAL performance` | WAL publication, append and readback cost on matched histories, including the 42 MiB, 130,000-record, multi-segment journal |
+
+## API workload
+
+Each of three pairs starts fresh from empty disk but uses the same bootstrap
+configuration and logical fixture. The fixture writes 1,152 Redis values of
+64 KiB to retain at least two WAL segments on each voter, plus the DynamoDB
+and Redis read fixtures. The driver verifies three-voter membership and
+leader agreement, uses the same endpoint roles, and alternates build order.
+The driver starts the servers in a network-disabled container, with private
+disk storage and an unprivileged server user. The two builds receive
+the same limits. GitHub-hosted jobs give each comparison its own runner.
+
+A healthy phase and a phase with one follower stopped each offer 25 requests
+per second for each API and endpoint role. Each stream must complete 300
+requests, with no client retries. The driver then restarts the stopped voter
+on its original disk, checks apply progress and reads back a write from the
+degraded phase. This is a quorum-degraded workload. Leader-loss and partition
+coverage remain in the hosted Jepsen suites.
+
+The API comparison measures request time and time from the scheduled arrival,
+including backlog. A p95 or p99 row fails when at least two of three paired
+comparisons exceed both 50% and the absolute floor of 10 ms for p95 or
+20 ms for p99. A timeout, readback error, incomplete stream, missing WAL
+fixture, startup failure or incomplete result fails the job. A single
+latency outlier can be inspected in the artifact without blocking the PR.
+
+The API profile uses the default three-node server layout. The separate
+retained WAL job exercises the provisioned journal readback path implicated
+in #1802, which the default API fixture does not activate. It checks
+`ms/readback`, total time and allocation metrics on matched segment counts.
+
+## Inspect a result
+
+- Download the `api-latency-gate-<test-merge-sha>-<attempt>` artifact.
+  Start with `results/summary.md` and compare `results/run.json` to the run.
+  Each pair lists the leader, follower, physical segments and run
+  configuration in `fixture.json`. API samples are in nanoseconds under
+  `healthy.json` and `one_follower_down.json`. Use the matching node logs
+  and Prometheus snapshots to inspect Raft read index, apply waits and
+  storage phases. Compare the build information in the artifact when
+  testing toolchain or dependency changes.
+- Download `wal-performance-<test-merge-sha>-<attempt>` for the WAL job.
+  Its summary includes time, allocations and multi-segment readback time.
+  The raw outputs include the verified-read test while WAL Save is blocked.
+- Use `python3 -B scripts/api_latency_gate.py --help` to replay with two
+  locally built server binaries and a new output directory. `--seconds`
+  increases the number of requests at the same offered rate. `--healthy-only`
+  is available for local diagnosis. Run the default profile for a gate
+  comparison.
+
+## Enable after shadow runs
+
+1. Run the jobs on draft PRs and check both normal variations and known
+   regressions. Compare elapsed time and request errors with the existing
+   Jepsen jobs. Keep scheduled Jepsen as extended correctness and
+   fault coverage.
+2. Keep the current required checks. Once approved, add
+   `API latency (3-node)` and `Retained WAL performance` to protection for
+   `main` with GitHub Actions as their expected source. Enable strict
+   status checks so the branch is up to date with `main` before merging.
+   If a merge queue is enabled later, verify both checks on a queue entry
+   before enforcing them there.
+3. Confirm that failed, canceled and missing jobs prevent merging, and
+   check that a new PR SHA requires a new result. A check run can be
+   attached to the PR head even when its artifact records the synthetic
+   merge commit. Compare the check run's PR association and the two
+   recorded merge parents.
+4. Review changes to the check names, workflow definitions, driver and WAL
+   fixtures as changes to merge policy. The expected GitHub App identifies
+   the publisher, while workflow and fixture changes remain controlled by
+   repository review. The API job reads the driver from the base checkout
+   once it is on `main`. The first shadow run boots from the PR checkout.
+
+[GitHub required status checks](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)

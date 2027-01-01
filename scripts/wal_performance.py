@@ -8,15 +8,23 @@ from statistics import median
 import subprocess
 
 ROUNDS = 5
-BENCH = "^Benchmark(AsyncWALPublishVerifiedRead|MVCCWALResumePair|MVCCWALUncommitted42MiB)$"
+BENCH = "^Benchmark(AsyncWALPublishVerifiedRead|MVCCWALResumePair|MVCCWALUncommitted42MiB|MVCCWALMultiSegmentResume)$"
 EXPECTED = {
     "BenchmarkAsyncWALPublishVerifiedRead",
     "BenchmarkMVCCWALResumePair/full",
     "BenchmarkMVCCWALResumePair/resume",
     "BenchmarkMVCCWALUncommitted42MiB",
+    "BenchmarkMVCCWALMultiSegmentResume/full",
+    "BenchmarkMVCCWALMultiSegmentResume/resume",
 }
 # Require both relative and absolute movement to suppress timing and rounding noise.
 LIMITS = {"ns/op": (Decimal("1.35"), 10), "B/op": (Decimal("1.25"), 64), "allocs/op": (Decimal("1.25"), 2)}
+
+
+def limits_for(name):
+    if name.startswith("BenchmarkMVCCWALMultiSegmentResume/"):
+        return LIMITS | {"ms/readback": (Decimal("1.35"), 2)}
+    return LIMITS
 
 
 def parse(raw):
@@ -37,9 +45,10 @@ def parse(raw):
             if not number.is_finite() or number < 0:
                 raise ValueError(line)
             values[unit] = number
-        if not LIMITS.keys() <= values.keys():
+        if not limits_for(key).keys() <= values.keys():
             raise ValueError(line)
-        if key in rows or int(iterations) < 1 or values["ns/op"] <= 0:
+        if (key in rows or int(iterations) < 1 or values["ns/op"] <= 0
+                or values.get("ms/readback", 1) <= 0):
             raise ValueError(line)
         rows[key] = values
     if rows.keys() != EXPECTED:
@@ -54,7 +63,7 @@ def compare(base, candidate):
     lines = ["| Benchmark | Metric | Base median | Candidate median | Result |",
              "|---|---|---:|---:|---|"]
     for name in sorted(EXPECTED):
-        for unit, (factor, floor) in LIMITS.items():
+        for unit, (factor, floor) in limits_for(name).items():
             old, new = ([row[name][unit] for row in samples] for samples in (base, candidate))
             a, b = median(old), median(new)
             def slower(x, y):
