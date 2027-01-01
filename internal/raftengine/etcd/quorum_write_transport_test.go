@@ -77,6 +77,7 @@ func TestQuorumWriteSnapshotFenceKeepsPublishedAudit(t *testing.T) {
 	f.requireSuccess(t)
 
 	p := f.engine.storagePipeline
+	p.quorumWrites.candidates[f.first.Index+1] = quorumWriteCandidate{witness: f.first.Peer}
 	p.quorumWrites.suspendForSnapshot()
 	require.False(t, p.canShareQuorumWrites(), "even a current leader must stop using the old WAL pins")
 	require.Equal(t, f.first.Index, p.quorumWrites.floor)

@@ -3,10 +3,12 @@ package etcd
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/bits"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -67,11 +69,13 @@ func TestWALV2QuorumWriteReplica(t *testing.T) {
 	var cfg quorumLabConfig
 	require.NoError(t, json.Unmarshal(raw, &cfg))
 	local := cfg.Replicas[cfg.Index]
-	peers := make([]Peer, 0, 3)
+	peers := make([]raftengine.Server, 0, len(cfg.Replicas))
 	keys := make(map[uint64][]byte, len(cfg.Replicas))
-	for _, replica := range cfg.Replicas {
-		peers = append(peers, replica.Peer)
+	peerBits := make(map[uint64]uint32, len(cfg.Replicas))
+	for i, replica := range cfg.Replicas {
+		peers = append(peers, raftengine.Server{ID: replica.Peer.ID, Address: replica.Peer.Address, Suffrage: SuffrageVoter})
 		keys[replica.Peer.NodeID] = replica.PublicKey
+		peerBits[replica.Peer.NodeID] = 1 << i
 	}
 	owner, err := AcquireRaftDirectoryOwnership(local.Data)
 	require.NoError(t, err)
@@ -92,21 +96,23 @@ func TestWALV2QuorumWriteReplica(t *testing.T) {
 	require.NoError(t, err)
 	roster, err := LoadQuorumWriteRoster(cfg.Roster)
 	require.NoError(t, err)
-	wire := &quorumLabWire{}
+	wire := &quorumLabWire{peerBits: peerBits, auth: auth, pins: roster.groups[local.Binding.Group]}
 	wire.enabled.Store(true)
-	transport := NewGRPCTransport(peers)
-	rpcs := grpc.NewServer(grpc.UnaryInterceptor(wire.intercept))
-	transport.Register(rpcs)
-	lis, err := net.Listen("tcp", local.Peer.Address)
-	require.NoError(t, err)
-	e, err := Open(t.Context(), OpenConfig{
-		GroupID: local.Binding.Group, NodeID: local.Peer.NodeID, LocalID: local.Peer.ID,
-		LocalAddress: local.Peer.Address, DataDir: local.Data, Peers: peers,
-		StateMachine: fsm, Transport: transport, directoryOwnership: owner,
-		mvccWALJournal: recovery.journal, asyncMVCCStorage: true, peerMVCCAuth: auth,
-		quorumWriteRoster: roster, testBeforeStorageAppend: wire.beforeAppend,
-		TickInterval: 30 * time.Millisecond, ElectionTick: 15,
+	factory := NewFactory(FactoryConfig{
+		SharedGRPCListener: true, AsyncMVCCStorage: true, QuorumWriteRoster: roster,
+		testBeforeStorageAppend: wire.beforeAppend, TickInterval: 30 * time.Millisecond, ElectionTick: 15,
+	}).WithDirectoryOwnership(owner).WithMVCCPeerAuthentication(auth).WithMVCCRecovery(recovery)
+	result, err := factory.Create(raftengine.FactoryConfig{
+		GroupID: local.Binding.Group, LocalID: local.Peer.ID, LocalAddress: local.Peer.Address,
+		DataDir: local.Data, Peers: peers, StateMachine: fsm,
 	})
+	require.NoError(t, err)
+	e, ok := result.Engine.(*Engine)
+	require.True(t, ok)
+	wire.status = e.Status
+	rpcs := grpc.NewServer(grpc.UnaryInterceptor(wire.intercept))
+	result.RegisterTransport(rpcs)
+	lis, err := net.Listen("tcp", local.Peer.Address)
 	require.NoError(t, err)
 	coord := kv.NewCoordinatorWithEngine(kv.NewTransactionWithProposer(e), e, kv.WithHLC(clock))
 	service := adapter.NewGRPCServer(st, coord)
@@ -117,7 +123,7 @@ func TestWALV2QuorumWriteReplica(t *testing.T) {
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(quorumLabStatus{
 			Status: e.Status(), Stalled: wire.stalled.Load(), ReplaysDuringStall: wire.replaysDuringStall.Load(),
-			ReceiptsDuringStall: wire.receiptsDuringStall.Load(), QuorumWriteEnabled: e.storagePipeline.quorumWrites.link != nil,
+			ReceiptsDuringStall: uint64(bits.OnesCount32(wire.heldReceiptPeers.Load())), QuorumWriteEnabled: e.storagePipeline.quorumWrites.link != nil,
 		})
 	})
 	mux.HandleFunc("POST /warm", func(w http.ResponseWriter, r *http.Request) {
@@ -156,13 +162,18 @@ func TestWALV2QuorumWriteReplica(t *testing.T) {
 }
 
 type quorumLabWire struct {
-	delay               atomic.Int64
-	hold                atomic.Pointer[quorumLabWALHold]
-	stalled             atomic.Uint64
-	enabled, replay     atomic.Bool
-	suppressed          atomic.Uint64
-	replaysDuringStall  atomic.Uint64
-	receiptsDuringStall atomic.Uint64
+	peerBits           map[uint64]uint32
+	auth               *MVCCPeerAuthentication
+	pins               map[uint64]mvccWALRecoveryBinding
+	status             func() raftengine.Status
+	heldEntry          atomic.Pointer[quorumLabHeldEntry]
+	heldReceiptPeers   atomic.Uint32
+	delay              atomic.Int64
+	hold               atomic.Pointer[quorumLabWALHold]
+	stalled            atomic.Uint64
+	enabled, replay    atomic.Bool
+	suppressed         atomic.Uint64
+	replaysDuringStall atomic.Uint64
 }
 
 func (wire *quorumLabWire) intercept(ctx context.Context, request any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
@@ -174,9 +185,7 @@ func (wire *quorumLabWire) intercept(ctx context.Context, request any, info *grp
 	if !ok {
 		return handler(ctx, request)
 	}
-	if wire.stalled.Load() == receipt.Index {
-		wire.receiptsDuringStall.Add(1)
-	}
+	wire.observeHeldReceipt(receipt, offer)
 	if !wire.enabled.Load() || wire.suppressed.Load() == receipt.Peer {
 		return nil, status.Error(codes.Unavailable, "lab suppressed receipt")
 	}
@@ -185,6 +194,25 @@ func (wire *quorumLabWire) intercept(ctx context.Context, request any, info *grp
 		wire.replayReceipt(ctx, offer, handler, receipt.Index)
 	}
 	return response, err
+}
+
+type quorumLabHeldEntry struct {
+	index, term uint64
+	digest      [32]byte
+}
+
+func (wire *quorumLabWire) observeHeldReceipt(receipt quorumWriteReceipt, offer *pb.EtcdRaftOfferQuorumWriteReceiptRequest) {
+	held := wire.heldEntry.Load()
+	if held == nil || receipt.Index != held.index || receipt.Term != held.term || receipt.Digest != held.digest {
+		return
+	}
+	in := quorumWriteIngress{auth: wire.auth, voters: wire.pins}
+	if !in.matches(receipt) || receipt.Configuration != wire.status().ConfigurationIndex {
+		return
+	}
+	if ed25519.Verify(wire.auth.peers[receipt.Peer], offer.GetStatement(), offer.GetSignature()) {
+		wire.heldReceiptPeers.Or(wire.peerBits[receipt.Peer])
+	}
 }
 
 func (wire *quorumLabWire) replayReceipt(ctx context.Context, offer *pb.EtcdRaftOfferQuorumWriteReceiptRequest, handler grpc.UnaryHandler, index uint64) {
@@ -231,16 +259,20 @@ func (wire *quorumLabWire) beforeAppend(entries []*raftpb.Entry) {
 		if _, _, ok := decodeProposalEnvelope(entry.GetData()); !ok {
 			continue
 		}
-		wire.pauseAppend(entry.GetIndex())
+		wire.pauseAppend(entry)
 		return
 	}
 }
 
-func (wire *quorumLabWire) pauseAppend(index uint64) {
+func (wire *quorumLabWire) pauseAppend(entry *raftpb.Entry) {
+	index := entry.GetIndex()
 	if hold := wire.hold.Load(); hold != nil {
+		wire.heldReceiptPeers.Store(0)
+		wire.heldEntry.Store(&quorumLabHeldEntry{index: index, term: entry.GetTerm(), digest: sha256.Sum256(entry.GetData())})
 		wire.stalled.Store(index)
 		<-hold.release
 		wire.stalled.Store(0)
+		wire.heldEntry.Store(nil)
 		return
 	}
 	if pause := wire.delay.Swap(0); pause > 0 {
@@ -260,13 +292,18 @@ type quorumLab struct {
 
 func newQuorumWriteLab(t *testing.T) *quorumLab {
 	t.Helper()
-	c := newV2MVCCCluster(t, 1)
+	nodes, peers := newTransportTestNodes(t, quorumWriteVoterCount)
+	for i := range peers {
+		peers[i].NodeID = DeriveNodeID(peers[i].ID)
+		nodes[i].peer = peers[i]
+	}
+	c := newV2MVCCClusterWithPeers(t, 1, nodes, peers)
 	c.withActivation = true
 	c.open(true, store.MVCCActivation{}, [32]byte{})
 	activation, _ := c.activate(waitForLeaderNode(t, c.nodes))
 	c.waitForAllApplied(activation.Index)
 	c.close()
-	lab := &quorumLab{t: t, children: make(map[int]*exec.Cmd), client: &http.Client{Timeout: 500 * time.Millisecond}}
+	lab := &quorumLab{t: t, children: make(map[int]*exec.Cmd), client: &http.Client{Timeout: 4 * time.Second}}
 	for i, node := range c.nodes {
 		require.NoError(t, c.stores[i].Close())
 		c.stores[i] = nil
