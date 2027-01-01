@@ -74,6 +74,11 @@ type v2MVCCCluster struct {
 func newV2MVCCCluster(t *testing.T, groupID uint64) *v2MVCCCluster {
 	t.Helper()
 	nodes, peers := newTransportTestNodes(t, 3)
+	return newV2MVCCClusterWithPeers(t, groupID, nodes, peers)
+}
+
+func newV2MVCCClusterWithPeers(t *testing.T, groupID uint64, nodes []*transportTestNode, peers []Peer) *v2MVCCCluster {
+	t.Helper()
 	startTransportTestServers(nodes, peers)
 	c := &v2MVCCCluster{t: t, ctx: t.Context(), groupID: groupID, nodes: nodes, peers: peers}
 	c.stores = make([]store.MVCCStore, len(nodes))

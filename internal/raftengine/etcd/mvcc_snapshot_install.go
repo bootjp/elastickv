@@ -53,6 +53,11 @@ func (e *Engine) installReceivedMVCCReady(rd etcdraft.Ready) error {
 	if err != nil {
 		return err
 	}
+	// An exchanged WAL generation requires a fresh operator pin. Keep the
+	// link installed so outstanding apply audits and read fences remain active.
+	if p := e.storagePipeline; p != nil {
+		p.quorumWrites.suspendForSnapshot()
+	}
 	// The accepted snapshot can replace the applied policy even when the Raft
 	// term has not changed. Retire the pre-snapshot projection before exchanging
 	// the durable generations, and require re-publication after recovery sync.

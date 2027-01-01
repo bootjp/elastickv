@@ -1,13 +1,14 @@
 package etcd
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/bits"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -41,15 +42,21 @@ type quorumLabReplica struct {
 }
 
 type quorumLabConfig struct {
-	Replicas   []quorumLabReplica
-	Index      int
-	PrivateKey ed25519.PrivateKey
+	Replicas       []quorumLabReplica
+	Index          int
+	PrivateKey     ed25519.PrivateKey
+	Roster         string
+	SyncMode       string
+	SnapshotCount  string
+	MaxInflightMsg int
 }
 
 type quorumLabStatus struct {
 	raftengine.Status
-	Stalled            uint64
-	ReplaysDuringStall uint64
+	Stalled             uint64
+	ReplaysDuringStall  uint64
+	ReceiptsDuringStall uint64
+	QuorumWriteEnabled  bool
 }
 
 const quorumLabConfigEnv = "ELASTICKV_TEST_QUORUM_WRITE_REPLICA"
@@ -64,13 +71,13 @@ func TestWALV2QuorumWriteReplica(t *testing.T) {
 	var cfg quorumLabConfig
 	require.NoError(t, json.Unmarshal(raw, &cfg))
 	local := cfg.Replicas[cfg.Index]
-	peers := make([]Peer, 0, 3)
-	bindings := make(map[uint64]mvccWALRecoveryBinding)
-	members := make(map[uint64]quorumLabReplica)
-	for _, replica := range cfg.Replicas {
-		peers = append(peers, replica.Peer)
-		bindings[replica.Peer.NodeID] = replica.Binding
-		members[replica.Peer.NodeID] = replica
+	peers := make([]raftengine.Server, 0, len(cfg.Replicas))
+	keys := make(map[uint64][]byte, len(cfg.Replicas))
+	peerBits := make(map[uint64]uint32, len(cfg.Replicas))
+	for i, replica := range cfg.Replicas {
+		peers = append(peers, raftengine.Server{ID: replica.Peer.ID, Address: replica.Peer.Address, Suffrage: SuffrageVoter})
+		keys[replica.Peer.NodeID] = replica.PublicKey
+		peerBits[replica.Peer.NodeID] = 1 << i
 	}
 	owner, err := AcquireRaftDirectoryOwnership(local.Data)
 	require.NoError(t, err)
@@ -87,19 +94,28 @@ func TestWALV2QuorumWriteReplica(t *testing.T) {
 			return recovery.VerifyStartup(a.Group, a.Index, a.Term, commit, a.Lineage, a.EntryDigest)
 		}),
 	)
-	wire := newQuorumLabWire(cfg.PrivateKey, members, bindings)
-	transport := NewGRPCTransport(peers)
-	rpcs := grpc.NewServer()
-	transport.Register(rpcs)
-	lis, err := net.Listen("tcp", local.Peer.Address)
+	auth, err := NewMVCCPeerAuthentication(local.Binding.Group, local.Binding.Lineage, local.Peer.NodeID, cfg.PrivateKey, keys)
 	require.NoError(t, err)
-	e, err := Open(t.Context(), OpenConfig{
-		GroupID: local.Binding.Group, NodeID: local.Peer.NodeID, LocalID: local.Peer.ID,
-		LocalAddress: local.Peer.Address, DataDir: local.Data, Peers: peers,
-		StateMachine: fsm, Transport: transport, directoryOwnership: owner,
-		mvccWALJournal: recovery.journal, asyncMVCCStorage: true, quorumWriteExperiment: wire.link,
-		TickInterval: 30 * time.Millisecond, ElectionTick: 15,
+	roster, err := LoadQuorumWriteRoster(cfg.Roster)
+	require.NoError(t, err)
+	wire := &quorumLabWire{peerBits: peerBits, auth: auth, pins: roster.groups[local.Binding.Group]}
+	wire.enabled.Store(true)
+	factory := NewFactory(FactoryConfig{
+		SharedGRPCListener: true, AsyncMVCCStorage: true, QuorumWriteRoster: roster,
+		testBeforeStorageAppend: wire.beforeAppend, TickInterval: 30 * time.Millisecond, ElectionTick: 15,
+		MaxInflightMsg: cfg.MaxInflightMsg,
+	}).WithDirectoryOwnership(owner).WithMVCCPeerAuthentication(auth).WithMVCCRecovery(recovery)
+	result, err := factory.Create(raftengine.FactoryConfig{
+		GroupID: local.Binding.Group, LocalID: local.Peer.ID, LocalAddress: local.Peer.Address,
+		DataDir: local.Data, Peers: peers, StateMachine: fsm,
 	})
+	require.NoError(t, err)
+	e, ok := result.Engine.(*Engine)
+	require.True(t, ok)
+	wire.status = e.Status
+	rpcs := grpc.NewServer(grpc.UnaryInterceptor(wire.intercept))
+	result.RegisterTransport(rpcs)
+	lis, err := net.Listen("tcp", local.Peer.Address)
 	require.NoError(t, err)
 	coord := kv.NewCoordinatorWithEngine(kv.NewTransactionWithProposer(e), e, kv.WithHLC(clock))
 	service := adapter.NewGRPCServer(st, coord)
@@ -108,71 +124,114 @@ func TestWALV2QuorumWriteReplica(t *testing.T) {
 	go func() { _ = rpcs.Serve(lis) }()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(quorumLabStatus{Status: e.Status(), Stalled: wire.stalled.Load(), ReplaysDuringStall: wire.replaysDuringStall.Load()})
+		_ = json.NewEncoder(w).Encode(quorumLabStatus{
+			Status: e.Status(), Stalled: wire.stalled.Load(), ReplaysDuringStall: wire.replaysDuringStall.Load(),
+			ReceiptsDuringStall: uint64(bits.OnesCount32(wire.heldReceiptPeers.Load())), QuorumWriteEnabled: e.storagePipeline.quorumWrites.link != nil,
+		})
 	})
 	mux.HandleFunc("POST /warm", func(w http.ResponseWriter, r *http.Request) {
 		if err := coord.ProposeHLCLease(r.Context(), time.Now().Add(60*time.Second).UnixMilli()); err != nil {
 			http.Error(w, err.Error(), http.StatusConflict)
 		}
 	})
+	mux.HandleFunc("POST /stop-and-report-quorum-write", func(w http.ResponseWriter, _ *http.Request) {
+		if err := e.Close(); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(e.storagePipeline.quorumWrites.suspended)
+	})
+	mux.HandleFunc("POST /transfer", func(w http.ResponseWriter, r *http.Request) {
+		target, err := strconv.Atoi(r.URL.Query().Get("target"))
+		if err != nil || target < 0 || target >= len(cfg.Replicas) {
+			http.Error(w, "invalid transfer target", http.StatusBadRequest)
+			return
+		}
+		peer := cfg.Replicas[target].Peer
+		if err := e.TransferLeadershipToServer(r.Context(), peer.ID, peer.Address); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+		}
+	})
 	mux.HandleFunc("POST /mode", func(w http.ResponseWriter, r *http.Request) {
 		wire.enabled.Store(r.URL.Query().Get("fast") == "true")
+	})
+	mux.HandleFunc("POST /suppress", func(w http.ResponseWriter, r *http.Request) {
+		peer, err := strconv.ParseUint(r.URL.Query().Get("peer"), 10, 64)
+		if err != nil {
+			http.Error(w, "invalid peer", http.StatusBadRequest)
+			return
+		}
+		wire.suppressed.Store(peer)
 	})
 	mux.HandleFunc("POST /replay-next", func(w http.ResponseWriter, r *http.Request) {
 		wire.replay.Store(true)
 	})
 	wire.registerAppendControl(mux)
-	mux.HandleFunc("POST /receipt", wire.receive(local.Peer.NodeID))
 	control := &http.Server{Addr: local.Control, Handler: mux, ReadHeaderTimeout: time.Second}
 	require.NoError(t, control.ListenAndServe())
 }
 
 type quorumLabWire struct {
-	link               *quorumWriteLink
-	members            map[uint64]quorumLabReplica
-	incoming           chan quorumWriteReceipt
+	peerBits           map[uint64]uint32
+	auth               *MVCCPeerAuthentication
+	pins               map[uint64]mvccWALRecoveryBinding
+	status             func() raftengine.Status
+	heldEntry          atomic.Pointer[quorumLabHeldEntry]
+	heldReceiptPeers   atomic.Uint32
 	delay              atomic.Int64
 	hold               atomic.Pointer[quorumLabWALHold]
 	stalled            atomic.Uint64
 	enabled, replay    atomic.Bool
+	suppressed         atomic.Uint64
 	replaysDuringStall atomic.Uint64
 }
 
-func newQuorumLabWire(privateKey ed25519.PrivateKey, members map[uint64]quorumLabReplica, bindings map[uint64]mvccWALRecoveryBinding) *quorumLabWire {
-	wire := &quorumLabWire{members: members, incoming: make(chan quorumWriteReceipt, 128)}
-	type outbound struct {
-		leader  uint64
-		receipt quorumWriteReceipt
+func (wire *quorumLabWire) intercept(ctx context.Context, request any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	offer, ok := request.(*pb.EtcdRaftOfferQuorumWriteReceiptRequest)
+	if !ok || info.FullMethod != pb.EtcdRaft_OfferQuorumWriteReceipt_FullMethodName {
+		return handler(ctx, request)
 	}
-	outgoing := make(chan outbound, 128)
-	wire.enabled.Store(true)
-	httpClient := &http.Client{Timeout: 250 * time.Millisecond}
-	go func() {
-		for out := range outgoing {
-			if !wire.enabled.Load() {
-				continue
-			}
-			data, err := json.Marshal(out.receipt)
-			if err != nil {
-				continue
-			}
-			signature := hex.EncodeToString(ed25519.Sign(privateKey, data))
-			receiveDuringStall := sendLabReceipt(httpClient, members[out.leader].Control, data, signature, out.receipt.Index)
-			if wire.replay.Swap(false) {
-				replayDuringStall := sendLabReceipt(httpClient, members[out.leader].Control, data, signature, out.receipt.Index)
-				if receiveDuringStall && replayDuringStall {
-					wire.replaysDuringStall.Add(1)
-				}
-			}
-		}
-	}()
-	wire.link = &quorumWriteLink{incoming: wire.incoming, voters: bindings, send: func(leader uint64, receipt quorumWriteReceipt) {
-		select {
-		case outgoing <- outbound{leader: leader, receipt: receipt}:
-		default:
-		}
-	}, beforeAppend: wire.beforeAppend}
-	return wire
+	receipt, ok := decodeQuorumWriteStatement(offer.GetStatement())
+	if !ok {
+		return handler(ctx, request)
+	}
+	wire.observeHeldReceipt(receipt, offer)
+	if !wire.enabled.Load() || wire.suppressed.Load() == receipt.Peer {
+		return nil, status.Error(codes.Unavailable, "lab suppressed receipt")
+	}
+	response, err := handler(ctx, request)
+	if err == nil {
+		wire.replayReceipt(ctx, offer, handler, receipt.Index)
+	}
+	return response, err
+}
+
+type quorumLabHeldEntry struct {
+	index, term uint64
+	digest      [32]byte
+}
+
+func (wire *quorumLabWire) observeHeldReceipt(receipt quorumWriteReceipt, offer *pb.EtcdRaftOfferQuorumWriteReceiptRequest) {
+	held := wire.heldEntry.Load()
+	if held == nil || receipt.Index != held.index || receipt.Term != held.term || receipt.Digest != held.digest {
+		return
+	}
+	in := quorumWriteIngress{auth: wire.auth, voters: wire.pins}
+	if !in.matches(receipt) || receipt.Configuration != wire.status().ConfigurationIndex {
+		return
+	}
+	if ed25519.Verify(wire.auth.peers[receipt.Peer], offer.GetStatement(), offer.GetSignature()) {
+		wire.heldReceiptPeers.Or(wire.peerBits[receipt.Peer])
+	}
+}
+
+func (wire *quorumLabWire) replayReceipt(ctx context.Context, offer *pb.EtcdRaftOfferQuorumWriteReceiptRequest, handler grpc.UnaryHandler, index uint64) {
+	if wire.stalled.Load() != index || !wire.replay.Swap(false) {
+		return
+	}
+	if _, err := handler(ctx, offer); err == nil && wire.stalled.Load() == index {
+		wire.replaysDuringStall.Add(1)
+	}
 }
 
 // A hold has no timer so the parent can verify the acknowledgement and the
@@ -210,16 +269,20 @@ func (wire *quorumLabWire) beforeAppend(entries []*raftpb.Entry) {
 		if _, _, ok := decodeProposalEnvelope(entry.GetData()); !ok {
 			continue
 		}
-		wire.pauseAppend(entry.GetIndex())
+		wire.pauseAppend(entry)
 		return
 	}
 }
 
-func (wire *quorumLabWire) pauseAppend(index uint64) {
+func (wire *quorumLabWire) pauseAppend(entry *raftpb.Entry) {
+	index := entry.GetIndex()
 	if hold := wire.hold.Load(); hold != nil {
+		wire.heldReceiptPeers.Store(0)
+		wire.heldEntry.Store(&quorumLabHeldEntry{index: index, term: entry.GetTerm(), digest: sha256.Sum256(entry.GetData())})
 		wire.stalled.Store(index)
 		<-hold.release
 		wire.stalled.Store(0)
+		wire.heldEntry.Store(nil)
 		return
 	}
 	if pause := wire.delay.Swap(0); pause > 0 {
@@ -227,44 +290,6 @@ func (wire *quorumLabWire) pauseAppend(index uint64) {
 		time.Sleep(time.Duration(pause) * time.Millisecond)
 		wire.stalled.Store(0)
 	}
-}
-
-func (wire *quorumLabWire) receive(local uint64) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		var receipt quorumWriteReceipt
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2048))
-		if err != nil || json.Unmarshal(body, &receipt) != nil {
-			http.Error(w, "malformed receipt", http.StatusBadRequest)
-			return
-		}
-		sender, ok := wire.members[receipt.Peer]
-		signature, err := hex.DecodeString(r.Header.Get("X-Receipt-Signature"))
-		if err != nil || !ok || receipt.Leader != local ||
-			!ed25519.Verify(sender.PublicKey, body, signature) {
-			http.Error(w, "invalid receipt", http.StatusUnauthorized)
-			return
-		}
-		select {
-		case wire.incoming <- receipt:
-			w.Header().Set("X-Stalled-Index", strconv.FormatUint(wire.stalled.Load(), 10))
-		default:
-			http.Error(w, "receipt queue full", http.StatusServiceUnavailable)
-		}
-	}
-}
-
-func sendLabReceipt(client *http.Client, address string, payload []byte, signature string, index uint64) bool {
-	req, err := http.NewRequest(http.MethodPost, "http://"+address+"/receipt", bytes.NewReader(payload))
-	if err != nil {
-		return false
-	}
-	req.Header.Set("X-Receipt-Signature", signature)
-	res, err := client.Do(req)
-	if err != nil {
-		return false
-	}
-	defer res.Body.Close()
-	return res.StatusCode == http.StatusOK && res.Header.Get("X-Stalled-Index") == strconv.FormatUint(index, 10)
 }
 
 type quorumLab struct {
@@ -277,13 +302,18 @@ type quorumLab struct {
 
 func newQuorumWriteLab(t *testing.T) *quorumLab {
 	t.Helper()
-	c := newV2MVCCCluster(t, 1)
+	nodes, peers := newTransportTestNodes(t, quorumWriteVoterCount)
+	for i := range peers {
+		peers[i].NodeID = DeriveNodeID(peers[i].ID)
+		nodes[i].peer = peers[i]
+	}
+	c := newV2MVCCClusterWithPeers(t, 1, nodes, peers)
 	c.withActivation = true
 	c.open(true, store.MVCCActivation{}, [32]byte{})
 	activation, _ := c.activate(waitForLeaderNode(t, c.nodes))
 	c.waitForAllApplied(activation.Index)
 	c.close()
-	lab := &quorumLab{t: t, children: make(map[int]*exec.Cmd), client: &http.Client{Timeout: 500 * time.Millisecond}}
+	lab := &quorumLab{t: t, children: make(map[int]*exec.Cmd), client: &http.Client{Timeout: 4 * time.Second}}
 	for i, node := range c.nodes {
 		require.NoError(t, c.stores[i].Close())
 		c.stores[i] = nil
@@ -310,6 +340,17 @@ func newQuorumWriteLab(t *testing.T) *quorumLab {
 			PublicKey: pub, Binding: recovery.journal.certificate.binding,
 		})
 	}
+	voters := make(map[uint64]string, len(lab.cfg.Replicas))
+	for _, replica := range lab.cfg.Replicas {
+		voters[replica.Peer.NodeID] = hex.EncodeToString(replica.Binding.Generation[:])
+	}
+	lineage := lab.cfg.Replicas[0].Binding.Lineage
+	roster, err := json.Marshal(map[uint64]map[string]any{
+		c.groupID: {"lineage": hex.EncodeToString(lineage[:]), "voters": voters},
+	})
+	require.NoError(t, err)
+	lab.cfg.Roster = filepath.Join(t.TempDir(), "quorum-roster.json")
+	require.NoError(t, os.WriteFile(lab.cfg.Roster, roster, 0600))
 	t.Cleanup(func() {
 		for i := range lab.children {
 			lab.kill(i)
@@ -323,6 +364,9 @@ func (l *quorumLab) start(i int) {
 	cfg := l.cfg
 	cfg.Index = i
 	cfg.PrivateKey = l.keys[i]
+	if cfg.SyncMode == "" {
+		cfg.SyncMode = "sync"
+	}
 	body, err := json.Marshal(cfg)
 	require.NoError(l.t, err)
 	dir := l.t.TempDir()
@@ -331,7 +375,8 @@ func (l *quorumLab) start(i int) {
 	executable, err := os.Executable()
 	require.NoError(l.t, err)
 	cmd := exec.Command(executable, "-test.run=^TestWALV2QuorumWriteReplica$", "-test.v")
-	cmd.Env = append(os.Environ(), quorumLabConfigEnv+"="+path, "ELASTICKV_FSM_SYNC_MODE=sync")
+	cmd.Env = append(os.Environ(), quorumLabConfigEnv+"="+path, "ELASTICKV_FSM_SYNC_MODE="+cfg.SyncMode,
+		snapshotEveryEnvVar+"="+cfg.SnapshotCount)
 	logPath := filepath.Join(dir, "replica.log")
 	log, err := os.Create(logPath)
 	require.NoError(l.t, err)
@@ -478,21 +523,20 @@ func TestMVCCWALV2QuorumWrite(t *testing.T) {
 	checkQuorumWriteLatencies(t, lab, leader, ctx, tx, raw)
 
 	follower := (leader + 1) % 3
-	replaying := (leader + 2) % 3
-	beforeReplays := lab.requireStatus(replaying).ReplaysDuringStall
-	require.NoError(t, lab.admin(follower, http.MethodPost, "/mode?fast=false", nil))
-	require.NoError(t, lab.admin(replaying, http.MethodPost, "/replay-next", nil))
+	beforeReplays := lab.requireStatus(leader).ReplaysDuringStall
+	require.NoError(t, lab.admin(leader, http.MethodPost, fmt.Sprintf("/suppress?peer=%d", lab.cfg.Replicas[follower].Peer.NodeID), nil))
+	require.NoError(t, lab.admin(leader, http.MethodPost, "/replay-next", nil))
 	require.NoError(t, lab.admin(leader, http.MethodPost, "/delay?ms=1250", nil))
 	start := time.Now()
 	oneWitness, err := tx.Put(ctx, &pb.PutRequest{Key: []byte("lab-one-witness-replayed"), Value: []byte("fallback")})
 	require.NoError(t, err)
 	require.True(t, oneWitness.GetSuccess())
-	require.Equal(t, beforeReplays+1, lab.requireStatus(replaying).ReplaysDuringStall,
+	require.Equal(t, beforeReplays+1, lab.requireStatus(leader).ReplaysDuringStall,
 		"both copies must reach the leader before its WAL append")
 	require.GreaterOrEqual(t, lab.journal(leader).Boundary.Last, oneWitness.GetCommitIndex())
 	t.Logf("duplicate receipt with other sender suppressed elapsed=%v index=%d", time.Since(start), oneWitness.GetCommitIndex())
 	lab.waitApply(oneWitness.GetCommitIndex())
-	require.NoError(t, lab.admin(follower, http.MethodPost, "/mode?fast=true", nil))
+	require.NoError(t, lab.admin(leader, http.MethodPost, "/suppress?peer=0", nil))
 
 	require.NoError(t, lab.children[follower].Process.Signal(syscall.SIGSTOP))
 	require.NoError(t, lab.admin(leader, http.MethodPost, "/delay?ms=420", nil))
@@ -547,6 +591,121 @@ func TestMVCCWALV2QuorumWrite(t *testing.T) {
 	get(newLeader)
 	lab.waitApply(ack)
 	t.Logf("recovered acknowledged value after election and restart of all three replicas, index=%d", ack)
+
+	testQuorumWriteNosyncLeader(t, lab, ctx, newLeader)
+}
+
+func testQuorumWriteNosyncLeader(t *testing.T, lab *quorumLab, ctx context.Context, current int) {
+	t.Helper()
+	target := (current + 1) % 3
+	lab.kill(target)
+	lab.cfg.SyncMode = "nosync"
+	lab.start(target)
+	lab.cfg.SyncMode = "sync"
+	lab.waitApply(lab.requireStatus(current).CommitIndex)
+	require.False(t, lab.requireStatus(target).QuorumWriteEnabled)
+	transferQuorumLabLeadership(t, lab, current, target)
+	checkQuorumWriteFallbackWithOffers(t, lab, ctx, target)
+	t.Log("nosync leader used ordinary completion despite receipt offers from both sync followers")
+}
+
+func transferQuorumLabLeadership(t *testing.T, lab *quorumLab, current, target int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		return lab.admin(current, http.MethodPost, fmt.Sprintf("/transfer?target=%d", target), nil) == nil
+	}, 5*time.Second, 100*time.Millisecond)
+	require.Equal(t, target, lab.waitLeader())
+	require.NoError(t, lab.admin(target, http.MethodPost, "/warm", nil))
+	lab.waitApply(lab.requireStatus(target).CommitIndex)
+}
+
+func checkQuorumWriteFallbackWithOffers(t *testing.T, lab *quorumLab, ctx context.Context, target int) {
+	t.Helper()
+	require.NoError(t, lab.admin(target, http.MethodPost, "/hold-append", nil))
+	tx := pb.NewTransactionalKVClient(lab.dial(target))
+	type writeResult struct {
+		response *pb.PutResponse
+		err      error
+	}
+	result := make(chan writeResult, 1)
+	go func() {
+		reply, err := tx.Put(ctx, &pb.PutRequest{Key: []byte("lab-fallback-with-offers"), Value: []byte("ordinary")})
+		result <- writeResult{response: reply, err: err}
+	}()
+	require.Eventually(t, func() bool {
+		status := lab.requireStatus(target)
+		return status.Stalled > 0 && status.ReceiptsDuringStall >= 2
+	}, 5*time.Second, 10*time.Millisecond, "both sync followers must offer a receipt while the local WAL is held")
+	require.Empty(t, result, "leader must wait for its normal apply")
+	require.NoError(t, lab.admin(target, http.MethodPost, "/release-append", nil))
+	done := <-result
+	require.NoError(t, done.err)
+	require.True(t, done.response.GetSuccess())
+	require.GreaterOrEqual(t, lab.journal(target).Boundary.Last, done.response.GetCommitIndex())
+	lab.waitApply(done.response.GetCommitIndex())
+}
+
+func TestMVCCWALV2QuorumWriteAfterSnapshotExchange(t *testing.T) {
+	if !mvccWALV2Supported() {
+		t.Skip("requires native WAL observer overlay")
+	}
+	lab := newQuorumWriteLab(t)
+	lab.cfg.SnapshotCount = "8"
+	// A single outstanding append cannot carry the compacted interval to the
+	// returning voter. Restarting the process also discards its gRPC buffers.
+	lab.cfg.MaxInflightMsg = 1
+	for i := range lab.cfg.Replicas {
+		lab.start(i)
+	}
+	leader := lab.waitLeader()
+	require.NoError(t, lab.admin(leader, http.MethodPost, "/warm", nil))
+	lab.waitApply(lab.requireStatus(leader).CommitIndex)
+	target := (leader + 1) % 3
+	require.True(t, lab.requireStatus(target).QuorumWriteEnabled)
+	before := lab.journal(target)
+	lab.kill(target)
+	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
+	defer cancel()
+	tx := pb.NewTransactionalKVClient(lab.dial(leader))
+	for i := range 24 {
+		reply, err := tx.Put(ctx, &pb.PutRequest{Key: []byte(fmt.Sprintf("snapshot-gap-%d", i)), Value: []byte("checkpoint")})
+		require.NoError(t, err)
+		require.True(t, reply.GetSuccess())
+	}
+	require.Eventually(t, func() bool {
+		return lab.journal(leader).Boundary.SnapshotIndex > before.Boundary.Last+1
+	}, 10*time.Second, 40*time.Millisecond)
+	lab.start(target)
+	require.Eventually(t, func() bool {
+		state, err := lab.status(target)
+		return err == nil && state.QuorumWriteEnabled
+	}, 12*time.Second, 40*time.Millisecond, "restarted voter must open its configured receipt link")
+	require.Eventually(t, func() bool {
+		var installed mvccWALRecoveryReceipt
+		err := readMVCCWALJournalRecord(lab.cfg.Replicas[target].Data, mvccWALCommitFile, &installed)
+		return err == nil && installed.Binding.Generation != before.Binding.Generation
+	}, 15*time.Second, 50*time.Millisecond, "the stopped voter must replace its WAL through a received snapshot")
+	lab.waitApply(lab.requireStatus(leader).CommitIndex)
+	transferQuorumLabLeadership(t, lab, leader, target)
+	require.True(t, lab.requireStatus(target).QuorumWriteEnabled, "the old link is retained for apply audits and read fences")
+	require.NoError(t, lab.admin(target, http.MethodPost, "/delay?ms=420", nil))
+	last := lab.journal(target).Boundary.Last
+	client := pb.NewTransactionalKVClient(lab.dial(target))
+	key := []byte("post-snapshot-fallback")
+	reply, err := client.Put(ctx, &pb.PutRequest{Key: key, Value: []byte("ordinary")})
+	require.NoError(t, err)
+	require.True(t, reply.GetSuccess())
+	require.Greater(t, reply.GetCommitIndex(), last)
+	require.GreaterOrEqual(t, lab.journal(target).Boundary.Last, reply.GetCommitIndex())
+	lab.waitApply(reply.GetCommitIndex())
+	value, err := client.Get(ctx, &pb.GetRequest{Key: key})
+	require.NoError(t, err)
+	require.Equal(t, "ordinary", string(value.GetValue()))
+
+	var suspended bool
+	require.NoError(t, lab.admin(target, http.MethodPost, "/stop-and-report-quorum-write", &suspended))
+	require.True(t, suspended, "the true snapshot exchange must suspend the installed link")
+	t.Log("leader with a replaced WAL generation used ordinary completion without changing membership")
 }
 
 func checkQuorumWriteLatencies(t *testing.T, lab *quorumLab, leader int, ctx context.Context,

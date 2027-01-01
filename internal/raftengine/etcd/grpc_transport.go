@@ -152,6 +152,7 @@ type GRPCTransport struct {
 	snapshotRouteCapability snapshotRouteCapability
 	startupIngressBlocked   bool
 	redisFenceGCObserver    func(*pb.EtcdRaftRedisFenceGCProbe) bool
+	quorumWriteIngress      *quorumWriteIngress
 	snapshotChunkSize       int
 	spoolDir                string
 	fsmSnapDir              string

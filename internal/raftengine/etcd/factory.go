@@ -8,6 +8,7 @@ import (
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/cockroachdb/errors"
+	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/grpc"
 )
 
@@ -22,7 +23,9 @@ type FactoryConfig struct {
 	peerMVCCAuth       *MVCCPeerAuthentication
 	// AsyncMVCCStorage opts provisioned MVCC groups into the ordered actors.
 	// Their authenticated snapshot exchange still has exclusive ownership.
-	AsyncMVCCStorage bool
+	AsyncMVCCStorage        bool
+	QuorumWriteRoster       *QuorumWriteRoster
+	testBeforeStorageAppend func([]*raftpb.Entry)
 	// BootstrapStartup configures protected transport before any RawNode or
 	// dispatch worker starts. It must use explicitly provisioned identity.
 	BootstrapStartup func(raftengine.FactoryConfig, *GRPCTransport) (*BootstrapStartup, error)
@@ -125,6 +128,8 @@ func (f *Factory) Create(cfg raftengine.FactoryConfig) (*raftengine.FactoryResul
 		factoryTransport:          true,
 		SharedGRPCListener:        f.cfg.SharedGRPCListener,
 		asyncMVCCStorage:          f.usesAsyncRecovery(startup),
+		quorumWriteRoster:         f.cfg.QuorumWriteRoster,
+		testBeforeStorageAppend:   f.cfg.testBeforeStorageAppend,
 		namespaceOwnership:        f.cfg.namespaceOwnership,
 		namespaceRecovery:         f.cfg.namespaceRecovery,
 		directoryOwnership:        f.cfg.directoryOwnership,

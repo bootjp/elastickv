@@ -11,10 +11,11 @@ import (
 
 // Registry owns the Prometheus registry used by a single Elastickv node.
 type Registry struct {
-	raftPhases   raftengine.PhaseObservers
-	baseRegistry *prometheus.Registry
-	registerer   prometheus.Registerer
-	gatherer     prometheus.Gatherer
+	raftPhases        raftengine.PhaseObservers
+	grpcWriteDuration *prometheus.HistogramVec
+	baseRegistry      *prometheus.Registry
+	registerer        prometheus.Registerer
+	gatherer          prometheus.Gatherer
 
 	dynamo         *DynamoDBMetrics
 	redis          *RedisMetrics
@@ -56,6 +57,13 @@ func NewRegistry(nodeID string, nodeAddress string) *Registry {
 	r.redis = newRedisMetrics(registerer)
 	r.raft = newRaftMetrics(registerer)
 	r.raftPhases = newRaftPhases(registerer)
+	acknowledged := prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "elastickv_raft_quorum_write_acknowledgements_total",
+		Help: "Successful write results published by a Raft leader using two durable follower apply receipts.",
+	})
+	registerer.MustRegister(acknowledged)
+	r.raftPhases.QuorumWriteAcknowledged = acknowledged.Inc
+	r.grpcWriteDuration = newGRPCWriteDuration(registerer)
 	r.lua = newLuaMetrics(registerer)
 	r.hotPath = newHotPathMetrics(registerer)
 	r.pebble = newPebbleMetrics(registerer)

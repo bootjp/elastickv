@@ -19,12 +19,13 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	EtcdRaft_Send_FullMethodName                   = "/EtcdRaft/Send"
-	EtcdRaft_SendStream_FullMethodName             = "/EtcdRaft/SendStream"
-	EtcdRaft_SendSnapshot_FullMethodName           = "/EtcdRaft/SendSnapshot"
-	EtcdRaft_SendSnapshotWithRoutes_FullMethodName = "/EtcdRaft/SendSnapshotWithRoutes"
-	EtcdRaft_CheckSnapshotRoutes_FullMethodName    = "/EtcdRaft/CheckSnapshotRoutes"
-	EtcdRaft_ObserveRedisFenceGC_FullMethodName    = "/EtcdRaft/ObserveRedisFenceGC"
+	EtcdRaft_Send_FullMethodName                    = "/EtcdRaft/Send"
+	EtcdRaft_SendStream_FullMethodName              = "/EtcdRaft/SendStream"
+	EtcdRaft_SendSnapshot_FullMethodName            = "/EtcdRaft/SendSnapshot"
+	EtcdRaft_SendSnapshotWithRoutes_FullMethodName  = "/EtcdRaft/SendSnapshotWithRoutes"
+	EtcdRaft_CheckSnapshotRoutes_FullMethodName     = "/EtcdRaft/CheckSnapshotRoutes"
+	EtcdRaft_ObserveRedisFenceGC_FullMethodName     = "/EtcdRaft/ObserveRedisFenceGC"
+	EtcdRaft_OfferQuorumWriteReceipt_FullMethodName = "/EtcdRaft/OfferQuorumWriteReceipt"
 )
 
 // EtcdRaftClient is the client API for EtcdRaft service.
@@ -39,6 +40,8 @@ type EtcdRaftClient interface {
 	// Confirms signed snapshot route support for the named Raft member.
 	CheckSnapshotRoutes(ctx context.Context, in *EtcdRaftSnapshotRouteProbe, opts ...grpc.CallOption) (*EtcdRaftSnapshotRouteProbe, error)
 	ObserveRedisFenceGC(ctx context.Context, in *EtcdRaftRedisFenceGCProbe, opts ...grpc.CallOption) (*EtcdRaftRedisFenceGCProbe, error)
+	// Best-effort signed result of a durable follower apply.
+	OfferQuorumWriteReceipt(ctx context.Context, in *EtcdRaftOfferQuorumWriteReceiptRequest, opts ...grpc.CallOption) (*EtcdRaftOfferQuorumWriteReceiptResponse, error)
 }
 
 type etcdRaftClient struct {
@@ -118,6 +121,16 @@ func (c *etcdRaftClient) ObserveRedisFenceGC(ctx context.Context, in *EtcdRaftRe
 	return out, nil
 }
 
+func (c *etcdRaftClient) OfferQuorumWriteReceipt(ctx context.Context, in *EtcdRaftOfferQuorumWriteReceiptRequest, opts ...grpc.CallOption) (*EtcdRaftOfferQuorumWriteReceiptResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(EtcdRaftOfferQuorumWriteReceiptResponse)
+	err := c.cc.Invoke(ctx, EtcdRaft_OfferQuorumWriteReceipt_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // EtcdRaftServer is the server API for EtcdRaft service.
 // All implementations must embed UnimplementedEtcdRaftServer
 // for forward compatibility.
@@ -130,6 +143,8 @@ type EtcdRaftServer interface {
 	// Confirms signed snapshot route support for the named Raft member.
 	CheckSnapshotRoutes(context.Context, *EtcdRaftSnapshotRouteProbe) (*EtcdRaftSnapshotRouteProbe, error)
 	ObserveRedisFenceGC(context.Context, *EtcdRaftRedisFenceGCProbe) (*EtcdRaftRedisFenceGCProbe, error)
+	// Best-effort signed result of a durable follower apply.
+	OfferQuorumWriteReceipt(context.Context, *EtcdRaftOfferQuorumWriteReceiptRequest) (*EtcdRaftOfferQuorumWriteReceiptResponse, error)
 	mustEmbedUnimplementedEtcdRaftServer()
 }
 
@@ -157,6 +172,9 @@ func (UnimplementedEtcdRaftServer) CheckSnapshotRoutes(context.Context, *EtcdRaf
 }
 func (UnimplementedEtcdRaftServer) ObserveRedisFenceGC(context.Context, *EtcdRaftRedisFenceGCProbe) (*EtcdRaftRedisFenceGCProbe, error) {
 	return nil, status.Error(codes.Unimplemented, "method ObserveRedisFenceGC not implemented")
+}
+func (UnimplementedEtcdRaftServer) OfferQuorumWriteReceipt(context.Context, *EtcdRaftOfferQuorumWriteReceiptRequest) (*EtcdRaftOfferQuorumWriteReceiptResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method OfferQuorumWriteReceipt not implemented")
 }
 func (UnimplementedEtcdRaftServer) mustEmbedUnimplementedEtcdRaftServer() {}
 func (UnimplementedEtcdRaftServer) testEmbeddedByValue()                  {}
@@ -254,6 +272,24 @@ func _EtcdRaft_ObserveRedisFenceGC_Handler(srv interface{}, ctx context.Context,
 	return interceptor(ctx, in, info, handler)
 }
 
+func _EtcdRaft_OfferQuorumWriteReceipt_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EtcdRaftOfferQuorumWriteReceiptRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EtcdRaftServer).OfferQuorumWriteReceipt(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EtcdRaft_OfferQuorumWriteReceipt_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EtcdRaftServer).OfferQuorumWriteReceipt(ctx, req.(*EtcdRaftOfferQuorumWriteReceiptRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // EtcdRaft_ServiceDesc is the grpc.ServiceDesc for EtcdRaft service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -272,6 +308,10 @@ var EtcdRaft_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ObserveRedisFenceGC",
 			Handler:    _EtcdRaft_ObserveRedisFenceGC_Handler,
+		},
+		{
+			MethodName: "OfferQuorumWriteReceipt",
+			Handler:    _EtcdRaft_OfferQuorumWriteReceipt_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{
