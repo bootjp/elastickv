@@ -1,14 +1,14 @@
 # Performance checks for pull requests
 
-Two GitHub Actions jobs compare the PR test merge commit with its first
-parent on the same runner. The PR event must supply both parents exactly.
+Each GitHub Actions measurement compares the PR test merge commit with its
+first parent on the same runner. The PR event must supply both parents exactly.
 For a merge queue run, the job checks the event's base and merge-group
 head. The API job also checks the build revisions and binds its verdict to
 the current workflow SHA, run ID and attempt.
 
 | Check | Measures |
 | --- | --- |
-| `API latency (3-node)` | `PutItem`, consistent `GetItem` and `SMEMBERS` through both a leader and a follower |
+| `API latency (3-node) measurement` | `PutItem`, consistent `GetItem` and `SMEMBERS` through both a leader and a follower |
 | `Retained WAL performance` | WAL publication, append and readback cost on matched histories, including the 42 MiB, 130,000-record, multi-segment journal |
 
 ## API workload
@@ -69,34 +69,37 @@ records the hashes of the fixture sources and both binaries.
   comparison. The standalone API check, the three-node profiles, the
   retained WAL comparison and the PR diagnosis use this driver.
 
-## Enable after shadow runs
+## Prepare the API-only merge requirement
 
-1. Run the jobs on draft PRs and check both normal variations and known
-   regressions. Compare elapsed time and request errors with the existing
-   Jepsen jobs. Keep scheduled Jepsen as extended correctness and
-   fault coverage.
-2. Run `Verify performance run provenance` from the default branch. It
-   compares the workflow source in the current test merge with the approved
-   base, verifies both merge parents, and requires a successful measurement
-   step and a fresh artifact from the exact Actions attempt. It rejects
-   bootstrap runs whose base has no Go harness. It executes only default-branch
-   code and reads API metadata. It records its decision on the verification
-   run without publishing a status on the PR head.
-3. Before enforcing these checks, bind the verification result to the PR SHA
-   through a protected policy or dedicated status publisher. GitHub Actions
-   app binding alone authenticates the publisher. Require branches to be up to
-   date when enabling the policy. If a merge queue is enabled later, verify
-   its checks on a queue entry before enforcing them there.
-4. Confirm that failed, canceled, skipped and missing jobs prevent merging, and
-   check that a new PR SHA requires a new result. A check run can be
-   attached to the PR head even when its artifact records the synthetic
-   merge commit. Compare the check run's PR association and the two
-   recorded merge parents.
-5. Review changes to the check names, workflow definitions, driver and WAL
-   fixtures as changes to merge policy. The expected GitHub App identifies
-   the publisher, while workflow and fixture changes remain controlled by
-   repository review. The API job reads the driver from the base checkout
-   once it is on `main`. The first shadow run boots from the PR checkout.
+1. Merge the reviewed measurement and publisher code before enabling the
+   requirement. The API job then builds the driver from the base checkout.
+   Bootstrap runs on a base without the Go harness cannot produce an approval.
+   WAL, gRPC and scheduled Jepsen remain advisory. The gRPC workflow completes
+   independently of the API measurement and its approval.
+2. Register a dedicated private GitHub App with repository commit statuses
+   write access and install it on the permitted repository only. Configure
+   the `api-latency-publisher` environment with deployment restricted to the
+   `main` branch and store the App private key there as
+   `API_LATENCY_APP_PRIVATE_KEY`. Set the repository variable
+   `API_LATENCY_APP_CLIENT_ID` after protecting the environment.
+3. The default-branch publisher checks the newest run and attempt, live `main`,
+   both merge parents, approved workflow, measurement step and artifact. It
+   posts the `API latency (3-node)` commit status on the current test merge.
+   Its second parent is the current PR head. An earlier test merge gets no
+   status for a changed head or base. For a rerun on the same merge SHA,
+   the publisher reconciles to pending when it observes the current run in
+   progress, then to success or failure when it finishes. Delivery of those
+   workflow-run events is asynchronous.
+4. In an isolated repository, check that missing, skipped, canceled, stale and
+   wrong-publisher results block an actual merge. Check that a valid current
+   result permits a merge and that updating the PR creates a fresh requirement.
+   Verify the published status belongs to the dedicated App before enabling it.
+5. After approval, add only `API latency (3-node)` with the dedicated App's
+   numeric integration ID and require an up-to-date base. Keep the existing
+   checks. Treat changes to the API measurement, validator, publisher and its
+   environment as changes to merge policy. The publisher handles pull-request
+   attempts. Test merge-queue support separately before requiring the status
+   on a merge queue.
 
 [GitHub required status checks](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)
 

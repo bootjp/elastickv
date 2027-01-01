@@ -10,7 +10,13 @@ import (
 	"strings"
 )
 
-const mainBranch = "main"
+const (
+	mainBranch        = "main"
+	apiWorkflowPath   = ".github/workflows/api-latency-gate.yml"
+	apiGateContext    = "API latency (3-node)"
+	pullRequestEvent  = "pull_request"
+	successConclusion = "success"
+)
 
 var artifactDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
@@ -24,10 +30,7 @@ type PolicyConfig struct {
 
 type measurementPolicy struct{ check, step, artifact string }
 
-var measurementPolicies = map[string]measurementPolicy{
-	".github/workflows/api-latency-gate.yml": {"API latency (3-node)", "Build and run the paired Go comparison", "api-latency-gate"},
-	".github/workflows/wal-performance.yml":  {"Retained WAL performance", "Run the paired Go comparison", "wal-performance"},
-}
+var apiMeasurement = measurementPolicy{"API latency (3-node) measurement", "Build and run the paired Go comparison", "api-latency-gate"}
 
 type policyRef struct {
 	Ref  string `json:"ref"`
@@ -65,7 +68,11 @@ type policyRun struct {
 }
 
 func (r policyRun) matches(cfg PolicyConfig) bool {
-	return r.Event == "pull_request" && r.Status == "completed" && r.ID == cfg.Run &&
+	return r.Status == "completed" && r.matchesAttempt(cfg)
+}
+
+func (r policyRun) matchesAttempt(cfg PolicyConfig) bool {
+	return r.Path == apiWorkflowPath && r.Event == pullRequestEvent && r.ID == cfg.Run &&
 		r.Attempt == cfg.Attempt && fullSHA.MatchString(r.Head)
 }
 
@@ -115,8 +122,7 @@ func verifyPolicy(ctx context.Context, cfg PolicyConfig, lookup policyLookup) er
 	if err := lookup(ctx, runPath, &run); err != nil {
 		return err
 	}
-	policy, known := measurementPolicies[run.Path]
-	if !known || !run.matches(cfg) {
+	if !run.matches(cfg) {
 		return errors.New("expected the completed attempt of a reviewed PR measurement workflow")
 	}
 	pr, err := findPolicyPR(ctx, cfg, repo, run, lookup)
@@ -126,11 +132,11 @@ func verifyPolicy(ctx context.Context, cfg PolicyConfig, lookup policyLookup) er
 	if err := verifyPolicySource(ctx, repo, cfg.BaseSHA, pr, run.Path, lookup); err != nil {
 		return err
 	}
-	if err := verifyPolicyEvidence(ctx, runPath, run, pr.Merge, policy, lookup); err != nil {
+	if err := verifyPolicyEvidence(ctx, runPath, run, pr.Merge, apiMeasurement, lookup); err != nil {
 		return err
 	}
 	fmt.Printf("Verified %s: PR #%d, head %s, base %s, test merge %s, run %d attempt %d\n",
-		policy.check, pr.Number, pr.Head.SHA, pr.Base.SHA, pr.Merge, cfg.Run, cfg.Attempt)
+		apiGateContext, pr.Number, pr.Head.SHA, pr.Base.SHA, pr.Merge, cfg.Run, cfg.Attempt)
 	return nil
 }
 
@@ -247,8 +253,8 @@ func verifyMeasurementJob(ctx context.Context, runPath string, run policyRun, po
 			measured = append(measured, job)
 		}
 	}
-	if len(measured) != 1 || measured[0].Head != run.Head || measured[0].Conclusion != "success" ||
-		!slices.Contains(measured[0].Steps, checkStep{policy.step, "success"}) {
+	if len(measured) != 1 || measured[0].Head != run.Head || measured[0].Conclusion != successConclusion ||
+		!slices.Contains(measured[0].Steps, checkStep{policy.step, successConclusion}) {
 		return errors.New("approved measurement did not complete successfully in this attempt")
 	}
 	return nil

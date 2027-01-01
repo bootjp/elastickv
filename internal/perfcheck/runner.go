@@ -93,7 +93,7 @@ func verifyCheckout(ctx context.Context, repo, sha string) error {
 
 func verifyEvent(ctx context.Context, cfg RunConfig) error {
 	switch os.Getenv("GITHUB_EVENT_NAME") {
-	case "pull_request":
+	case pullRequestEvent:
 		parents, err := command(ctx, cfg.HeadDir, "git", "show", "-s", "--format=%P", "HEAD")
 		if err != nil {
 			return err

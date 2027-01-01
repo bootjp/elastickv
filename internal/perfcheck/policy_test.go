@@ -4,35 +4,47 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-func TestVerifyPolicyRequiresApprovedWorkflowAndCurrentAttempt(t *testing.T) {
-	const repo = "repos/owner/project"
-	const runPath = repo + "/actions/runs/123"
+const (
+	policyRepo         = "repos/owner/project"
+	policyRunPath      = policyRepo + "/actions/runs/123"
+	policyJobPath      = policyRunPath + "/attempts/2/jobs?per_page=100"
+	policyArtifactPath = policyRunPath + "/artifacts?per_page=100"
+)
+
+func policyFixture(base, head, merge string) map[string]string {
+	const repo = policyRepo
+	const runPath = policyRunPath
 	const workflow = ".github/workflows/api-latency-gate.yml"
-	base, head, merge := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
 	blob := fmt.Sprintf(`{"type":"file","sha":%q}`, strings.Repeat("d", 40))
-	jobPath := runPath + "/attempts/2/jobs?per_page=100"
-	artifactPath := runPath + "/artifacts?per_page=100"
-	basePath := repo + "/contents/" + workflow + "?ref=" + base
-	candidatePath := repo + "/contents/" + workflow + "?ref=" + merge
-	before := map[string]string{
+	return map[string]string{
+		repo + "/git/ref/heads/main": fmt.Sprintf(`{"object":{"sha":%q}}`, base),
+		repo + "/actions/workflows/api-latency-gate.yml/runs?event=pull_request&per_page=1&head_sha=" + head: `{"workflow_runs":[{"id":123,"run_attempt":2}]}`,
 		runPath: fmt.Sprintf(`{"id":123,"run_attempt":2,"event":"pull_request","status":"completed","path":%q,"head_sha":%q,
 			"pull_requests":[{"number":1,"base":{"ref":"main"},"head":{"sha":%q}}]}`, workflow, head, head),
 		repo + "/pulls/1": fmt.Sprintf(`{"number":1,"state":"open","merge_commit_sha":%q,"head":{"sha":%q},
 			"base":{"ref":"main","sha":%q,"repo":{"full_name":"owner/project"}}}`, merge, head, base),
-		repo + "/git/commits/" + merge: fmt.Sprintf(`{"parents":[{"sha":%q},{"sha":%q}]}`, base, head),
-		basePath:                       blob,
-		candidatePath:                  blob,
+		repo + "/git/commits/" + merge:                       fmt.Sprintf(`{"parents":[{"sha":%q},{"sha":%q}]}`, base, head),
+		repo + "/contents/" + workflow + "?ref=" + base:      blob,
+		repo + "/contents/" + workflow + "?ref=" + merge:     blob,
 		repo + "/contents/cmd/perfcheck/main.go?ref=" + base: blob,
-		jobPath: fmt.Sprintf(`{"jobs":[{"name":"API latency (3-node)","head_sha":%q,"conclusion":"success",
+		policyJobPath: fmt.Sprintf(`{"jobs":[{"name":"API latency (3-node) measurement","head_sha":%q,"conclusion":"success",
 			"steps":[{"name":"Build and run the paired Go comparison","conclusion":"success"}]}]}`, head),
-		artifactPath: fmt.Sprintf(`{"artifacts":[{"name":"api-latency-gate-%s-2","digest":"sha256:%s"}]}`, merge, strings.Repeat("e", 64)),
+		policyArtifactPath: fmt.Sprintf(`{"artifacts":[{"name":"api-latency-gate-%s-2","digest":"sha256:%s"}]}`, merge, strings.Repeat("e", 64)),
 	}
+}
+
+func TestVerifyPolicyRequiresApprovedWorkflowAndCurrentAttempt(t *testing.T) {
+	const repo, runPath, jobPath, artifactPath = policyRepo, policyRunPath, policyJobPath, policyArtifactPath
+	base, head, merge := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+	candidatePath := repo + "/contents/" + apiWorkflowPath + "?ref=" + merge
+	before := policyFixture(base, head, merge)
 	for _, tc := range []struct{ name, path, old, replacement, want string }{
 		{name: "approved"},
 		{name: "wrong event", path: runPath, old: `"pull_request"`, replacement: `"workflow_dispatch"`, want: "reviewed PR measurement"},
@@ -59,6 +71,51 @@ func TestVerifyPolicyRequiresApprovedWorkflowAndCurrentAttempt(t *testing.T) {
 				require.NoError(t, err)
 			} else {
 				require.ErrorContains(t, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestReconcileAPIStatusPublishesOnlyForCurrentTestMerge(t *testing.T) {
+	base, head, merge, next := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40), strings.Repeat("f", 40)
+	fixture := policyFixture(base, head, merge)
+	latest := policyRepo + "/actions/workflows/api-latency-gate.yml/runs?event=pull_request&per_page=1&head_sha=" + head
+	for _, tc := range []struct{ name, path, old, replacement, state string }{
+		{name: "latest approved", state: "success"},
+		{name: "currently running", path: policyRunPath, old: `"completed"`, replacement: `"in_progress"`, state: "pending"},
+		{name: "missing artifact", path: policyArtifactPath, old: fixture[policyArtifactPath], replacement: `{"artifacts":[]}`, state: "failure"},
+		{name: "skipped step", path: policyJobPath, old: `"success"}]}]`, replacement: `"skipped"}]}]`, state: "failure"},
+		{name: "old artifact", path: policyArtifactPath, old: merge, replacement: head, state: "failure"},
+		{name: "stale run", path: latest, old: `"id":123`, replacement: `"id":124`},
+		{name: "stale attempt", path: policyRunPath, old: `"run_attempt":2`, replacement: `"run_attempt":3`},
+		{name: "new head", path: policyRepo + "/pulls/1", old: head, replacement: next},
+		{name: "new base", path: policyRepo + "/git/ref/heads/main", old: base, replacement: next},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := maps.Clone(fixture)
+			if tc.path != "" {
+				require.Contains(t, data[tc.path], tc.old)
+				data[tc.path] = strings.Replace(data[tc.path], tc.old, tc.replacement, 1)
+			}
+			lookup := func(_ context.Context, path string, out any) error {
+				require.Contains(t, data, path)
+				return json.Unmarshal([]byte(data[path]), out)
+			}
+			var recorded []apiStatus
+			publish := func(_ context.Context, route string, status apiStatus) error {
+				require.Equal(t, policyRepo+"/statuses/"+merge, route)
+				require.Equal(t, apiGateContext, status.Context)
+				recorded = append(recorded, status)
+				return nil
+			}
+			err := reconcileAPIStatus(t.Context(), PolicyConfig{Repository: "owner/project", BaseSHA: base, Run: 123, Attempt: 2}, lookup, publish)
+			if tc.state == "" {
+				require.Error(t, err)
+				require.Empty(t, recorded)
+			} else {
+				require.NoError(t, err)
+				require.Len(t, recorded, 1)
+				require.Equal(t, tc.state, recorded[0].State)
 			}
 		})
 	}

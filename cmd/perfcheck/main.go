@@ -29,7 +29,7 @@ func runFlags(flags *flag.FlagSet, cfg *perfcheck.RunConfig) {
 
 func run(ctx context.Context, args []string) (int, error) {
 	if len(args) == 0 {
-		return invalidUsage, errors.New("usage: perfcheck run|measure|diagnose|verify-policy [flags]")
+		return invalidUsage, errors.New("usage: perfcheck run|measure|diagnose|verify-policy|reconcile-api-status [flags]")
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	switch args[0] {
@@ -53,13 +53,15 @@ func run(ctx context.Context, args []string) (int, error) {
 		}
 		return wrapOutcome(perfcheck.Diagnose(ctx, cfg))
 	case "verify-policy":
-		return verifyPolicy(ctx, flags, args[1:])
+		return apiPolicy(ctx, flags, args[1:], perfcheck.VerifyPolicy)
+	case "reconcile-api-status":
+		return apiPolicy(ctx, flags, args[1:], perfcheck.ReconcileAPIStatus)
 	default:
 		return invalidUsage, fmt.Errorf("unknown command %q", args[0])
 	}
 }
 
-func verifyPolicy(ctx context.Context, flags *flag.FlagSet, args []string) (int, error) {
+func apiPolicy(ctx context.Context, flags *flag.FlagSet, args []string, execute func(context.Context, perfcheck.PolicyConfig) error) (int, error) {
 	var cfg perfcheck.PolicyConfig
 	flags.StringVar(&cfg.Repository, "repository", "", "GitHub owner/repository")
 	flags.StringVar(&cfg.BaseSHA, "policy-sha", "", "approved main revision defining the measurement policy")
@@ -68,7 +70,7 @@ func verifyPolicy(ctx context.Context, flags *flag.FlagSet, args []string) (int,
 	if err := flags.Parse(args); err != nil {
 		return invalidUsage, fmt.Errorf("parse flags: %w", err)
 	}
-	if err := perfcheck.VerifyPolicy(ctx, cfg); err != nil {
+	if err := execute(ctx, cfg); err != nil {
 		return wrapOutcome(invalidUsage, err)
 	}
 	return 0, nil

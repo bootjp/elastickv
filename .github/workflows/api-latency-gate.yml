@@ -11,25 +11,15 @@ permissions:
 
 jobs:
   compare:
-    name: ${{ matrix.check }}
+    name: API latency (3-node) measurement
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - profile: api
-            check: API latency (3-node)
-            artifact: api-latency-gate
-          - profile: grpc
-            check: gRPC latency (3-node)
-            artifact: grpc-latency-gate
     env:
       BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
       CANDIDATE: ${{ github.sha }}
       PR_HEAD: ${{ github.event.pull_request.head.sha }}
       QUEUE_HEAD: ${{ github.event.merge_group.head_sha }}
-      PROFILE: ${{ matrix.profile }}
+      PROFILE: api
       GOPROXY: https://golang.flatt.tech
       GOTOOLCHAIN: local
     steps:
@@ -67,7 +57,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: ${{ always() && !cancelled() }}
         with:
-          name: ${{ matrix.artifact }}-${{ github.sha }}-${{ github.run_attempt }}
+          name: api-latency-gate-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/perf-evidence/
           if-no-files-found: error
           retention-days: 30
