@@ -79,6 +79,7 @@ var layerRules = []layerRule{
 	{Dir: "internal/memwatch", Deny: []string{anyModulePackage}, Why: "utility leaf"},
 	{Dir: "internal/txnrecord", Deny: []string{anyModulePackage}, Why: "transaction record parsing is shared by the FSM, storage GC and offline backup readers"},
 	{Dir: "internal/rawtrace", Deny: []string{anyModulePackage}, Why: "diagnostic fingerprinting is a standard-library-only leaf shared across layers"},
+	{Dir: "internal/perfcheck", Deny: []string{anyModulePackage}, Why: "CI benchmarks exercise the server through its public protocols and process interface"},
 	{Dir: "internal/encryption/kek", Deny: []string{anyModulePackage}, Why: "KEK providers are leaves"},
 	{Dir: "internal/encryption/fsmwire", Deny: []string{anyModulePackage}, Why: "wire codec leaf"},
 	{Dir: "internal/raftbootstrap", Deny: []string{anyModulePackage}, Why: "bootstrap protocol types are shared leaves"},
@@ -234,6 +235,7 @@ var coverageExempt = []string{".", "cmd", "third_party"}
 
 // restrictedPackages may only be imported at the binary wiring edge.
 var restrictedPackages = []restrictedPackage{
+	{Pkg: "internal/perfcheck", AllowedFrom: []string{"cmd/perfcheck"}, Why: "CI benchmark orchestration belongs to the performance command"},
 	{
 		Pkg:         "internal/raftengine/etcd",
 		AllowedFrom: []string{"internal/server", "cmd", "internal/raftengine", "internal/snapshotoffload", "internal/encryptionwiring", "internal/clusterbootstrap"},

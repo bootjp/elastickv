@@ -1,0 +1,65 @@
+name: gRPC latency diagnosis
+
+on:
+  schedule:
+    - cron: '45 2 * * *'
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Known reference SHA on main's first-parent history
+        type: string
+        required: false
+      candidate:
+        description: Suspected SHA on main's first-parent history (defaults to main)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: grpc-latency-diagnosis
+
+jobs:
+  diagnose:
+    name: Diagnose gRPC regression on main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 210
+    env:
+      BASE: ${{ inputs.baseline }}
+      CANDIDATE: ${{ inputs.candidate }}
+      GOPROXY: https://golang.flatt.tech
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Measure and localize a confirmed regression
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          main=$(git rev-parse HEAD)
+          tip=${CANDIDATE:-$main}
+          [[ "$tip" =~ ^[0-9a-f]{40}$ ]]
+          base=${BASE:-$(git rev-parse "$tip~8")}
+          go test ./internal/perfcheck/... ./cmd/perfcheck
+          CGO_ENABLED=0 go build -mod=readonly -o "$RUNNER_TEMP/perfcheck" ./cmd/perfcheck
+          "$RUNNER_TEMP/perfcheck" diagnose \
+            --base-sha "$base" --candidate-sha "$tip" --seconds 48 \
+            --scratch "$RUNNER_TEMP/grpc-build" --output "$RUNNER_TEMP/grpc-evidence" \
+            --history . --main-sha "$main" --repository "$GITHUB_REPOSITORY"
+      - uses: actions/upload-artifact@v7
+        if: ${{ always() && !cancelled() }}
+        with:
+          name: grpc-latency-diagnosis-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/grpc-evidence/
+          if-no-files-found: error
+          retention-days: 30
