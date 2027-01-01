@@ -121,14 +121,7 @@ func TestWALV2QuorumWriteReplica(t *testing.T) {
 	mux.HandleFunc("POST /replay-next", func(w http.ResponseWriter, r *http.Request) {
 		wire.replay.Store(true)
 	})
-	mux.HandleFunc("POST /delay", func(w http.ResponseWriter, r *http.Request) {
-		ms, err := strconv.ParseInt(r.URL.Query().Get("ms"), 10, 64)
-		if err != nil || ms < 0 || ms > 5000 {
-			http.Error(w, "invalid delay", http.StatusBadRequest)
-			return
-		}
-		wire.delay.Store(ms)
-	})
+	wire.registerAppendControl(mux)
 	mux.HandleFunc("POST /receipt", wire.receive(local.Peer.NodeID))
 	control := &http.Server{Addr: local.Control, Handler: mux, ReadHeaderTimeout: time.Second}
 	require.NoError(t, control.ListenAndServe())
@@ -139,6 +132,7 @@ type quorumLabWire struct {
 	members            map[uint64]quorumLabReplica
 	incoming           chan quorumWriteReceipt
 	delay              atomic.Int64
+	hold               atomic.Pointer[quorumLabWALHold]
 	stalled            atomic.Uint64
 	enabled, replay    atomic.Bool
 	replaysDuringStall atomic.Uint64
@@ -181,17 +175,57 @@ func newQuorumLabWire(privateKey ed25519.PrivateKey, members map[uint64]quorumLa
 	return wire
 }
 
+// A hold has no timer so the parent can verify the acknowledgement and the
+// durable boundary before letting the disk worker proceed.
+type quorumLabWALHold struct {
+	release chan struct{}
+}
+
+func (wire *quorumLabWire) registerAppendControl(mux *http.ServeMux) {
+	mux.HandleFunc("POST /delay", func(w http.ResponseWriter, r *http.Request) {
+		ms, err := strconv.ParseInt(r.URL.Query().Get("ms"), 10, 64)
+		if err != nil || ms < 0 || ms > 5000 {
+			http.Error(w, "invalid delay", http.StatusBadRequest)
+			return
+		}
+		wire.delay.Store(ms)
+	})
+	mux.HandleFunc("POST /hold-append", func(w http.ResponseWriter, r *http.Request) {
+		if !wire.hold.CompareAndSwap(nil, &quorumLabWALHold{release: make(chan struct{})}) {
+			http.Error(w, "WAL append hold already armed", http.StatusConflict)
+		}
+	})
+	mux.HandleFunc("POST /release-append", func(w http.ResponseWriter, r *http.Request) {
+		hold := wire.hold.Swap(nil)
+		if hold == nil {
+			http.Error(w, "no WAL append hold", http.StatusConflict)
+			return
+		}
+		close(hold.release)
+	})
+}
+
 func (wire *quorumLabWire) beforeAppend(entries []*raftpb.Entry) {
 	for _, entry := range entries {
 		if _, _, ok := decodeProposalEnvelope(entry.GetData()); !ok {
 			continue
 		}
-		if pause := wire.delay.Swap(0); pause > 0 {
-			wire.stalled.Store(entry.GetIndex())
-			time.Sleep(time.Duration(pause) * time.Millisecond)
-			wire.stalled.Store(0)
-		}
+		wire.pauseAppend(entry.GetIndex())
 		return
+	}
+}
+
+func (wire *quorumLabWire) pauseAppend(index uint64) {
+	if hold := wire.hold.Load(); hold != nil {
+		wire.stalled.Store(index)
+		<-hold.release
+		wire.stalled.Store(0)
+		return
+	}
+	if pause := wire.delay.Swap(0); pause > 0 {
+		wire.stalled.Store(index)
+		time.Sleep(time.Duration(pause) * time.Millisecond)
+		wire.stalled.Store(0)
 	}
 }
 
@@ -413,6 +447,18 @@ func (l *quorumLab) journal(i int) mvccWALRecoveryReceipt {
 	return out
 }
 
+func (l *quorumLab) requireHeldAppend(node int, index uint64) {
+	l.t.Helper()
+	require.Eventually(l.t, func() bool {
+		current, err := l.status(node)
+		return err == nil && current.Stalled == index
+	}, 3*time.Second, 25*time.Millisecond, "node %d must hold the acknowledged entry", node+1)
+	require.Less(l.t, l.requireStatus(node).AppliedIndex, index)
+	require.Less(l.t, l.journal(node).Boundary.Last, index)
+}
+
+const quorumLabEarlyReplyTimeout = 8 * time.Second
+
 func TestMVCCWALV2QuorumWrite(t *testing.T) {
 	if !mvccWALV2Supported() {
 		t.Skip("requires native WAL observer overlay")
@@ -461,15 +507,16 @@ func TestMVCCWALV2QuorumWrite(t *testing.T) {
 	lab.waitApply(fallback.GetCommitIndex())
 
 	key := []byte("lab-crash")
-	require.NoError(t, lab.admin(leader, http.MethodPost, "/delay?ms=3000", nil))
+	require.NoError(t, lab.admin(leader, http.MethodPost, "/hold-append", nil))
 	oldTerm := lab.requireStatus(leader).Term
 	start = time.Now()
-	reply, err := tx.Put(ctx, &pb.PutRequest{Key: key, Value: []byte("survives")})
+	writeCtx, stopWrite := context.WithTimeout(ctx, quorumLabEarlyReplyTimeout)
+	defer stopWrite()
+	reply, err := tx.Put(writeCtx, &pb.PutRequest{Key: key, Value: []byte("survives")})
 	require.NoError(t, err)
 	require.True(t, reply.GetSuccess())
 	ack, ackLatency := reply.GetCommitIndex(), time.Since(start)
-	require.Less(t, lab.journal(leader).Boundary.Last, ack)
-	require.Less(t, lab.requireStatus(leader).AppliedIndex, ack)
+	lab.requireHeldAppend(leader, ack)
 	// A post-ack Get must wait for the leader's real MVCC apply.
 	readCtx, stopRead := context.WithTimeout(ctx, 120*time.Millisecond)
 	_, err = tx.Get(readCtx, &pb.GetRequest{Key: key})
@@ -529,26 +576,23 @@ func checkQuorumWriteTrial(t *testing.T, lab *quorumLab, leader int, ctx context
 		require.NoError(t, err)
 		lab.waitApply(seed.GetCommitIndex())
 	}
-	require.NoError(t, lab.admin(leader, http.MethodPost, fmt.Sprintf("/delay?ms=%d", delayMS), nil))
+	expectEarly := fast && delayMS != 0
+	if expectEarly {
+		require.NoError(t, lab.admin(leader, http.MethodPost, "/hold-append", nil))
+	} else {
+		require.NoError(t, lab.admin(leader, http.MethodPost, fmt.Sprintf("/delay?ms=%d", delayMS), nil))
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, quorumLabEarlyReplyTimeout)
+	defer cancel()
 	start := time.Now()
-	result, err := invokeQuorumLabWrite(ctx, tx, raw, method, key)
+	result, err := invokeQuorumLabWrite(writeCtx, tx, raw, method, key)
 	elapsed := time.Since(start)
 	require.NoError(t, err)
 	require.True(t, result.GetSuccess())
 	index := result.GetCommitIndex()
 	local := lab.journal(leader).Boundary.Last
-	t.Logf("method=%s fast=%t delay_ms=%d elapsed=%v index=%d leader_wal=%d", method, fast, delayMS, elapsed, index, local)
-	if fast && delayMS != 0 {
-		require.Less(t, local, index)
-		require.Less(t, lab.requireStatus(leader).AppliedIndex, index)
-		for peer := range lab.children {
-			if peer != leader {
-				require.GreaterOrEqual(t, lab.journal(peer).Boundary.Commit, index)
-			}
-		}
-	} else if !fast {
-		require.GreaterOrEqual(t, local, index)
-	}
+	t.Logf("method=%s fast=%t wal_held=%t elapsed=%v index=%d leader_wal=%d", method, fast, expectEarly, elapsed, index, local)
+	lab.verifyWriteCompletion(leader, index, local, fast, expectEarly)
 	lab.waitApply(index)
 	actual, err := raw.RawGet(ctx, &pb.RawGetRequest{Key: key})
 	require.NoError(t, err)
@@ -557,6 +601,21 @@ func checkQuorumWriteTrial(t *testing.T, lab *quorumLab, leader int, ctx context
 	} else {
 		require.True(t, actual.GetExists())
 		require.Equal(t, "after", string(actual.GetValue()))
+	}
+}
+
+func (l *quorumLab) verifyWriteCompletion(leader int, index, local uint64, fast, expectEarly bool) {
+	l.t.Helper()
+	if expectEarly {
+		l.requireHeldAppend(leader, index)
+		for peer := range l.children {
+			if peer != leader {
+				require.GreaterOrEqual(l.t, l.journal(peer).Boundary.Commit, index)
+			}
+		}
+		require.NoError(l.t, l.admin(leader, http.MethodPost, "/release-append", nil))
+	} else if !fast {
+		require.GreaterOrEqual(l.t, local, index)
 	}
 }
 

@@ -191,11 +191,13 @@ result with the published result. Reads in this mode use the applied
 ReadIndex path and honor the greatest position acknowledged to a writer.
 Other results continue through the ordinary proposal completion path.
 
-The test delays the leader WAL append while the followers proceed. Its control
-suppresses follower results and otherwise uses the same engine and read path.
+The test holds the leader WAL append until it observes the early reply and
+checks both durability boundaries. The crash case keeps the append held until
+the leader process is killed. The normal completion control suppresses follower
+results and uses the same engine and read path.
 It verifies RPC results and KV state. It checks fallback when one follower
 replays its result and the other sends none, then with a stopped follower.
 It kills the leader after an RPC has succeeded
 while its WAL still precedes the target. It reads that value following an
-election and after restarting all three processes. The timings characterize
-the injected stall at low concurrency.
+election and after restarting all three processes. Recorded timings describe
+the isolated fault scenarios at low concurrency.
