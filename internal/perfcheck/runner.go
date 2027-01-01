@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -21,6 +22,7 @@ const (
 	serverUID      = 65534
 	capabilityFlag = "--cap-add"
 	envFlag        = "--env"
+	mountFlag      = "--mount"
 )
 
 // RunConfig denotes the two already checked out revisions for a CI check.
@@ -190,7 +192,7 @@ func newRunner(ctx context.Context, cfg RunConfig, p profile) (runner, error) {
 		return r, fmt.Errorf("identify runner executable: %w", err)
 	}
 	r.driver = filepath.Join(r.binaries, "perfcheck")
-	if err := copyExecutable(driver, r.driver); err != nil {
+	if err := r.prepareDriver(ctx, driver); err != nil {
 		return r, err
 	}
 	if p.name == GRPC {
@@ -204,6 +206,17 @@ func newRunner(ctx context.Context, cfg RunConfig, p profile) (runner, error) {
 		}
 	}
 	return r, nil
+}
+
+func (r runner) prepareDriver(ctx context.Context, self string) error {
+	if runtime.GOOS == "linux" || r.profile.name == Legacy {
+		return copyExecutable(self, r.driver)
+	}
+	sha, err := command(ctx, r.cfg.Harness, "git", "rev-parse", "HEAD")
+	if err != nil {
+		return err
+	}
+	return r.build(ctx, r.cfg.Harness, sha, r.driver, "./cmd/perfcheck")
 }
 
 func (r runner) build(ctx context.Context, repo, sha, binary, pkg string) error {
@@ -226,12 +239,12 @@ func buildEnv(profileName string) []string {
 	var env []string
 	for _, item := range os.Environ() {
 		if !strings.HasPrefix(item, "GH_TOKEN=") && !strings.HasPrefix(item, "GITHUB_TOKEN=") &&
-			(profileName == Legacy || !strings.HasPrefix(item, "CGO_ENABLED=")) {
+			(profileName == Legacy || (!strings.HasPrefix(item, "CGO_ENABLED=") && !strings.HasPrefix(item, "GOOS="))) {
 			env = append(env, item)
 		}
 	}
 	if profileName != Legacy {
-		env = append(env, "CGO_ENABLED=0")
+		env = append(env, "CGO_ENABLED=0", "GOOS=linux")
 	}
 	return env
 }
@@ -350,8 +363,8 @@ func (r runner) compare(ctx context.Context, base, head string, confirmation boo
 		capabilityFlag, "SETUID", capabilityFlag, "SETGID", "--security-opt", "no-new-privileges",
 		envFlag, "TMPDIR=/scratch", "--volume", "/scratch",
 		envFlag, "GITHUB_RUN_ID", envFlag, "GITHUB_RUN_ATTEMPT", envFlag, "GITHUB_WORKFLOW_SHA",
-		"--mount", "type=bind,src=" + r.binaries + ",dst=/binaries,readonly",
-		"--mount", "type=bind,src=" + r.cfg.Output + ",dst=/evidence",
+		mountFlag, "type=bind,src=" + r.binaries + ",dst=/binaries,readonly",
+		mountFlag, "type=bind,src=" + r.cfg.Output + ",dst=/evidence",
 		containerImage, "/binaries/perfcheck", "measure",
 		"--profile", r.profile.name, "--server-uid", fmt.Sprint(serverUID),
 		"--baseline", "/binaries/" + filepath.Base(r.server(base)), "--candidate", "/binaries/" + filepath.Base(r.server(head)),

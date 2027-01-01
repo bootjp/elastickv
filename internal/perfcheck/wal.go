@@ -3,6 +3,7 @@ package perfcheck
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math/big"
@@ -25,6 +26,8 @@ const (
 	walRounds        = 5
 	walHits          = 4
 	walBench         = "^Benchmark(AsyncWALPublishVerifiedRead|MVCCWALResumePair|MVCCWALUncommitted42MiB|MVCCWALMultiSegmentResume)$"
+	walPackage       = "internal/raftengine/etcd"
+	blockedSaveTest  = "TestAsyncWALReadDuringBlockedSave"
 	nsPerOp          = "ns/op"
 	readback         = "ms/readback"
 )
@@ -178,56 +181,130 @@ func runWAL(ctx context.Context, cfg RunConfig) (int, error) {
 	if err := mkdir(cfg.Output); err != nil {
 		return failedExit, err
 	}
+	return compareWAL(ctx, cfg, paths)
+}
+
+func compareWAL(ctx context.Context, cfg RunConfig, paths map[string]string) (int, error) {
 	versions := map[string]string{"go": toolchain(ctx), baseline: cfg.BaseSHA, candidate: cfg.HeadSHA}
 	if err := writeJSON(filepath.Join(cfg.Output, "versions.json"), versions); err != nil {
 		return failedExit, err
 	}
-	binaries, err := buildWALTests(ctx, cfg, paths)
+	binaries, fixture, err := buildWALTests(ctx, cfg, paths)
 	if err != nil {
 		return failedExit, err
 	}
-	if err := blockedSave(ctx, cfg.Output, paths[candidate], binaries[candidate]); err != nil {
+	manifest := map[string]any{"baseline_sha": cfg.BaseSHA, "candidate_sha": cfg.HeadSHA,
+		"run_id": os.Getenv("GITHUB_RUN_ID"), "run_attempt": os.Getenv("GITHUB_RUN_ATTEMPT"),
+		"workflow_sha": os.Getenv("GITHUB_WORKFLOW_SHA"), "fixture_sha256": fixture}
+	for side, binary := range binaries {
+		sha, err := digest(binary)
+		if err != nil {
+			return failedExit, err
+		}
+		manifest[side+"_binary_sha256"] = sha
+	}
+	if err := writeJSON(filepath.Join(cfg.Output, "run.json"), manifest); err != nil {
 		return failedExit, err
 	}
-	return sampleWAL(ctx, cfg, paths, binaries)
+	return checkWAL(ctx, cfg, binaries, walContainer)
 }
 
-func buildWALTests(ctx context.Context, cfg RunConfig, paths map[string]string) (map[string]string, error) {
+// walOverlay presents the baseline's in-package test sources and shared test
+// helpers to the candidate compiler. New candidate test files are hidden.
+func walOverlay(base, head string) (map[string]string, string, error) {
+	replace := make(map[string]string)
+	hash := sha256.New()
+	for _, dir := range []string{walPackage, "internal/testutil"} {
+		selectFile := func(name string) bool {
+			if dir == walPackage {
+				return strings.HasSuffix(name, "_test.go")
+			}
+			return strings.HasSuffix(name, ".go")
+		}
+		headEntries, err := os.ReadDir(filepath.Join(head, dir))
+		if err != nil {
+			return nil, "", fmt.Errorf("list candidate WAL test sources: %w", err)
+		}
+		for _, entry := range headEntries {
+			if selectFile(entry.Name()) {
+				replace[filepath.Join(head, dir, entry.Name())] = ""
+			}
+		}
+		baseEntries, err := os.ReadDir(filepath.Join(base, dir))
+		if err != nil {
+			return nil, "", fmt.Errorf("list baseline WAL test sources: %w", err)
+		}
+		for _, entry := range baseEntries {
+			if !selectFile(entry.Name()) {
+				continue
+			}
+			path := filepath.Join(dir, entry.Name())
+			source := filepath.Join(base, path)
+			sum, err := digest(source)
+			if err != nil {
+				return nil, "", err
+			}
+			fmt.Fprintf(hash, "%s\x00%s\n", path, sum)
+			replace[filepath.Join(head, path)] = source
+		}
+	}
+	return replace, fmt.Sprintf("%x", hash.Sum(nil)), nil
+}
+
+func buildWALTests(ctx context.Context, cfg RunConfig, paths map[string]string) (map[string]string, string, error) {
+	replace, fixture, err := walOverlay(paths[baseline], paths[candidate])
+	if err != nil {
+		return nil, "", err
+	}
+	overlay := filepath.Join(cfg.Scratch, "wal-overlay.json")
+	if err := writeJSON(overlay, struct{ Replace map[string]string }{replace}); err != nil {
+		return nil, "", err
+	}
+	plain := filepath.Join(cfg.Scratch, "wal-baseline-overlay.json")
+	if err := writeJSON(plain, struct{}{}); err != nil {
+		return nil, "", err
+	}
+	overlays := map[string]string{baseline: plain, candidate: overlay}
 	binaries := make(map[string]string)
 	for _, side := range []string{baseline, candidate} {
 		path := filepath.Join(cfg.Scratch, side+".test")
-		if err := walCommand(ctx, paths[side], filepath.Join(cfg.Output, side+"-build.log"), "go",
-			"test", "-c", "-o", path, "./internal/raftengine/etcd"); err != nil {
-			return nil, err
+		cmd := exec.CommandContext(ctx, "go", "test", "-c", "-mod=readonly", "-o", path, "-overlay", overlays[side], "./"+walPackage)
+		cmd.Dir, cmd.Env = paths[side], buildEnv(WAL)
+		if err := logCommand(cmd, filepath.Join(cfg.Output, side+"-build.log")); err != nil {
+			return nil, "", err
 		}
 		binaries[side] = path
 	}
-	return binaries, nil
+	return binaries, fixture, nil
 }
 
-func blockedSave(ctx context.Context, out, repo, binary string) error {
-	path := filepath.Join(out, "blocked-save.txt")
-	if err := walCommand(ctx, filepath.Join(repo, "internal/raftengine/etcd"), path, binary,
-		"-test.v", "-test.run=^TestAsyncWALReadDuringBlockedSave$", "-test.timeout=60s"); err != nil {
+type walExecutor func(ctx context.Context, log, binary string, args ...string) error
+
+func blockedSave(ctx context.Context, path, binary string, execute walExecutor) error {
+	if err := execute(ctx, path, binary, "-test.v", "-test.run=^"+blockedSaveTest+"$", "-test.timeout=60s"); err != nil {
 		return err
 	}
 	output, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("read blocked-save result: %w", err)
 	}
-	if !bytes.Contains(output, []byte("--- PASS: TestAsyncWALReadDuringBlockedSave ")) {
-		return errors.New("missing blocked-save read test")
+	for line := range bytes.Lines(output) {
+		if bytes.HasPrefix(line, []byte("--- PASS: "+blockedSaveTest+" (")) {
+			return nil
+		}
 	}
-	return nil
+	return errors.New("missing blocked-save read test")
 }
 
-func sampleWAL(ctx context.Context, cfg RunConfig, paths, binaries map[string]string) (int, error) {
+func checkWAL(ctx context.Context, cfg RunConfig, binaries map[string]string, execute walExecutor) (int, error) {
+	if err := blockedSave(ctx, filepath.Join(cfg.Output, "blocked-save.txt"), binaries[candidate], execute); err != nil {
+		return failedExit, err
+	}
 	runs := make(map[string][]benchRun)
 	for i := range walRounds {
 		for _, side := range trialOrder(i) {
 			path := filepath.Join(cfg.Output, fmt.Sprintf("%s-%d.txt", side, i))
-			if err := walCommand(ctx, filepath.Join(paths[side], "internal/raftengine/etcd"), path,
-				binaries[side], "-test.run=^$", "-test.bench="+walBench, "-test.benchmem", "-test.benchtime=1s"); err != nil {
+			if err := execute(ctx, path, binaries[side], "-test.run=^$", "-test.bench="+walBench, "-test.benchmem", "-test.benchtime=1s"); err != nil {
 				return failedExit, err
 			}
 			data, err := os.ReadFile(path)
@@ -250,9 +327,10 @@ func sampleWAL(ctx context.Context, cfg RunConfig, paths, binaries map[string]st
 	return publish(report, failed)
 }
 
-func walCommand(ctx context.Context, dir, path, name string, args ...string) error {
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GOMAXPROCS=2")
-	return logCommand(cmd, path)
+func walContainer(ctx context.Context, log, binary string, args ...string) error {
+	command := []string{"run", "--rm", "--network", "none", "--read-only", "--pids-limit", "512",
+		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+		"--env", "GOMAXPROCS=2", "--env", "TMPDIR=/scratch", "--volume", "/scratch",
+		mountFlag, "type=bind,src=" + binary + ",dst=/wal.test,readonly", containerImage, "/wal.test"}
+	return logged(ctx, "", log, "docker", append(command, args...)...)
 }

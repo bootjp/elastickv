@@ -29,7 +29,7 @@ func runFlags(flags *flag.FlagSet, cfg *perfcheck.RunConfig) {
 
 func run(ctx context.Context, args []string) (int, error) {
 	if len(args) == 0 {
-		return invalidUsage, errors.New("usage: perfcheck run|measure|diagnose [flags]")
+		return invalidUsage, errors.New("usage: perfcheck run|measure|diagnose|verify-policy [flags]")
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	switch args[0] {
@@ -52,9 +52,26 @@ func run(ctx context.Context, args []string) (int, error) {
 			return invalidUsage, fmt.Errorf("parse flags: %w", err)
 		}
 		return wrapOutcome(perfcheck.Diagnose(ctx, cfg))
+	case "verify-policy":
+		return verifyPolicy(ctx, flags, args[1:])
 	default:
 		return invalidUsage, fmt.Errorf("unknown command %q", args[0])
 	}
+}
+
+func verifyPolicy(ctx context.Context, flags *flag.FlagSet, args []string) (int, error) {
+	var cfg perfcheck.PolicyConfig
+	flags.StringVar(&cfg.Repository, "repository", "", "GitHub owner/repository")
+	flags.StringVar(&cfg.BaseSHA, "policy-sha", "", "approved main revision defining the measurement policy")
+	flags.Int64Var(&cfg.Run, "run-id", 0, "completed pull request Actions run")
+	flags.IntVar(&cfg.Attempt, "attempt", 0, "completed Actions run attempt")
+	if err := flags.Parse(args); err != nil {
+		return invalidUsage, fmt.Errorf("parse flags: %w", err)
+	}
+	if err := perfcheck.VerifyPolicy(ctx, cfg); err != nil {
+		return wrapOutcome(invalidUsage, err)
+	}
+	return 0, nil
 }
 
 func measure(ctx context.Context, flags *flag.FlagSet, args []string) (int, error) {

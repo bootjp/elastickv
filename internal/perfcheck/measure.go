@@ -425,11 +425,11 @@ func (c *cluster) stableTerm(name string, lead, follow int) error {
 }
 
 func (c *cluster) measureClusterPhase(ctx context.Context, p profile, probe, name string, lead, follow int) (streams, error) {
-	if p.name == API {
-		return adapterPhase(ctx, p, c, name, lead, follow)
-	}
 	if err := c.checkLeader(ctx, name+"-before", lead); err != nil {
 		return nil, err
+	}
+	if p.name == API {
+		return adapterPhase(ctx, p, c, name, lead, follow)
 	}
 	path, err := c.probe(ctx, probe, "measure", name, lead, "", []string{
 		"-follower", address(c.ports[follow].Raft), "-phase", name,
@@ -487,7 +487,11 @@ func (c *cluster) recoverNode(ctx context.Context, p profile, probe string, lead
 	if p.name == GRPC {
 		err = c.verifyProbe(ctx, p, probe, degraded, "grpc-restart-verification", spare)
 	} else {
-		err = verifyAdapterWrite(ctx, p, c, degraded, leader, spare)
+		for _, role := range roles {
+			if err := verifyAdapterWrites(ctx, c.ports[spare].Dynamo, degraded+":"+role, p.count); err != nil {
+				return err
+			}
+		}
 	}
 	if err != nil {
 		return err

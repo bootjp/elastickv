@@ -3,6 +3,7 @@ package perfcheck
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -17,6 +18,21 @@ func TestFirstParentWindowRequiresOrderedBounds(t *testing.T) {
 		_, err := firstParentWindow(line, edge[0], edge[1])
 		require.Error(t, err)
 	}
+}
+
+func TestDiagnosisCannotSucceedWithoutItsRecord(t *testing.T) {
+	root := t.TempDir()
+	result := diagnosis{Status: "NO_REGRESSION"}
+	exit, err := publishDiagnosis(root, result, 0, nil)
+	require.Error(t, err)
+	require.Equal(t, failedExit, exit)
+	path := filepath.Join(root, "diagnosis.json")
+	exit, err = publishDiagnosis(path, result, 0, nil)
+	require.NoError(t, err)
+	require.Zero(t, exit)
+	var stored diagnosis
+	require.NoError(t, readJSON(path, &stored))
+	require.Equal(t, result, stored)
 }
 
 func testPR(n int, merge, branch string) pullRequest {

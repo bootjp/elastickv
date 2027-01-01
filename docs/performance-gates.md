@@ -24,9 +24,11 @@ the same limits. GitHub-hosted jobs give each comparison its own runner.
 
 A healthy phase and a phase with one follower stopped each offer 25 requests
 per second for each API and endpoint role. Each stream must complete 300
-requests, with no client retries. The driver then restarts the stopped voter
-on its original disk, checks apply progress and reads back a write from the
-degraded phase. This is a quorum-degraded workload. Leader-loss and partition
+requests, with no client retries. The driver checks that the leader and Raft
+terms are stable across each phase. After timing, it reads back every successful
+`PutItem`. The driver then restarts the stopped voter on its original disk,
+checks apply progress and reads back both degraded write streams through it.
+This is a quorum-degraded workload. Leader-loss and partition
 coverage remain in the hosted Jepsen suites.
 
 The API comparison measures request time and time from the scheduled arrival,
@@ -40,6 +42,11 @@ The API profile uses the default three-node server layout. The separate
 retained WAL job exercises the provisioned journal readback path implicated
 in #1802, which the default API fixture does not activate. It checks
 `ms/readback`, total time and allocation metrics on matched segment counts.
+The WAL job compiles both servers' test binaries with the baseline's
+in-package test files and shared test helpers. Candidate production sources
+still build from the candidate checkout. The test binaries run in separate
+network-disabled containers with disk-backed temporary storage. The artifact
+records the hashes of the fixture sources and both binaries.
 
 ## Inspect a result
 
@@ -68,18 +75,24 @@ in #1802, which the default API fixture does not activate. It checks
    regressions. Compare elapsed time and request errors with the existing
    Jepsen jobs. Keep scheduled Jepsen as extended correctness and
    fault coverage.
-2. Keep the current required checks. Once approved, add
-   `API latency (3-node)` and `Retained WAL performance` to protection for
-   `main` with GitHub Actions as their expected source. Enable strict
-   status checks so the branch is up to date with `main` before merging.
-   If a merge queue is enabled later, verify both checks on a queue entry
-   before enforcing them there.
-3. Confirm that failed, canceled and missing jobs prevent merging, and
+2. Run `Verify performance run provenance` from the default branch. It
+   compares the workflow source in the current test merge with the approved
+   base, verifies both merge parents, and requires a successful measurement
+   step and a fresh artifact from the exact Actions attempt. It rejects
+   bootstrap runs whose base has no Go harness. It executes only default-branch
+   code and reads API metadata. It records its decision on the verification
+   run without publishing a status on the PR head.
+3. Before enforcing these checks, bind the verification result to the PR SHA
+   through a protected policy or dedicated status publisher. GitHub Actions
+   app binding alone authenticates the publisher. Require branches to be up to
+   date when enabling the policy. If a merge queue is enabled later, verify
+   its checks on a queue entry before enforcing them there.
+4. Confirm that failed, canceled, skipped and missing jobs prevent merging, and
    check that a new PR SHA requires a new result. A check run can be
    attached to the PR head even when its artifact records the synthetic
    merge commit. Compare the check run's PR association and the two
    recorded merge parents.
-4. Review changes to the check names, workflow definitions, driver and WAL
+5. Review changes to the check names, workflow definitions, driver and WAL
    fixtures as changes to merge policy. The expected GitHub App identifies
    the publisher, while workflow and fixture changes remain controlled by
    repository review. The API job reads the driver from the base checkout

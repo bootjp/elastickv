@@ -67,7 +67,7 @@ func firstParentWindow(line []string, base, head string) ([]string, error) {
 	return out, nil
 }
 
-func mainPR(p pullRequest) bool { return p.Base.Ref == "main" && p.Merged != "" }
+func mainPR(p pullRequest) bool { return p.Base.Ref == mainBranch && p.Merged != "" }
 
 func exactMatches(sha string, prs []pullRequest) []pullRequest {
 	var exact []pullRequest
@@ -272,7 +272,14 @@ func Diagnose(ctx context.Context, cfg DiagnosisConfig) (int, error) {
 	if err != nil {
 		d.Status, d.Error = unknown, err.Error()
 	}
-	return exit, join(err, writeJSON(path, d))
+	return publishDiagnosis(path, d, exit, err)
+}
+
+func publishDiagnosis(path string, d diagnosis, exit int, err error) (int, error) {
+	if writeErr := writeJSON(path, d); writeErr != nil {
+		return failedExit, join(err, writeErr)
+	}
+	return exit, err
 }
 
 func diagnoseHistory(ctx context.Context, cfg DiagnosisConfig, r runner, commits []string, result *diagnosis) (int, error) {

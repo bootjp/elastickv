@@ -54,7 +54,7 @@ jobs:
           CGO_ENABLED=0 go build -mod=readonly -o "$RUNNER_TEMP/perfcheck" ./cmd/perfcheck
           "$RUNNER_TEMP/perfcheck" diagnose \
             --base-sha "$base" --candidate-sha "$tip" --seconds 48 \
-            --scratch "$RUNNER_TEMP/grpc-build" --evidence "$RUNNER_TEMP/grpc-evidence" \
+            --scratch "$RUNNER_TEMP/grpc-build" --output "$RUNNER_TEMP/grpc-evidence" \
             --history . --main-sha "$main" --repository "$GITHUB_REPOSITORY"
       - uses: actions/upload-artifact@v7
         if: ${{ always() && !cancelled() }}

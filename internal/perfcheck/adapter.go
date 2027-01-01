@@ -146,26 +146,30 @@ func adapterPhase(ctx context.Context, p profile, c *cluster, name string, leade
 	if err := p.validatePhase(result); err != nil {
 		return nil, err
 	}
-	after, err := c.ready(ctx, name, nil)
-	if err != nil {
+	if err := c.checkLeader(ctx, name, leaderNode); err != nil {
 		return nil, err
 	}
-	if after != leaderNode {
-		return nil, fmt.Errorf("%s: leader changed during the timed phase", name)
+	if err := c.stableTerm(name, leaderNode, followerNode); err != nil {
+		return nil, err
 	}
 	for role, node := range map[string]int{leader: leaderNode, follower: followerNode} {
-		if err := verifyAdapterWrite(ctx, p, c, name, role, node); err != nil {
+		if err := verifyAdapterWrites(ctx, c.ports[node].Dynamo, name+":"+role, p.count); err != nil {
 			return nil, err
 		}
 	}
 	return result, nil
 }
 
-func verifyAdapterWrite(ctx context.Context, p profile, c *cluster, phase, role string, node int) error {
-	d := openDynamo(c.ports[node].Dynamo, requestTimeout)
+func verifyAdapterWrites(ctx context.Context, port int, prefix string, count int) error {
+	d := openDynamo(port, requestTimeout)
 	defer d.transport.CloseIdleConnections()
-	last := p.count - 1
-	return d.check(ctx, fmt.Sprintf("%s:%s:%d", phase, role, last), valueFor(last))
+	for i := range count {
+		key := fmt.Sprintf("%s:%d", prefix, i)
+		if err := d.check(ctx, key, valueFor(i)); err != nil {
+			return fmt.Errorf("read back acknowledged PutItem %s: %w", key, err)
+		}
+	}
+	return nil
 }
 
 type rendezvous struct {

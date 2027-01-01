@@ -83,6 +83,32 @@ func TestLegacyAlsoRequiresTheMedianToBreach(t *testing.T) {
 	require.False(t, regressions(rows))
 }
 
+func TestAPIRanksScheduledTailIndependently(t *testing.T) {
+	p, err := selectProfile(API, 0)
+	require.NoError(t, err)
+	for _, slow := range []int{3, 4} {
+		base, head := fixture(p, 2_000_000), fixture(p, 2_000_000)
+		for _, pair := range head[:2] {
+			for i := range slow {
+				pair[healthy][follower][putItem][i].Scheduled = 50_000_000
+			}
+		}
+		rows, err := p.compare(base, head)
+		require.NoError(t, err)
+		require.Len(t, rows, 48)
+		for _, r := range rows {
+			if slow == 4 && r.signal() == (signal{healthy, follower, putItem, "scheduled p99"}) {
+				require.Equal(t, 50.0, *r.CandidateMS)
+				require.Equal(t, 2, r.Hits)
+				require.True(t, r.Regression)
+			} else {
+				require.Equal(t, 2.0, *r.CandidateMS)
+				require.False(t, r.Regression)
+			}
+		}
+	}
+}
+
 func TestGRPCNoncommitsAreSeparateFromSuccessfulLatency(t *testing.T) {
 	p, err := selectProfile(GRPC, 0)
 	require.NoError(t, err)

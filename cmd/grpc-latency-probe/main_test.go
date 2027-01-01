@@ -25,6 +25,7 @@ func TestOnlyExplicitTransactionalNoncommitIsCounted(t *testing.T) {
 		{"proven Put noncommit", putOp, codes.Aborted, "elastickv.public.grpc", "PROVEN_NONCOMMIT", noncommit},
 		{"different domain", putOp, codes.Aborted, "other", "PROVEN_NONCOMMIT", "error"},
 		{"ambiguous write", putOp, codes.Unknown, "elastickv.public.grpc", "INDETERMINATE", "error"},
+		{"wrong status code", putOp, codes.Unknown, "elastickv.public.grpc", "PROVEN_NONCOMMIT", "error"},
 		{"different operation", rawPutOp, codes.Aborted, "elastickv.public.grpc", "PROVEN_NONCOMMIT", "error"},
 	}
 	for _, tt := range cases {

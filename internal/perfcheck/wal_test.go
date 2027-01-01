@@ -1,8 +1,12 @@
 package perfcheck
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math/big"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -65,4 +69,78 @@ func TestWALComparisonKeepsExactFloorsAndPairedDecision(t *testing.T) {
 	table, failed := walTable(base, head)
 	require.True(t, failed)
 	require.Contains(t, table, "| ms/readback | 45.5 | 100 | REGRESSION |")
+	for i, old := range []int64{10, 10, 100, 100, 1000} {
+		base[i][benchmarks[1]][readback] = big.NewRat(old, 1)
+		next := []int64{25, 25, 150, 150, 5}[i]
+		head[i][benchmarks[1]][readback] = big.NewRat(next, 1)
+	}
+	table, failed = walTable(base, head)
+	require.False(t, failed)
+	require.Contains(t, table, "| ms/readback | 100 | 25 | ok |")
+}
+
+func TestWALRequiresBlockedSaveBeforeBenchmarking(t *testing.T) {
+	for _, tc := range []struct {
+		name, output string
+		failed       bool
+	}{
+		{"missing", "PASS\n", true},
+		{"skipped", "--- SKIP: TestAsyncWALReadDuringBlockedSave (0.00s)\nPASS\n", true},
+		{"wrong test", "--- PASS: TestAnother (0.00s)\nPASS\n", true},
+		{"failed exit", "--- PASS: TestAsyncWALReadDuringBlockedSave (0.00s)\n", true},
+		{"executed", "--- PASS: TestAsyncWALReadDuringBlockedSave (0.00s)\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int
+			execute := func(_ context.Context, log, binary string, args ...string) error {
+				calls++
+				if calls == 1 {
+					require.Equal(t, candidate, binary)
+					require.Contains(t, args, "-test.run=^"+blockedSaveTest+"$")
+					if tc.name == "failed exit" {
+						return errors.New("test process failed")
+					}
+					return writeFile(log, []byte(tc.output))
+				}
+				return writeFile(log, []byte(walFixture()))
+			}
+			cfg := RunConfig{Output: t.TempDir()}
+			exit, err := checkWAL(t.Context(), cfg, map[string]string{baseline: baseline, candidate: candidate}, execute)
+			if tc.failed {
+				require.Error(t, err)
+				require.Equal(t, failedExit, exit)
+				require.Equal(t, 1, calls)
+			} else {
+				require.NoError(t, err)
+				require.Zero(t, exit)
+				require.Equal(t, 1+2*walRounds, calls)
+			}
+		})
+	}
+}
+
+func TestCandidateWALUsesBaselineTestSources(t *testing.T) {
+	base, head := t.TempDir(), t.TempDir()
+	for _, root := range []string{base, head} {
+		for _, dir := range []string{walPackage, "internal/testutil"} {
+			require.NoError(t, os.MkdirAll(filepath.Join(root, dir), dirMode))
+		}
+	}
+	testFile := filepath.Join(walPackage, "fixture_test.go")
+	baseFixture := filepath.Join(base, testFile)
+	headFixture := filepath.Join(head, testFile)
+	headExtra := filepath.Join(head, walPackage, "extra_test.go")
+	require.NoError(t, writeFile(baseFixture, []byte("baseline fixture")))
+	require.NoError(t, writeFile(headFixture, []byte("candidate fixture")))
+	require.NoError(t, writeFile(headExtra, []byte("extra fixture")))
+	production := filepath.Join(head, walPackage, "engine.go")
+	require.NoError(t, writeFile(production, []byte("production code")))
+	replace, id, err := walOverlay(base, head)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{headFixture: baseFixture, headExtra: ""}, replace)
+	require.Len(t, id, 64)
+	require.NoError(t, writeFile(headFixture, []byte("updated candidate fixture")))
+	_, nextID, err := walOverlay(base, head)
+	require.NoError(t, err)
+	require.Equal(t, id, nextID)
 }

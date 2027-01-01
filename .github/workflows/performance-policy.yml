@@ -1,0 +1,40 @@
+name: Verify performance run provenance
+
+on:
+  workflow_run:
+    workflows: [API latency gate, WAL performance]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  verify:
+    if: ${{ github.event.workflow_run.event == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GOPROXY: https://golang.flatt.tech
+      GOTOOLCHAIN: local
+    steps:
+      # Only the default branch executes here. Candidate workflows and artifacts
+      # are inspected through the API as data and never downloaded or run.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify the approved measurement and current PR revisions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MEASUREMENT_RUN: ${{ github.event.workflow_run.id }}
+          MEASUREMENT_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          go run -mod=readonly ./cmd/perfcheck verify-policy \
+            --repository "$GITHUB_REPOSITORY" --policy-sha "$GITHUB_SHA" \
+            --run-id "$MEASUREMENT_RUN" --attempt "$MEASUREMENT_ATTEMPT"
