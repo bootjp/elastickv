@@ -16,11 +16,21 @@ func (e *Engine) attachAuthenticatedStoragePipeline(cfg OpenConfig, snapshot *ra
 	if !hasMVCCWALJournal(e.persist) || cfg.NativeAdmission != nil {
 		return errors.New("asynchronous MVCC storage requires the local authenticated WAL journal")
 	}
+	var quorumWrites quorumWriteState
+	if link := cfg.quorumWriteExperiment; link != nil {
+		native, _ := nativeStorageFor(e.persist)
+		state, err := newQuorumWriteState(link, native.mvccJournal.current, e.nodeID)
+		if err != nil {
+			return err
+		}
+		quorumWrites = state
+	}
 	p, err := newEngineStoragePipeline(e.persist)
 	if err != nil {
 		return err
 	}
 	p.observeApply = e.phases.PipelineApply
+	p.quorumWrites = quorumWrites
 	e.storagePipeline = p
 	p.applyCursor = e.applied
 	e.initPipelineSnapshotFiles()
