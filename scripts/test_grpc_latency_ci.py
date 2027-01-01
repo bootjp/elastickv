@@ -105,6 +105,31 @@ class DiagnosisTest(unittest.TestCase):
 
 
 class ResultTest(unittest.TestCase):
+    def test_proven_noncommits_have_separate_paired_threshold(self):
+        count = 300
+        completed = {"wire_ns": 2_000_000, "scheduled_ns": 2_000_000, "error": None, "outcome": "ok"}
+        rejected = completed | {"wire_ns": 100_000, "outcome": ci.grpc_gate.NONCOMMIT}
+
+        def trials(rejections):
+            runs = []
+            for rejected_count in rejections:
+                run = {phase: {role: {op: [completed] * count for op in ci.grpc_gate.OPS}
+                               for role in gate.ROLES} for phase in gate.PHASES}
+                run["healthy"]["follower"]["Put"][:rejected_count] = [rejected] * rejected_count
+                runs.append(run)
+            return runs
+
+        for rejections, failed in (([1, 1, 0], False), ([2, 2, 0], True), ([2, 1, 0], False)):
+            evidence = {"baseline": trials([0, 0, 0]), "candidate": trials(rejections)}
+            rows = ci.grpc_gate.comparison_rows(evidence, count)
+            bad = [row for row in rows if row["regression"]]
+            self.assertEqual(len(bad), int(failed))
+            if failed:
+                self.assertEqual(ci.grpc_gate.signal(bad[0]),
+                                 ("healthy", "follower", "Put", ci.grpc_gate.NONCOMMIT_METRIC))
+        with self.assertRaisesRegex(ValueError, "baseline noncommit"):
+            ci.grpc_gate.comparison_rows({"baseline": trials([4, 0, 0]), "candidate": trials([0, 0, 0])}, count)
+
     def test_run_identity_digest_and_result_must_match(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
             "GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_WORKFLOW_SHA": "c" * 40,
@@ -114,7 +139,7 @@ class ResultTest(unittest.TestCase):
             run = {"baseline_sha": base, "candidate_sha": candidate,
                    "run_id": "42", "run_attempt": "2", "workflow_sha": "c" * 40}
             self.write_result(result, run)
-            self.assertEqual(len(ci.verify_result(result, base, candidate, 0, {})), 96)
+            self.assertEqual(len(ci.verify_result(result, base, candidate, 0, {})), 100)
             with self.assertRaisesRegex(ValueError, "identity"):
                 ci.verify_result(result, base, "d" * 40, 0, {})
             with self.assertRaisesRegex(ValueError, "exit"):
@@ -132,7 +157,10 @@ class ResultTest(unittest.TestCase):
         run.write_text(json.dumps(metadata))
         rows.write_text(json.dumps([
             {"phase": phase, "role": role, "operation": op, "metric": metric,
-             "baseline_ms": 1, "candidate_ms": 1, "breached_pairs": 0, "regression": False}
+             "breached_pairs": 0, "regression": False}
+            | ({"baseline_ms": 1, "candidate_ms": 1}
+               if metric != ci.grpc_gate.NONCOMMIT_METRIC
+               else {"baseline_percent": 0, "candidate_percent": 0})
             for phase, role, op, metric in sorted(ci.expected_signals())
         ]))
         (root / "verdict.json").write_text(json.dumps({

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import platform
 import re
+from statistics import median
 import subprocess
 import time
 
@@ -13,7 +14,11 @@ import api_latency_gate as gate
 
 OPS = ("RawGet", "RawPut", "RawScanAt", "Get", "Put", "Scan")
 INTERVAL_MS = 80
-PROFILE = "mixed-reads-raw-put-and-separate-transactional-put"
+PROFILE = "mixed-read-raw-put-separate-transactional-put-and-proven-noncommit"
+NONCOMMIT = "proven_noncommit"
+NONCOMMIT_METRIC = "proven noncommit rate"
+NONCOMMIT_FLOOR_PERCENT = 0.5
+BASELINE_NONCOMMIT_MAX_PERCENT = 1
 TERM = re.compile(r"^elastickv_raft_term\{[^}]*\} (\d+)$", re.M)
 OUTCOMES = {"PASS": 0, "REGRESSION": 1, "MEASUREMENT FAILED": 2}
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -27,13 +32,13 @@ class Probe:
     def __init__(self, binary):
         self.binary = binary
 
-    def run(self, cluster, mode, label, leader, *args):
+    def run(self, cluster, mode, label, leader, *args, input_file=os.devnull):
         log = cluster.output / f"{label}-probe.log"
         result = cluster.output / f"{label}.json"
-        with log.open("wb") as stderr, result.open("wb") as stdout:
+        with log.open("wb") as stderr, result.open("wb") as stdout, open(input_file, "rb") as stdin:
             outcome = subprocess.run(
                 [str(self.binary), "-mode", mode, "-leader", cluster.address(leader, "raft"), *args],
-                env=cluster.env, timeout=360, stdout=stdout, stderr=stderr, check=False,
+                env=cluster.env, timeout=360, stdin=stdin, stdout=stdout, stderr=stderr, check=False,
             )
         if outcome.returncode:
             raise ValueError(f"{cluster.output.name} {label}: probe exited {outcome.returncode}; see {log.name}")
@@ -43,7 +48,8 @@ class Probe:
         self.run(cluster, "seed", "grpc-seed", leader)
 
     def verify(self, cluster, leader, name, count, label):
-        self.run(cluster, "verify", label, leader, "-phase", name, "-count", str(count))
+        self.run(cluster, "verify", label, leader, "-phase", name, "-count", str(count),
+                 input_file=cluster.output / f"{name}.json")
 
     def verify_restart(self, cluster, voter, count):
         self.verify(cluster, voter, "one_follower_down", count, "grpc-restart-verification")
@@ -59,8 +65,11 @@ class Probe:
         for role, streams in rows.items():
             for op, samples in streams.items():
                 for i, sample in enumerate(samples):
+                    outcome, response_bytes = sample["outcome"], sample["response_bytes"]
+                    valid_response = (outcome == "ok" and response_bytes > 0
+                                      or op == "Put" and outcome == NONCOMMIT and response_bytes == 0)
                     if (type(sample["sequence"]) is not int or sample["sequence"] != i
-                            or type(sample["response_bytes"]) is not int or sample["response_bytes"] <= 0
+                            or type(response_bytes) is not int or not valid_response
                             or sample["scheduled_ns"] < sample["wire_ns"]):
                         raise ValueError(f"{name} {role} {op}: invalid sample {i}")
         if cluster.ready(name) != leader:
@@ -74,6 +83,40 @@ class Probe:
                 raise ValueError(f"{name}: missing or changed Raft term on voter {node+1}")
         self.verify(cluster, leader, name, count, f"{name}-write-verification")
         return rows
+
+
+def comparison_rows(samples, count):
+    rows = gate.comparison_rows(samples, count, gate.PHASES, OPS, successful_only=True)
+    for phase in gate.PHASES:
+        for role in gate.ROLES:
+            a, b = ([sum(v["outcome"] == NONCOMMIT for v in r[phase][role]["Put"])
+                     for r in samples[side]] for side in ("baseline", "candidate"))
+            if 100 * max(a) > BASELINE_NONCOMMIT_MAX_PERCENT * count:
+                raise ValueError(f"{phase} {role} Put: baseline noncommit rate exceeded 1%")
+            hits = sum(100 * y > gate.LIMIT_PERCENT * x and 100 * (y - x) >= NONCOMMIT_FLOOR_PERCENT * count
+                       for x, y in zip(a, b, strict=True))
+            base_percent = [100 * value / count for value in a]
+            candidate_percent = [100 * value / count for value in b]
+            rows.append({
+                "phase": phase, "role": role, "operation": "Put", "metric": NONCOMMIT_METRIC,
+                "baseline_percent": median(base_percent), "candidate_percent": median(candidate_percent),
+                "baseline_rounds_percent": base_percent, "candidate_rounds_percent": candidate_percent,
+                "breached_pairs": hits, "regression": hits >= 2,
+            })
+    return rows
+
+
+def format_rows(rows):
+    timings = gate.format_rows([row for row in rows if row["metric"] != NONCOMMIT_METRIC])
+    outcomes = ["| Phase | Endpoint | API | Base noncommit % | Candidate noncommit % | Breached pairs | Result |",
+                "|---|---|---|---:|---:|---:|---|"]
+    for row in rows:
+        if row["metric"] == NONCOMMIT_METRIC:
+            result = "REGRESSION" if row["regression"] else "ok"
+            outcomes.append(f"| {row['phase']} | {row['role']} | {row['operation']} | "
+                            f"{row['baseline_percent']:.3f} | {row['candidate_percent']:.3f} | "
+                            f"{row['breached_pairs']}/{gate.ROUNDS} | {result} |")
+    return timings + "\n\n" + "\n".join(outcomes)
 
 
 def main():
@@ -108,6 +151,8 @@ def main():
         "workload": PROFILE,
         "samples_per_api_and_role": count, "interval_ms": INTERVAL_MS,
         "ratio_percent": gate.LIMIT_PERCENT, "absolute_floors_ms": gate.FLOORS_MS,
+        "noncommit_floor_percent": NONCOMMIT_FLOOR_PERCENT,
+        "baseline_noncommit_max_percent": BASELINE_NONCOMMIT_MAX_PERCENT,
         "run_id": os.getenv("GITHUB_RUN_ID"), "run_attempt": os.getenv("GITHUB_RUN_ATTEMPT"),
         "workflow_sha": os.getenv("GITHUB_WORKFLOW_SHA"), "server_uid": args.server_uid,
     }
@@ -125,9 +170,9 @@ def main():
                     binaries[side], location, count, INTERVAL_MS, gate.PHASES, args.server_uid,
                     seed_fixture=probe.seed, measure_phase=probe.phase, verify_restart=probe.verify_restart,
                 ))
-        rows = gate.comparison_rows(samples, count, gate.PHASES, OPS)
+        rows = comparison_rows(samples, count)
         verdict = "REGRESSION" if any(row["regression"] for row in rows) else "PASS"
-        report = gate.format_rows(rows)
+        report = format_rows(rows)
     except Exception as exc:
         verdict = "MEASUREMENT FAILED"
         report = f"{type(exc).__name__}: {exc}"

@@ -102,8 +102,14 @@ noncommits for follower `Put` on identical builds, so transactional `Put`
 runs in a separate wave. The scan workload verifies 64 ordered rows
 and 16 KiB of values. Before timing, it checks the complete fixture and its
 page boundaries. Both write streams use unique keys and verify every
-acknowledged write. The gate also checks the Raft term before and after each
-phase and apply progress after restarting the stopped voter.
+acknowledged write. A typed `PROVEN_NONCOMMIT` response to transactional
+`Put` is counted separately and its key must remain absent. No request
+is retried. Success latency uses successful responses. A noncommit
+baseline over 1% invalidates the profile. A rise of at least 0.5 percentage
+points and over 50% in two pairs fails the outcome comparison. Unavailable,
+ambiguous and other failed requests invalidate the measurement. The gate
+also checks the Raft term before and after each phase and apply progress
+after restarting the stopped voter.
 
 The PR artifact is `grpc-latency-gate-<test-merge-sha>-<attempt>`. It contains
 wire and scheduled times, response bytes, per-node logs and metrics, the
@@ -122,7 +128,7 @@ first-parent transitions and measures 48 seconds per phase.
 
 When the comparison detects a regression, the job looks up the merged PRs
 for the first-parent commits and searches their boundaries against the
-original baseline. It selects a reproducible percentile row and keeps the
+original baseline. It selects a reproducible latency or outcome row and keeps the
 same API, endpoint, phase and metric throughout the search. Contiguous
 rebase-merge commits are grouped at the PR's last commit when GitHub
 identifies that boundary. After narrowing the interval, the job compares the

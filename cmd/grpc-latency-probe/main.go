@@ -16,6 +16,7 @@ import (
 	pb "github.com/bootjp/elastickv/proto"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -38,6 +39,7 @@ const (
 	startMargin  = 200 * time.Millisecond
 	defaultCount = 300
 	defaultRate  = 80 * time.Millisecond
+	noncommit    = "proven_noncommit"
 )
 
 var mixedOperations = []string{rawPutOp, rawGetOp, "RawScanAt", "Get", "Scan"}
@@ -62,6 +64,7 @@ type sample struct {
 	WireNS      int64   `json:"wire_ns"`
 	ScheduledNS int64   `json:"scheduled_ns"`
 	Bytes       int     `json:"response_bytes"`
+	Outcome     string  `json:"outcome"`
 	Error       *string `json:"error"`
 }
 
@@ -158,11 +161,11 @@ func checkRow(key, value []byte, prefix string, i int) error {
 	return nil
 }
 
-func (p probe) rawPage(prefix string, offset, total int) (reply, error) {
+func (p probe) rawPage(prefix string, offset, total int, accepted []int) (reply, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	msg, err := p.raw.RawScanAt(ctx, &pb.RawScanAtRequest{
-		StartKey: pageStart(prefix, offset), EndKey: endOf(prefix), Limit: pageSize,
+		StartKey: pageStart(prefix, offset, accepted), EndKey: endOf(prefix), Limit: pageSize,
 	})
 	result := received(msg)
 	if err != nil {
@@ -174,7 +177,7 @@ func (p probe) rawPage(prefix string, offset, total int) (reply, error) {
 		return result, fmt.Errorf("RawScanAt offset %d: got %d rows, want %d; has_next=%v", offset, len(rows), want, msg.GetHasNext())
 	}
 	for i, row := range rows {
-		if err := checkRow(row.GetKey(), row.GetValue(), prefix, offset+i); err != nil {
+		if err := checkRow(row.GetKey(), row.GetValue(), prefix, fixtureIndex(offset+i, accepted)); err != nil {
 			return result, err
 		}
 	}
@@ -185,7 +188,7 @@ func (p probe) txnPage(offset int) (reply, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	msg, err := p.txn.Scan(ctx, &pb.ScanRequest{
-		StartKey: pageStart(scanPrefix, offset), EndKey: endOf(scanPrefix), Limit: pageSize,
+		StartKey: pageStart(scanPrefix, offset, nil), EndKey: endOf(scanPrefix), Limit: pageSize,
 	})
 	result := received(msg)
 	if err != nil {
@@ -206,11 +209,18 @@ func (p probe) txnPage(offset int) (reply, error) {
 	return result, nil
 }
 
-func pageStart(prefix string, offset int) []byte {
+func fixtureIndex(i int, accepted []int) int {
+	if accepted == nil {
+		return i
+	}
+	return accepted[i]
+}
+
+func pageStart(prefix string, offset int, accepted []int) []byte {
 	if offset == 0 {
 		return []byte(prefix)
 	}
-	return append(keyAt(prefix, offset-1), 0)
+	return append(keyAt(prefix, fixtureIndex(offset-1, accepted)), 0)
 }
 
 func (p probe) invoke(op, prefix string, i int) (reply, error) {
@@ -222,7 +232,7 @@ func (p probe) invoke(op, prefix string, i int) (reply, error) {
 	case putOp:
 		return p.put(keyAt(prefix, i), valueAt(i))
 	case "RawScanAt":
-		return p.rawPage(scanPrefix, 0, scanKeys)
+		return p.rawPage(scanPrefix, 0, scanKeys, nil)
 	case "Scan":
 		return p.txnPage(0)
 	default:
@@ -237,7 +247,7 @@ func (p probe) warm() error {
 		}
 	}
 	for offset := 0; offset < scanKeys; offset += pageSize {
-		if _, err := p.rawPage(scanPrefix, offset, scanKeys); err != nil {
+		if _, err := p.rawPage(scanPrefix, offset, scanKeys, nil); err != nil {
 			return err
 		}
 		if _, err := p.txnPage(offset); err != nil {
@@ -254,18 +264,46 @@ func (p probe) warm() error {
 	return err
 }
 
-func (p probe) verify(phase string, count int) error {
+func (p probe) verify(phase string, count int, input map[string]map[string][]sample) error {
 	for _, role := range roles {
 		for _, op := range []string{rawPutOp, putOp} {
 			prefix := writePrefix(phase, role, op)
-			for offset := 0; offset < count; offset += pageSize {
-				if _, err := p.rawPage(prefix, offset, count); err != nil {
+			attempts := input[role][op]
+			if len(attempts) != count {
+				return fmt.Errorf("verify %s: got %d attempts, want %d", prefix, len(attempts), count)
+			}
+			accepted := make([]int, 0, count)
+			for _, attempt := range attempts {
+				if attempt.Outcome == "ok" {
+					accepted = append(accepted, attempt.Sequence)
+				}
+			}
+			for offset := 0; offset < max(1, len(accepted)); offset += pageSize {
+				if _, err := p.rawPage(prefix, offset, len(accepted), accepted); err != nil {
 					return fmt.Errorf("verify %s: %w", prefix, err)
 				}
 			}
 		}
 	}
 	return nil
+}
+
+func sampleOutcome(op string, err error) (string, *string) {
+	if err == nil {
+		return "ok", nil
+	}
+	rpcStatus := status.Convert(err)
+	detail := rpcStatus.Err().Error()
+	for _, item := range rpcStatus.Details() {
+		if info, ok := item.(*errdetails.ErrorInfo); ok {
+			if op == putOp && rpcStatus.Code() == codes.Aborted &&
+				info.GetDomain() == "elastickv.public.grpc" && info.GetReason() == "PROVEN_NONCOMMIT" {
+				return noncommit, nil
+			}
+			detail += " (" + info.GetReason() + ")"
+		}
+	}
+	return "error", &detail
 }
 
 func (p probe) measure(op, prefix string, start time.Time, interval time.Duration, count int, writes *sync.Mutex) []sample {
@@ -289,20 +327,14 @@ func (p probe) measure(op, prefix string, start time.Time, interval time.Duratio
 			writes.Unlock()
 		}
 		end := response.received
-		result := sample{Sequence: i, WireNS: end.Sub(sent).Nanoseconds(), ScheduledNS: end.Sub(due).Nanoseconds()}
-		if err != nil {
-			detail := err.Error()
-			for _, item := range status.Convert(err).Details() {
-				if reason, ok := item.(*errdetails.ErrorInfo); ok {
-					detail += " (" + reason.GetReason() + ")"
-				}
-			}
-			result.Error = &detail
-		} else {
+		outcome, failure := sampleOutcome(op, err)
+		result := sample{Sequence: i, WireNS: end.Sub(sent).Nanoseconds(), ScheduledNS: end.Sub(due).Nanoseconds(),
+			Outcome: outcome, Error: failure}
+		if err == nil {
 			result.Bytes = proto.Size(response.message)
 		}
 		samples = append(samples, result)
-		if err != nil {
+		if failure != nil {
 			break
 		}
 	}
@@ -369,6 +401,14 @@ func measurePair(leader probe, followerAddr, phase string, interval time.Duratio
 	return measure(leader, follower, phase, interval, count)
 }
 
+func verifyInput(voter probe, phase string, count int) error {
+	var samples map[string]map[string][]sample
+	if err := json.NewDecoder(os.Stdin).Decode(&samples); err != nil {
+		return fmt.Errorf("read write evidence: %w", err)
+	}
+	return voter.verify(phase, count, samples)
+}
+
 func run() error {
 	mode := flag.String("mode", "measure", "seed, measure, or verify")
 	leaderAddr := flag.String("leader", "", "loopback Raft endpoint")
@@ -393,7 +433,7 @@ func run() error {
 	}
 	switch *mode {
 	case "verify":
-		return leader.verify(*phase, *count)
+		return verifyInput(leader, *phase, *count)
 	case "measure":
 		return measurePair(leader, *followerAddr, *phase, *interval, *count)
 	default:

@@ -39,7 +39,20 @@ def verify_checkout(repo, sha):
 def expected_signals():
     return {(phase, role, op, f"{metric} p{percentile}")
             for phase in gate.PHASES for role in gate.ROLES for op in grpc_gate.OPS
-            for metric in ("wire", "scheduled") for percentile in gate.FLOORS_MS}
+            for metric in ("wire", "scheduled") for percentile in gate.FLOORS_MS} | {
+                (phase, role, "Put", grpc_gate.NONCOMMIT_METRIC)
+                for phase in gate.PHASES for role in gate.ROLES
+            }
+
+
+def row_values(row):
+    units = "percent" if row["metric"] == grpc_gate.NONCOMMIT_METRIC else "ms"
+    return row[f"baseline_{units}"], row[f"candidate_{units}"]
+
+
+def regression_strength(row):
+    a, b = row_values(row)
+    return b / a if a else math.inf
 
 
 def verify_result(result, base, candidate, exit_code, expected):
@@ -66,10 +79,12 @@ def verify_result(result, base, candidate, exit_code, expected):
         raise ValueError("Missing, duplicate or unexpected regression rows")
     for row in rows:
         hits = row["breached_pairs"]
+        percent = row["metric"] == grpc_gate.NONCOMMIT_METRIC
         if (type(hits) is not int or not 0 <= hits <= gate.ROUNDS
                 or row["regression"] is not (hits >= 2)
-                or any(type(row[key]) not in (int, float) or not math.isfinite(row[key]) or row[key] <= 0
-                       for key in ("baseline_ms", "candidate_ms"))):
+                or any(type(value) not in (int, float) or not math.isfinite(value)
+                       or (not 0 <= value <= 100 if percent else value <= 0)
+                       for value in row_values(row))):
             raise ValueError("Invalid regression row")
     if bool(exit_code) != any(row["regression"] for row in rows):
         raise ValueError("Verdict does not match the regression rows")
@@ -138,6 +153,8 @@ class Runner:
             "samples_per_api_and_role": self.seconds * 1000 // grpc_gate.INTERVAL_MS,
             "ratio_percent": gate.LIMIT_PERCENT,
             "absolute_floors_ms": {str(p): floor for p, floor in gate.FLOORS_MS.items()},
+            "noncommit_floor_percent": grpc_gate.NONCOMMIT_FLOOR_PERCENT,
+            "baseline_noncommit_max_percent": grpc_gate.BASELINE_NONCOMMIT_MAX_PERCENT,
         })
         return rows
 
@@ -158,7 +175,7 @@ def run_pr(args, runner):
     runner.build_server(args.baseline, args.base_sha)
     runner.build_server(args.candidate, args.candidate_sha)
     rows = runner.compare(args.base_sha, args.candidate_sha)
-    publish(gate.format_rows(rows))
+    publish(grpc_gate.format_rows(rows))
     return int(any(row["regression"] for row in rows))
 
 
@@ -248,7 +265,7 @@ def diagnose(args, runner):
             "status": "NO_REGRESSION", "baseline_sha": args.base_sha, "candidate_sha": args.candidate_sha,
         }, indent=2))
         publish(f"No gRPC regression from `{args.base_sha}` to `{args.candidate_sha}`.\n\n"
-                + gate.format_rows(initial))
+                + grpc_gate.format_rows(initial))
         return 0
 
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repository):
@@ -266,7 +283,7 @@ def diagnose(args, runner):
     # latency can flag the same stalled requests through client backlog.
     ranked = sorted((row for row in initial if row["regression"]),
                     key=lambda r: (-r["breached_pairs"], r["metric"].startswith("scheduled"),
-                                   -r["candidate_ms"] / r["baseline_ms"], grpc_gate.signal(r)))
+                                   -regression_strength(r), grpc_gate.signal(r)))
     selected = grpc_gate.signal(ranked[0])
 
     def regressed(rows):

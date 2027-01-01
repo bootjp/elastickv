@@ -345,7 +345,7 @@ def trial(binary, output, count, rate, phases, server_uid=None, *,
             cluster.close()
 
 
-def comparison_rows(samples, count, phases, ops=OPS):
+def comparison_rows(samples, count, phases, ops=OPS, *, successful_only=False):
     for side in ("baseline", "candidate"):
         if len(samples[side]) != ROUNDS or any(set(run) != set(phases) for run in samples[side]):
             raise ValueError(f"{side}: missing pairs or phases")
@@ -357,11 +357,13 @@ def comparison_rows(samples, count, phases, ops=OPS):
         for role in ROLES:
             for op in ops:
                 for key in ("wire_ns", "scheduled_ns"):
-                    ranked = [[sorted(v[key] for v in r[name][role][op]) for r in samples[side]]
+                    ranked = [[sorted(v[key] for v in r[name][role][op]
+                                      if not successful_only or v["outcome"] == "ok") for r in samples[side]]
                               for side in ("baseline", "candidate")]
+                    if not all(row for side in ranked for row in side):
+                        raise ValueError(f"{name} {role} {op}: no successful latency samples")
                     for p, floor in FLOORS_MS.items():
-                        rank = (count * p + 99) // 100 - 1
-                        a, b = ([row[rank] for row in side] for side in ranked)
+                        a, b = ([row[(len(row) * p + 99) // 100 - 1] for row in side] for side in ranked)
                         hits = sum(100 * y > LIMIT_PERCENT * x and y - x > floor * 1_000_000
                                    for x, y in zip(a, b, strict=True))
                         metric = "wire" if key == "wire_ns" else "scheduled"
