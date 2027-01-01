@@ -52,8 +52,16 @@ func TestQuorumWriteRejectsIneligibleEvidence(t *testing.T) {
 			req.TimestampBindingOperationId = []byte("operation")
 			return req
 		}},
-		{"fixed catalog", "sync", raftEncodeSingle, func(req *pb.Request) proto.Message {
+		{"fixed catalog version", "sync", raftEncodeSingle, func(req *pb.Request) proto.Message {
 			req.Mutations[0].Key = distribution.CatalogVersionKey()
+			return req
+		}},
+		{"fixed catalog route", "sync", raftEncodeSingle, func(req *pb.Request) proto.Message {
+			req.Mutations = append(req.Mutations, &pb.Mutation{Op: pb.Op_PUT, Key: distribution.CatalogRouteKey(1)})
+			return req
+		}},
+		{"fixed catalog split job", "sync", raftEncodeSingle, func(req *pb.Request) proto.Message {
+			req.Mutations = append(req.Mutations, &pb.Mutation{Op: pb.Op_PUT, Key: distribution.CatalogSplitJobKey(1)})
 			return req
 		}},
 		{"mixed mutations", "sync", raftEncodeSingle, func(req *pb.Request) proto.Message {
