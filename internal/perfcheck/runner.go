@@ -478,18 +478,34 @@ func (p profile) signals() map[signal]bool {
 	return set
 }
 
+func (p profile) missingPutLatency(rows []row) map[signal]bool {
+	if p.name != GRPC {
+		return nil
+	}
+	unavailable := make(map[signal]bool)
+	for _, r := range rows {
+		if r.Operation == put && r.Metric == rejectMetric && r.Regression &&
+			len(r.CandidateRounds) == p.rounds && slices.Contains(r.CandidateRounds, percent) {
+			unavailable[r.signal()] = true
+		}
+	}
+	return unavailable
+}
+
 func (p profile) verifyRows(rows []row) error {
-	expected := p.signals()
+	expected, unavailable := p.signals(), p.missingPutLatency(rows)
 	for _, r := range rows {
 		id := r.signal()
 		if !expected[id] {
 			return errors.New("duplicate or unexpected comparison row")
 		}
 		delete(expected, id)
-		if r.Hits < 0 || r.Hits > p.rounds || r.Regression != (r.Hits >= p.hits) {
+		if !p.validPairedHits(r) {
 			return errors.New("invalid paired hit count")
 		}
-		if !r.validValues() {
+		missingCandidate := r.Operation == put && r.Metric != rejectMetric &&
+			unavailable[signal{r.Phase, r.Role, put, rejectMetric}]
+		if !p.validComparisonValues(r, missingCandidate) {
 			return errors.New("invalid comparison value")
 		}
 	}
@@ -499,17 +515,64 @@ func (p profile) verifyRows(rows []row) error {
 	return nil
 }
 
-func (r row) validValues() bool {
-	a, b := r.values()
-	for _, v := range []*float64{a, b} {
-		if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) || !validMeasurement(r.Metric, *v) {
-			return false
+func (p profile) validPairedHits(r row) bool {
+	roundLatency := (p.name == API || p.name == GRPC) && r.Metric != rejectMetric
+	return r.Hits >= 0 && r.Hits <= p.rounds && (roundLatency || r.Regression == (r.Hits >= p.hits))
+}
+
+func (p profile) validComparisonValues(r row, missingCandidate bool) bool {
+	if !r.validValues(missingCandidate) {
+		return false
+	}
+	if missingCandidate || r.Metric == rejectMetric || (p.name != API && p.name != GRPC) {
+		return true
+	}
+	return p.validLatencyComparison(r)
+}
+
+func (p profile) validLatencyComparison(r row) bool {
+	if !p.validLatencyRounds(r.BaselineRoundsMS, *r.BaselineMS) ||
+		!p.validLatencyRounds(r.CandidateRoundsMS, *r.CandidateMS) {
+		return false
+	}
+	for _, point := range p.percentiles {
+		if strings.HasSuffix(r.Metric, fmt.Sprintf(" p%d", point.rank)) {
+			hits, regression := p.latencyOutcome(nanoseconds(r.BaselineRoundsMS), nanoseconds(r.CandidateRoundsMS), point.floor)
+			return r.Hits == hits && r.Regression == regression
 		}
 	}
-	return true
+	return false
+}
+
+func nanoseconds(ms []float64) []int64 {
+	ns := make([]int64, len(ms))
+	for i, value := range ms {
+		ns[i] = int64(math.Round(value * float64(time.Millisecond)))
+	}
+	return ns
+}
+
+func (p profile) validLatencyRounds(values []float64, aggregate float64) bool {
+	return len(values) == p.rounds && !slices.ContainsFunc(values, func(v float64) bool {
+		return !validMeasurement("latency", v)
+	}) && median(values) == aggregate
+}
+
+func (r row) validValues(missingCandidate bool) bool {
+	a, b := r.values()
+	if a == nil || !validMeasurement(r.Metric, *a) {
+		return false
+	}
+	if missingCandidate {
+		return b == nil && r.Hits == 0 && !r.Regression
+	}
+	return b != nil && validMeasurement(r.Metric, *b)
 }
 
 func validMeasurement(metric string, n float64) bool {
+	if math.IsNaN(n) || math.IsInf(n, 0) {
+		return false
+	}
 	if metric == rejectMetric {
 		return n >= 0 && n <= percent
 	}
