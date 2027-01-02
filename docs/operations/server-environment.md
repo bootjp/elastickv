@@ -37,7 +37,7 @@
 | `ELASTICKV_RAFT_SNAPSHOT_SPOOL_MIN_FREE_BYTES` | スナップショット受信時にスプール用ファイルシステムに残す空き容量。既定は 1 GiB。 |
 | `ELASTICKV_WAL_V2_VERIFY_EVERY_SAVE` | `true` で変換済み WAL v2 の保存ごとに読み戻し検証を行う。既定は毎回の読み戻しを省く。 |
 | `ELASTICKV_PEBBLE_CACHE_PERCENT` | 実効メモリに占める共有 Pebble キャッシュの割合。既定は 25%。有効な `ELASTICKV_PEBBLE_CACHE_MB` を優先する。 |
-| `ELASTICKV_MEMORY_SHUTDOWN_THRESHOLD_MB` | メモリ監視が停止を要求するしきい値（MiB）。未指定または `0` で監視しない。 |
+| `ELASTICKV_MEMORY_SHUTDOWN_THRESHOLD_MB` | Go ヒープの使用中領域（`HeapInuse` 相当）が指定したしきい値（MiB）に達すると停止を要求する。RSS やコンテナ全体のメモリ使用量の増加だけでは停止しない。未指定または `0` で監視しない。 |
 | `ELASTICKV_MEMORY_SHUTDOWN_POLL_INTERVAL` | メモリ監視の計測間隔。既定は `1s`。 |
 | `ELASTICKV_SCAN_PAGE_LIMIT` | RawKV Scan の 1 ページ当たり最大行数。既定は `1024`。 |
 | `RAFTADMIN_HEALTH_POLL_INTERVAL_MS` | リーダー向け gRPC health の更新間隔。既定は 250 ms、下限は 10 ms。 |
@@ -89,7 +89,7 @@
 | `ELASTICKV_S3_CHUNKBLOB_FETCH_RATE_PER_PEER` | ピアごとのチャンク取得レート。既定は毎秒 `32` 件。 |
 | `ELASTICKV_S3_CHUNKBLOB_FETCH_BURST_PER_PEER` | ピアごとのチャンク取得のバースト枠。既定は `8` 件。 |
 | `ELASTICKV_S3_CHUNKBLOB_BACKFILL_SCAN_INTERVAL` | 欠落チャンクを探索する間隔。既定は `1m`。 |
-| `ELASTICKV_S3_LEGACY_MIGRATION_ENABLED` | 旧形式の S3 オブジェクトをチャンク方式に移行するワーカーを起動する。既定で無効。 |
+| `ELASTICKV_S3_LEGACY_MIGRATION_ENABLED` | 旧形式の S3 オブジェクトをチャンク方式に移行するワーカーを起動する。既定で無効。移行を有効にする場合は `ELASTICKV_S3_BLOB_OFFLOAD=true` が必要。オフロードが無効だと S3 の起動処理はエラーになる。 |
 | `ELASTICKV_S3_LEGACY_MIGRATION_BURN_IN_START` | 移行前の 30 日間の稼働確認を数える開始日時。移行を有効にするときは RFC 3339 形式で指定する。 |
 | `ELASTICKV_S3_LEGACY_MIGRATION_SCAN_INTERVAL` | 旧オブジェクトを探索する間隔。既定は `5m`。 |
 | `ELASTICKV_S3_LEGACY_MIGRATION_PAGE_SIZE` | 旧オブジェクトの探索 1 ページ当たりの件数。既定は `64`。 |
