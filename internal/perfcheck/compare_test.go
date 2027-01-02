@@ -43,7 +43,8 @@ func TestExactPairedLatencyThresholds(t *testing.T) {
 		{Legacy, 4, 1353 * time.Microsecond, 2353 * time.Microsecond, false},
 		{Legacy, 4, 1353 * time.Microsecond, 2353*time.Microsecond + 1, true},
 		{API, 1, 10 * time.Millisecond, 99 * time.Millisecond, false},
-		{API, 2, 10 * time.Millisecond, 31 * time.Millisecond, true},
+		{API, 3, 10 * time.Millisecond, 31 * time.Millisecond, false},
+		{API, 4, 10 * time.Millisecond, 31 * time.Millisecond, true},
 		{GRPC, 2, 40 * time.Millisecond, 60 * time.Millisecond, false},
 		{GRPC, 2, 40 * time.Millisecond, 60*time.Millisecond + 1, true},
 	}
@@ -84,12 +85,40 @@ func TestLegacyAlsoRequiresTheMedianToBreach(t *testing.T) {
 	require.False(t, regressions(rows))
 }
 
+func TestAPIRequiresRepeatableTailRegression(t *testing.T) {
+	p, err := selectProfile(API, 0)
+	require.NoError(t, err)
+	for _, test := range []struct {
+		name  string
+		pairs int
+		want  bool
+	}{
+		{name: "two noisy candidate rounds", pairs: 2},
+		{name: "four slower candidate rounds", pairs: 4, want: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			base, head := fixture(p, 10_000_000), fixture(p, 10_000_000)
+			for i := range min(test.pairs, p.rounds) {
+				for j := range p.count {
+					s := &head[i][degraded][leader][putItem][j]
+					s.Wire, s.Scheduled = 41_000_000, 41_000_000
+				}
+			}
+			rows, err := p.compare(base, head)
+			require.NoError(t, err)
+			require.Equal(t, test.want, regressions(rows))
+		})
+	}
+	require.Equal(t, 5, p.rounds)
+	require.Equal(t, 600, p.count)
+}
+
 func TestAPIRanksScheduledTailIndependently(t *testing.T) {
 	p, err := selectProfile(API, 0)
 	require.NoError(t, err)
-	for _, slow := range []int{3, 4} {
+	for _, slow := range []int{6, 7} {
 		base, head := fixture(p, 2_000_000), fixture(p, 2_000_000)
-		for _, pair := range head[:2] {
+		for _, pair := range head[:p.hits] {
 			for i := range slow {
 				pair[healthy][follower][putItem][i].Scheduled = 50_000_000
 			}
@@ -98,9 +127,11 @@ func TestAPIRanksScheduledTailIndependently(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, rows, 48)
 		for _, r := range rows {
-			if slow == 4 && r.signal() == (signal{healthy, follower, putItem, "scheduled p99"}) {
+			if slow == 7 && r.signal() == (signal{healthy, follower, putItem, "scheduled p99"}) {
 				require.Equal(t, 50.0, *r.CandidateMS)
-				require.Equal(t, 2, r.Hits)
+				require.Equal(t, []float64{2, 2, 2, 2, 2}, r.BaselineRoundsMS)
+				require.Equal(t, []float64{50, 50, 50, 50, 2}, r.CandidateRoundsMS)
+				require.Equal(t, p.hits, r.Hits)
 				require.True(t, r.Regression)
 			} else {
 				require.Equal(t, 2.0, *r.CandidateMS)
@@ -108,6 +139,17 @@ func TestAPIRanksScheduledTailIndependently(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestAPIVerdictRequiresAllRoundPercentiles(t *testing.T) {
+	p, err := selectProfile(API, 0)
+	require.NoError(t, err)
+	runs := fixture(p, 2_000_000)
+	rows, err := p.compare(runs, runs)
+	require.NoError(t, err)
+	require.NoError(t, p.verifyRows(rows))
+	rows[0].CandidateRoundsMS = rows[0].CandidateRoundsMS[1:]
+	require.ErrorContains(t, p.verifyRows(rows), "invalid comparison value")
 }
 
 func TestGRPCNoncommitsAreSeparateFromSuccessfulLatency(t *testing.T) {

@@ -13,7 +13,7 @@ the current workflow SHA, run ID and attempt.
 
 ## API workload
 
-Each of three pairs starts fresh from empty disk but uses the same bootstrap
+Each of five pairs starts fresh from empty disk but uses the same bootstrap
 configuration and logical fixture. The fixture writes 1,152 Redis values of
 64 KiB to retain at least two WAL segments on each voter, plus the DynamoDB
 and Redis read fixtures. The driver verifies three-voter membership and
@@ -23,7 +23,8 @@ disk storage and an unprivileged server user. The two builds receive
 the same limits. GitHub-hosted jobs give each comparison its own runner.
 
 A healthy phase and a phase with one follower stopped each offer 25 requests
-per second for each API and endpoint role. Each stream must complete 300
+per second for each API and endpoint role. The six streams start at evenly
+spaced offsets within the 40 ms interval, and each stream must complete 600
 requests, with no client retries. The driver checks that the leader and Raft
 terms are stable across each phase. After timing, it reads back every successful
 `PutItem`. The driver then restarts the stopped voter on its original disk,
@@ -32,11 +33,12 @@ This is a quorum-degraded workload. Leader-loss and partition
 coverage remain in the hosted Jepsen suites.
 
 The API comparison measures request time and time from the scheduled arrival,
-including backlog. A p95 or p99 row fails when at least two of three paired
+including backlog. A p95 or p99 row fails when at least four of five paired
 comparisons exceed both 50% and the absolute floor of 10 ms for p95 or
-20 ms for p99. A timeout, readback error, incomplete stream, missing WAL
-fixture, startup failure or incomplete result fails the job. A single
-latency outlier can be inspected in the artifact without blocking the PR.
+20 ms for p99. Four breaches require at least two in each build order.
+The artifact records each round percentile and the median of those percentiles
+for each build. A timeout, readback error, incomplete stream, missing WAL
+fixture, startup failure or incomplete result fails the job.
 
 The API profile uses the default three-node server layout. The separate
 retained WAL job exercises the provisioned journal readback path implicated

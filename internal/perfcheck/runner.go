@@ -505,7 +505,7 @@ func (p profile) verifyRows(rows []row) error {
 		}
 		missingCandidate := r.Operation == put && r.Metric != rejectMetric &&
 			unavailable[signal{r.Phase, r.Role, put, rejectMetric}]
-		if !r.validValues(missingCandidate) {
+		if !p.validComparisonValues(r, missingCandidate) {
 			return errors.New("invalid comparison value")
 		}
 	}
@@ -513,6 +513,23 @@ func (p profile) verifyRows(rows []row) error {
 		return errors.New("missing comparison rows")
 	}
 	return nil
+}
+
+func (p profile) validComparisonValues(r row, missingCandidate bool) bool {
+	if !r.validValues(missingCandidate) {
+		return false
+	}
+	if p.name != API {
+		return true
+	}
+	return p.validLatencyRounds(r.BaselineRoundsMS, *r.BaselineMS) &&
+		p.validLatencyRounds(r.CandidateRoundsMS, *r.CandidateMS)
+}
+
+func (p profile) validLatencyRounds(values []float64, aggregate float64) bool {
+	return len(values) == p.rounds && !slices.ContainsFunc(values, func(v float64) bool {
+		return !validMeasurement("latency", v)
+	}) && median(values) == aggregate
 }
 
 func (r row) validValues(missingCandidate bool) bool {

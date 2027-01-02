@@ -30,6 +30,9 @@ const (
 	clusterCount   = 300
 	clusterHits    = 2
 	clusterRatio   = 150
+	apiRounds      = 5
+	apiCount       = 600
+	apiHits        = 4
 	apiInterval    = 40 * time.Millisecond
 	grpcInterval   = 80 * time.Millisecond
 	legacyRounds   = 5
@@ -82,6 +85,7 @@ func selectProfile(name string, seconds int) (profile, error) {
 			percentiles: []percentile{{50, 1}, {95, 1}, {99, 3}}, medianRequired: true}, nil
 	case API:
 		cluster.operations, cluster.interval = apiOps, apiInterval
+		cluster.rounds, cluster.count, cluster.hits = apiRounds, apiCount, apiHits
 	case GRPC:
 		cluster.operations, cluster.interval = grpcOps, grpcInterval
 		cluster.workload = "mixed-read-raw-put-separate-transactional-put-and-proven-noncommit"
@@ -115,18 +119,20 @@ type trial map[string]streams
 type signal [4]string
 
 type row struct {
-	Phase            string    `json:"phase"`
-	Role             string    `json:"role"`
-	Operation        string    `json:"operation"`
-	Metric           string    `json:"metric"`
-	BaselineMS       *float64  `json:"baseline_ms,omitempty"`
-	CandidateMS      *float64  `json:"candidate_ms,omitempty"`
-	BaselinePercent  *float64  `json:"baseline_percent,omitempty"`
-	CandidatePercent *float64  `json:"candidate_percent,omitempty"`
-	BaselineRounds   []float64 `json:"baseline_rounds_percent,omitempty"`
-	CandidateRounds  []float64 `json:"candidate_rounds_percent,omitempty"`
-	Hits             int       `json:"breached_pairs"`
-	Regression       bool      `json:"regression"`
+	Phase             string    `json:"phase"`
+	Role              string    `json:"role"`
+	Operation         string    `json:"operation"`
+	Metric            string    `json:"metric"`
+	BaselineMS        *float64  `json:"baseline_ms,omitempty"`
+	CandidateMS       *float64  `json:"candidate_ms,omitempty"`
+	BaselineRoundsMS  []float64 `json:"baseline_rounds_ms,omitempty"`
+	CandidateRoundsMS []float64 `json:"candidate_rounds_ms,omitempty"`
+	BaselinePercent   *float64  `json:"baseline_percent,omitempty"`
+	CandidatePercent  *float64  `json:"candidate_percent,omitempty"`
+	BaselineRounds    []float64 `json:"baseline_rounds_percent,omitempty"`
+	CandidateRounds   []float64 `json:"candidate_rounds_percent,omitempty"`
+	Hits              int       `json:"breached_pairs"`
+	Regression        bool      `json:"regression"`
 }
 
 func (r row) signal() signal {
@@ -262,24 +268,37 @@ func (p profile) latencyRows(base, head []trial, phase, role, op string, schedul
 	var rows []row
 	for _, point := range p.percentiles {
 		a := atPercentile(before, point.rank)
-		m := median(a)
-		x := float64(m) / float64(time.Millisecond)
+		x := float64(median(a)) / float64(time.Millisecond)
 		r := row{Phase: phase, Role: role, Operation: op,
 			Metric: fmt.Sprintf("%sp%d", prefix, point.rank), BaselineMS: &x}
 		if len(after) != 0 {
-			b := atPercentile(after, point.rank)
-			n := median(b)
-			y := float64(n) / float64(time.Millisecond)
-			exceeds := func(x, y int64) bool {
-				return percent*y > x*p.ratio && y-x > int64(point.floor*float64(time.Millisecond))
-			}
-			r.CandidateMS = &y
-			r.Hits = paired(a, b, exceeds)
-			r.Regression = r.Hits >= p.hits && (!p.medianRequired || exceeds(m, n))
+			p.compareLatency(&r, a, atPercentile(after, point.rank), point.floor)
 		}
 		rows = append(rows, r)
 	}
 	return rows, nil
+}
+
+func (p profile) compareLatency(r *row, base, candidate []int64, floor float64) {
+	candidateMedian := median(candidate)
+	y := float64(candidateMedian) / float64(time.Millisecond)
+	exceeds := func(x, y int64) bool {
+		return percent*y > x*p.ratio && y-x > int64(floor*float64(time.Millisecond))
+	}
+	r.CandidateMS = &y
+	r.Hits = paired(base, candidate, exceeds)
+	r.Regression = r.Hits >= p.hits && (!p.medianRequired || exceeds(median(base), candidateMedian))
+	if p.name == API {
+		r.BaselineRoundsMS, r.CandidateRoundsMS = milliseconds(base), milliseconds(candidate)
+	}
+}
+
+func milliseconds(timings []int64) []float64 {
+	ms := make([]float64, len(timings))
+	for i, ns := range timings {
+		ms[i] = float64(ns) / float64(time.Millisecond)
+	}
+	return ms
 }
 
 func rejectionCounts(runs []trial, phase, role string) []int64 {
@@ -391,6 +410,9 @@ func regressions(rows []row) bool {
 
 func (p profile) table(rows []row) string {
 	var output strings.Builder
+	if p.name == API {
+		fmt.Fprintf(&output, "%d paired rounds, %d samples per operation and endpoint per phase. A regression must exceed the ratio and absolute floor in at least %d pairs. The reported latency is the median of each side's round percentiles.\n\n", p.rounds, p.count, p.hits)
+	}
 	output.WriteString("| Phase | Endpoint | API | Metric | Base | Candidate | Breached pairs | Result |\n")
 	output.WriteString("|---|---|---|---|---:|---:|---:|---|\n")
 	for _, r := range rows {
