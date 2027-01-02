@@ -127,10 +127,11 @@ and 16 KiB of values. Before timing, it checks the complete fixture and its
 page boundaries. Both write streams use unique keys and verify every
 acknowledged write. A typed `PROVEN_NONCOMMIT` response to transactional
 `Put` is counted separately and its key must remain absent. No request
-is retried. Success latency uses successful responses. A noncommit
-baseline over 1% invalidates the profile. A rise of at least 0.5 percentage
-points and over 50% in two pairs fails the outcome comparison. Unavailable,
-ambiguous and other failed requests invalidate the measurement. The gate
+is retried. Success latency uses successful responses and requires at least
+one successful baseline request per stream and round. A baseline noncommit
+rate over 1% is reported as a warning. A candidate increase of at least
+0.5 percentage points and over 50% in two pairs fails the outcome comparison.
+Unavailable, ambiguous and other failed requests invalidate the measurement. The gate
 also checks the Raft term before and after each phase and apply progress
 after restarting the stopped voter.
 
@@ -138,8 +139,10 @@ The PR artifact is `grpc-latency-gate-<test-merge-sha>-<attempt>`. It contains
 wire and scheduled times, response bytes, per-node logs and metrics, the
 comparison table, and the hashes of both servers and the client. The job
 checks the verdict against the run and attempt, the tested revisions, the
-profile and the regression rows. The shadow check starts with the same
-paired p95 and p99 criteria as the adapter check.
+profile and the regression rows. A p95 or p99 regression requires two
+candidate breaches and zero baseline breaches using the same relative
+and absolute thresholds in the opposite direction. The artifact retains
+the round percentiles for each comparison.
 
 ## Diagnose a gRPC regression
 

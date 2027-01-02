@@ -42,7 +42,7 @@ const (
 	percent        = 100
 	rejectMetric   = "proven noncommit rate"
 	rejectFloor    = 0.5
-	baselineReject = 1
+	rejectWarning  = 1
 	noncommit      = "proven_noncommit"
 	failedExit     = 2
 	regressionExit = 1
@@ -280,19 +280,26 @@ func (p profile) latencyRows(base, head []trial, phase, role, op string, schedul
 }
 
 func (p profile) compareLatency(r *row, base, candidate []int64, floor float64) {
-	candidateMedian := median(candidate)
-	y := float64(candidateMedian) / float64(time.Millisecond)
+	y := float64(median(candidate)) / float64(time.Millisecond)
 	r.CandidateMS = &y
-	if p.name == API {
+	if p.name == API || p.name == GRPC {
 		r.BaselineRoundsMS, r.CandidateRoundsMS = milliseconds(base), milliseconds(candidate)
-		r.Hits, r.Regression = p.apiLatencyOutcome(base, candidate, floor)
-		return
+	}
+	r.Hits, r.Regression = p.latencyOutcome(base, candidate, floor)
+}
+
+func (p profile) latencyOutcome(base, candidate []int64, floor float64) (int, bool) {
+	if p.name == API {
+		return p.apiLatencyOutcome(base, candidate, floor)
 	}
 	exceeds := func(x, y int64) bool {
 		return p.latencyExceeded(x, y, floor)
 	}
-	r.Hits = paired(base, candidate, exceeds)
-	r.Regression = r.Hits >= p.hits && (!p.medianRequired || exceeds(median(base), candidateMedian))
+	hits := paired(base, candidate, exceeds)
+	if p.name == GRPC {
+		return hits, hits >= p.hits && paired(candidate, base, exceeds) == 0
+	}
+	return hits, hits >= p.hits && (!p.medianRequired || exceeds(median(base), median(candidate)))
 }
 
 func (p profile) latencyExceeded(base, candidate int64, floor float64) bool {
@@ -345,12 +352,9 @@ func displayRejectionRates(counts []int64, total int64) []float64 {
 	return rates
 }
 
-func (p profile) rejectionRow(base, head []trial, phase, role string) (row, error) {
+func (p profile) rejectionRow(base, head []trial, phase, role string) row {
 	a, b := rejectionCounts(base, phase, role), rejectionCounts(head, phase, role)
 	total := int64(p.count)
-	if percent*slices.Max(a) > baselineReject*total {
-		return row{}, fmt.Errorf("%s %s Put: baseline noncommit rate exceeded 1%%", phase, role)
-	}
 	hits := paired(a, b, func(x, y int64) bool {
 		// The validated streams have the same denominator. One half of a
 		// percentage point is one request per 200 scheduled requests.
@@ -360,17 +364,14 @@ func (p profile) rejectionRow(base, head []trial, phase, role string) (row, erro
 	x, y := median(baseRates), median(headRates)
 	return row{Phase: phase, Role: role, Operation: put, Metric: rejectMetric,
 		BaselinePercent: &x, CandidatePercent: &y, BaselineRounds: baseRates,
-		CandidateRounds: headRates, Hits: hits, Regression: hits >= p.hits}, nil
+		CandidateRounds: headRates, Hits: hits, Regression: hits >= p.hits}
 }
 
 func (p profile) roleRows(base, head []trial, phase, role string) ([]row, error) {
 	if p.name != GRPC {
 		return p.roleLatencies(base, head, phase, role, false)
 	}
-	outcome, err := p.rejectionRow(base, head, phase, role)
-	if err != nil {
-		return nil, err
-	}
+	outcome := p.rejectionRow(base, head, phase, role)
 	putLatencyUnavailable := slices.Contains(outcome.CandidateRounds, percent)
 	if putLatencyUnavailable && !outcome.Regression {
 		return nil, fmt.Errorf("%s %s Put: no successful samples in a candidate round without a confirmed noncommit regression", phase, role)
@@ -434,6 +435,10 @@ func (p profile) table(rows []row) string {
 	if p.name == API {
 		fmt.Fprintf(&output, "%d paired rounds, %d samples per operation and endpoint per phase. A regression must exceed the ratio and absolute floor in at least %d pairs. The reported latency is the median of each side's round percentiles.\n\n", p.rounds, p.count, p.hits)
 	}
+	if p.name == GRPC {
+		fmt.Fprintf(&output, "A latency regression requires at least %d candidate breaches and no baseline breach in the opposite direction.\n\n", p.hits)
+	}
+	writeBaselineNoncommitWarnings(&output, rows)
 	output.WriteString("| Phase | Endpoint | API | Metric | Base | Candidate | Breached pairs | Result |\n")
 	output.WriteString("|---|---|---|---|---:|---:|---:|---|\n")
 	for _, r := range rows {
@@ -456,4 +461,16 @@ func (p profile) table(rows []row) string {
 			r.Phase, r.Role, r.Operation, r.Metric, *x, unit, candidate, pairs, result)
 	}
 	return output.String()
+}
+
+func writeBaselineNoncommitWarnings(output *strings.Builder, rows []row) {
+	for _, r := range rows {
+		if r.Metric != rejectMetric || len(r.BaselineRounds) == 0 {
+			continue
+		}
+		if peak := slices.Max(r.BaselineRounds); peak > rejectWarning {
+			fmt.Fprintf(output, "%s %s Put: baseline noncommit exceeded %d%% (max %.3f%%). The verdict uses paired changes.\n\n",
+				r.Phase, r.Role, rejectWarning, peak)
+		}
+	}
 }

@@ -516,27 +516,28 @@ func (p profile) verifyRows(rows []row) error {
 }
 
 func (p profile) validPairedHits(r row) bool {
-	return r.Hits >= 0 && r.Hits <= p.rounds && (p.name == API || r.Regression == (r.Hits >= p.hits))
+	roundLatency := (p.name == API || p.name == GRPC) && r.Metric != rejectMetric
+	return r.Hits >= 0 && r.Hits <= p.rounds && (roundLatency || r.Regression == (r.Hits >= p.hits))
 }
 
 func (p profile) validComparisonValues(r row, missingCandidate bool) bool {
 	if !r.validValues(missingCandidate) {
 		return false
 	}
-	if p.name != API {
+	if missingCandidate || r.Metric == rejectMetric || (p.name != API && p.name != GRPC) {
 		return true
 	}
-	return p.validAPILatency(r)
+	return p.validLatencyComparison(r)
 }
 
-func (p profile) validAPILatency(r row) bool {
+func (p profile) validLatencyComparison(r row) bool {
 	if !p.validLatencyRounds(r.BaselineRoundsMS, *r.BaselineMS) ||
 		!p.validLatencyRounds(r.CandidateRoundsMS, *r.CandidateMS) {
 		return false
 	}
 	for _, point := range p.percentiles {
 		if strings.HasSuffix(r.Metric, fmt.Sprintf(" p%d", point.rank)) {
-			hits, regression := p.apiLatencyOutcome(nanoseconds(r.BaselineRoundsMS), nanoseconds(r.CandidateRoundsMS), point.floor)
+			hits, regression := p.latencyOutcome(nanoseconds(r.BaselineRoundsMS), nanoseconds(r.CandidateRoundsMS), point.floor)
 			return r.Hits == hits && r.Regression == regression
 		}
 	}
@@ -563,7 +564,7 @@ func (r row) validValues(missingCandidate bool) bool {
 		return false
 	}
 	if missingCandidate {
-		return b == nil && r.Hits == 0
+		return b == nil && r.Hits == 0 && !r.Regression
 	}
 	return b != nil && validMeasurement(r.Metric, *b)
 }

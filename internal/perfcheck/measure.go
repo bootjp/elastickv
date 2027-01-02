@@ -57,7 +57,7 @@ type runMetadata struct {
 	Ratio          float64           `json:"ratio_percent"`
 	AbsoluteFloors map[int]float64   `json:"absolute_floors_ms"`
 	RejectFloor    float64           `json:"noncommit_floor_percent,omitempty"`
-	MaxReject      float64           `json:"baseline_noncommit_max_percent,omitempty"`
+	RejectWarning  float64           `json:"baseline_noncommit_warning_percent,omitempty"`
 	RunID          string            `json:"run_id"`
 	RunAttempt     string            `json:"run_attempt"`
 	WorkflowSHA    string            `json:"workflow_sha"`
@@ -128,7 +128,7 @@ func metadata(cfg MeasurementConfig, p profile, driver string) (runMetadata, err
 	inputs := map[string]*string{driver: &m.Tool}
 	if p.name == GRPC {
 		inputs[cfg.Probe] = &m.Probe
-		m.RejectFloor, m.MaxReject = rejectFloor, baselineReject
+		m.RejectFloor, m.RejectWarning = rejectFloor, rejectWarning
 	}
 	for path, target := range inputs {
 		hash, err := digest(path)

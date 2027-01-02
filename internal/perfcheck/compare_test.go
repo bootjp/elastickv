@@ -236,6 +236,96 @@ func TestGRPCTotalPutRejectionIsDiagnosable(t *testing.T) {
 	require.ErrorContains(t, p.verifyRows(rows), "invalid comparison value")
 }
 
+func TestGRPCLatencyRequiresNoBreachesInTheOppositeDirection(t *testing.T) {
+	p, err := selectProfile(GRPC, 0)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name         string
+		lastBaseline int64
+		regression   bool
+	}{
+		{name: "opposite direction stall", lastBaseline: 300_000_000},
+		{name: "two candidate breaches and one neutral pair", lastBaseline: 15_000_000, regression: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, head := fixture(p, 15_000_000), fixture(p, 15_000_000)
+			for i, candidateNS := range []int64{145_000_000, 61_000_000} {
+				for j := range p.count {
+					s := &head[i][degraded][leader][put][j]
+					s.Wire, s.Scheduled = candidateNS, candidateNS
+				}
+			}
+			for j := range p.count {
+				s := &base[2][degraded][leader][put][j]
+				s.Wire, s.Scheduled = tc.lastBaseline, tc.lastBaseline
+			}
+			rows, err := p.compare(base, head)
+			require.NoError(t, err)
+			require.Equal(t, tc.regression, regressions(rows))
+			require.NoError(t, p.verifyRows(rows))
+			for i, r := range rows {
+				if r.signal() == (signal{degraded, leader, put, "wire p99"}) {
+					require.Equal(t, 2, r.Hits)
+					require.Len(t, r.BaselineRoundsMS, p.rounds)
+					rows[i].Regression = !r.Regression
+				}
+			}
+			require.ErrorContains(t, p.verifyRows(rows), "invalid comparison value")
+		})
+	}
+}
+
+func TestGRPCComparesNoncommitsAboveBaselineWarning(t *testing.T) {
+	p, err := selectProfile(GRPC, 0)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name       string
+		counts     [3]int
+		regression bool
+	}{
+		{name: "identical outcomes", counts: [3]int{5, 8, 4}},
+		{name: "recorded candidate improvement", counts: [3]int{3, 1, 0}},
+		{name: "repeatable degradation", counts: [3]int{8, 13, 7}, regression: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, head := fixture(p, 2_000_000), fixture(p, 2_000_000)
+			for i, baselineCount := range [3]int{5, 8, 4} {
+				for j := range baselineCount {
+					s := &base[i][healthy][follower][put][j]
+					s.Outcome, s.Bytes = noncommit, 0
+				}
+				for j := range tc.counts[i] {
+					s := &head[i][healthy][follower][put][j]
+					s.Outcome, s.Bytes = noncommit, 0
+				}
+			}
+			rows, err := p.compare(base, head)
+			require.NoError(t, err)
+			require.NoError(t, p.verifyRows(rows))
+			require.Equal(t, tc.regression, regressions(rows))
+			for _, r := range rows {
+				if r.signal() == (signal{healthy, follower, put, rejectMetric}) {
+					require.Equal(t, []float64{5.0 / 3, 8.0 / 3, 4.0 / 3}, r.BaselineRounds)
+					require.Equal(t, tc.regression, r.Regression)
+				}
+			}
+			require.Contains(t, p.table(rows), "healthy follower Put: baseline noncommit exceeded 1%")
+		})
+	}
+}
+
+func TestGRPCRejectsBaselineWithoutSuccessfulPut(t *testing.T) {
+	p, err := selectProfile(GRPC, 0)
+	require.NoError(t, err)
+	base, head := fixture(p, 2_000_000), fixture(p, 2_000_000)
+	stream := base[0][healthy][follower][put]
+	for i := range stream {
+		stream[i].Outcome, stream[i].Bytes = noncommit, 0
+	}
+	_, err = p.compare(base, head)
+	require.ErrorContains(t, err, "healthy follower Put: no successful samples")
+}
+
 func TestGRPCNoncommitThresholdUsesExactCounts(t *testing.T) {
 	p, err := selectProfile(GRPC, 48)
 	require.NoError(t, err)
