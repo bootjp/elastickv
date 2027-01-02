@@ -126,10 +126,16 @@ func adapterPhase(ctx context.Context, p profile, c *cluster, name string, leade
 	result := streams{leader: {}, follower: {}}
 	var mutex sync.Mutex
 	group, work := errgroup.WithContext(ctx)
-	for role, node := range map[string]int{leader: leaderNode, follower: followerNode} {
-		for _, op := range p.operations {
+	nodes := map[string]int{leader: leaderNode, follower: followerNode}
+	for roleIndex, role := range p.roles {
+		endpoint := c.ports[nodes[role]]
+		for opIndex, op := range p.operations {
+			// Keep each stream's rate while spreading requests evenly across
+			// the interval. A shared start previously synchronized all clients.
+			stream := roleIndex*len(p.operations) + opIndex
+			streamStart := start.Add(p.interval * time.Duration(stream) / time.Duration(len(p.roles)*len(p.operations)))
 			group.Go(func() error {
-				observations, err := adapterWorker(work, p, c.ports[node], op, name+":"+role, start)
+				observations, err := adapterWorker(work, p, endpoint, op, name+":"+role, streamStart)
 				mutex.Lock()
 				result[role][op] = observations
 				mutex.Unlock()

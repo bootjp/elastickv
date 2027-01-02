@@ -39,17 +39,9 @@ func TestVerifyResultRejectsWrongRevisionAndOutput(t *testing.T) {
 		WorkflowSHA: strings.Repeat("c", 40), RunID: "12345", RunAttempt: "2", Tool: strings.Repeat("d", 64),
 		Digests: map[string]string{baseline: strings.Repeat("e", 64), candidate: strings.Repeat("f", 64)}}
 	require.NoError(t, writeJSON(root+"/run.json", m))
-	var rows []row
-	n := 4.0
-	for s := range maps.Keys(p.signals()) {
-		r := row{Phase: s[0], Role: s[1], Operation: s[2], Metric: s[3]}
-		if r.Metric == rejectMetric {
-			r.BaselinePercent, r.CandidatePercent = &n, &n
-		} else {
-			r.BaselineMS, r.CandidateMS = &n, &n
-		}
-		rows = append(rows, r)
-	}
+	trials := fixture(p, 4_000_000)
+	rows, err := p.compare(trials, trials)
+	require.NoError(t, err)
 	require.NoError(t, writeVerdict(root, "PASS", rows, verdict{Result: pass}))
 	got, err := verifyResult(root, m, p, 0)
 	require.NoError(t, err)

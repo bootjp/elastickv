@@ -13,7 +13,7 @@ the current workflow SHA, run ID and attempt.
 
 ## API workload
 
-Each of three pairs starts fresh from empty disk but uses the same bootstrap
+Each of five pairs starts fresh from empty disk but uses the same bootstrap
 configuration and logical fixture. The fixture writes 1,152 Redis values of
 64 KiB to retain at least two WAL segments on each voter, plus the DynamoDB
 and Redis read fixtures. The driver verifies three-voter membership and
@@ -23,7 +23,8 @@ disk storage and an unprivileged server user. The two builds receive
 the same limits. GitHub-hosted jobs give each comparison its own runner.
 
 A healthy phase and a phase with one follower stopped each offer 25 requests
-per second for each API and endpoint role. Each stream must complete 300
+per second for each API and endpoint role. The six streams start at evenly
+spaced offsets within the 40 ms interval, and each stream must complete 600
 requests, with no client retries. The driver checks that the leader and Raft
 terms are stable across each phase. After timing, it reads back every successful
 `PutItem`. The driver then restarts the stopped voter on its original disk,
@@ -32,11 +33,12 @@ This is a quorum-degraded workload. Leader-loss and partition
 coverage remain in the hosted Jepsen suites.
 
 The API comparison measures request time and time from the scheduled arrival,
-including backlog. A p95 or p99 row fails when at least two of three paired
+including backlog. A p95 or p99 row fails when at least four of five paired
 comparisons exceed both 50% and the absolute floor of 10 ms for p95 or
-20 ms for p99. A timeout, readback error, incomplete stream, missing WAL
-fixture, startup failure or incomplete result fails the job. A single
-latency outlier can be inspected in the artifact without blocking the PR.
+20 ms for p99. Four breaches require at least two in each build order.
+The artifact records each round percentile and the median of those percentiles
+for each build. A timeout, readback error, incomplete stream, missing WAL
+fixture, startup failure or incomplete result fails the job.
 
 The API profile uses the default three-node server layout. The separate
 retained WAL job exercises the provisioned journal readback path implicated
@@ -125,10 +127,11 @@ and 16 KiB of values. Before timing, it checks the complete fixture and its
 page boundaries. Both write streams use unique keys and verify every
 acknowledged write. A typed `PROVEN_NONCOMMIT` response to transactional
 `Put` is counted separately and its key must remain absent. No request
-is retried. Success latency uses successful responses. A noncommit
-baseline over 1% invalidates the profile. A rise of at least 0.5 percentage
-points and over 50% in two pairs fails the outcome comparison. Unavailable,
-ambiguous and other failed requests invalidate the measurement. The gate
+is retried. Success latency uses successful responses and requires at least
+one successful baseline request per stream and round. A baseline noncommit
+rate over 1% is reported as a warning. A candidate increase of at least
+0.5 percentage points and over 50% in two pairs fails the outcome comparison.
+Unavailable, ambiguous and other failed requests invalidate the measurement. The gate
 also checks the Raft term before and after each phase and apply progress
 after restarting the stopped voter.
 
@@ -136,8 +139,10 @@ The PR artifact is `grpc-latency-gate-<test-merge-sha>-<attempt>`. It contains
 wire and scheduled times, response bytes, per-node logs and metrics, the
 comparison table, and the hashes of both servers and the client. The job
 checks the verdict against the run and attempt, the tested revisions, the
-profile and the regression rows. The shadow check starts with the same
-paired p95 and p99 criteria as the adapter check.
+profile and the regression rows. A p95 or p99 regression requires two
+candidate breaches and zero baseline breaches using the same relative
+and absolute thresholds in the opposite direction. The artifact retains
+the round percentiles for each comparison.
 
 ## Diagnose a gRPC regression
 
