@@ -10,6 +10,9 @@ Read **`CLAUDE.md`**:
 - **Self-review of code changes**: the five review lenses (data loss, concurrency / distributed failures, performance, data consistency, test coverage). Run them one at a time and record each result in the PR description.
 
 Reviewers, human or automated, check changes against those two sections.
+When a patch and its tests could share a faulty assumption, use the
+[independent review guide](docs/agents/independent-review.md) to compare
+the behavior and verify each finding before reporting it.
 
 ## Workflow
 
