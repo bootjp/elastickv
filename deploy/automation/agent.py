@@ -1033,14 +1033,16 @@ class Runtime:
 
     def roll(self, release, pvcs):
         self.wait(
-            lambda: next(
-                c["image"]
-                for c in self.kube.request(self.sts_path)["spec"]["template"]["spec"][
-                    "containers"
-                ]
-                if c["name"] == "elastickv"
-            )
-            == release["image"],
+            lambda: (
+                next(
+                    c["image"]
+                    for c in self.kube.request(self.sts_path)["spec"]["template"][
+                        "spec"
+                    ]["containers"]
+                    if c["name"] == "elastickv"
+                )
+                == release["image"]
+            ),
             300,
         )
         template = self.kube.request(self.sts_path)
@@ -1050,10 +1052,12 @@ class Runtime:
         ):
             raise UnsafeState("Requires exactly three OnDelete voters")
         self.wait(
-            lambda: self.kube.request(self.sts_path)
-            .get("status", {})
-            .get("observedGeneration", 0)
-            >= template["metadata"]["generation"],
+            lambda: (
+                self.kube.request(self.sts_path)
+                .get("status", {})
+                .get("observedGeneration", 0)
+                >= template["metadata"]["generation"]
+            ),
             120,
         )
         revision = self.kube.request(self.sts_path)["status"]["updateRevision"]
@@ -1097,9 +1101,11 @@ class Runtime:
                 )
                 return
             leader = self.wait(
-                lambda: self.rollback_quorum(self.pods(), pvcs)
-                if transaction.get("phase") == "rollback"
-                else self.quorum(self.pods()),
+                lambda: (
+                    self.rollback_quorum(self.pods(), pvcs)
+                    if transaction.get("phase") == "rollback"
+                    else self.quorum(self.pods())
+                ),
                 120,
             )
             unhealthy = [name for name, p in pods.items() if not pod_ready(p)]

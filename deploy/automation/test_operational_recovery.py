@@ -169,8 +169,8 @@ class RollbackRecoveryTests(unittest.TestCase):
         runtime.pods = Mock(side_effect=lambda: copy.deepcopy(pods))
         runtime.pvcs = Mock(return_value={"data": "retained"})
         runtime.canary = Mock()
-        runtime.wait = lambda predicate, timeout: predicate() or (_ for _ in ()).throw(
-            agent.ReleaseError("predicate false")
+        runtime.wait = lambda predicate, timeout: (
+            predicate() or (_ for _ in ()).throw(agent.ReleaseError("predicate false"))
         )
         overrides = {}
 

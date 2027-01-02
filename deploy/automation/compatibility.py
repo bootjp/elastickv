@@ -322,12 +322,14 @@ class Runner:
         if self.optional(self.sts):
             self.kube.request(self.sts, "DELETE", {"propagationPolicy": "Foreground"})
         self.wait(
-            lambda: not [
-                p
-                for p in self.kube.request(self.core + "/pods")["items"]
-                if p["metadata"].get("labels", {}).get("app.kubernetes.io/name")
-                == "elastickv"
-            ],
+            lambda: (
+                not [
+                    p
+                    for p in self.kube.request(self.core + "/pods")["items"]
+                    if p["metadata"].get("labels", {}).get("app.kubernetes.io/name")
+                    == "elastickv"
+                ]
+            ),
             180,
         )
         self.volumes()
@@ -417,14 +419,16 @@ class Runner:
             "/apis/apps/v1/namespaces/" + NS + "/statefulsets", "POST", sts
         )
         self.wait(
-            lambda: len(self.kube.request(self.core + "/pods")["items"]) >= 3
-            and sum(
-                agent.pod_ready(p)
-                for p in self.kube.request(self.core + "/pods")["items"]
-                if p["metadata"].get("labels", {}).get("app.kubernetes.io/name")
-                == "elastickv"
-            )
-            == 3,
+            lambda: (
+                len(self.kube.request(self.core + "/pods")["items"]) >= 3
+                and sum(
+                    agent.pod_ready(p)
+                    for p in self.kube.request(self.core + "/pods")["items"]
+                    if p["metadata"].get("labels", {}).get("app.kubernetes.io/name")
+                    == "elastickv"
+                )
+                == 3
+            ),
             600,
         )
         job = copy.deepcopy(assets["validator"])

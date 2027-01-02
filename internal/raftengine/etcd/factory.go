@@ -22,6 +22,9 @@ type FactoryConfig struct {
 	mvccRecovery       *MVCCRecovery
 	peerMVCCAuth       *MVCCPeerAuthentication
 
+	// AsyncMVCCStorage is ignored. Retained WAL comparisons compile the base
+	// revision's tests, which still initialize this field.
+	AsyncMVCCStorage        bool
 	QuorumWriteRoster       *QuorumWriteRoster
 	testBeforeStorageAppend func([]*raftpb.Entry)
 	// BootstrapStartup configures protected transport before any RawNode or

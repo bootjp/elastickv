@@ -18,6 +18,7 @@ import (
 )
 
 func TestRemoveServerDeliversCommitAfterPeerTeardown(t *testing.T) {
+	t.Setenv(dispatcherLanesEnvVar, "0")
 	for _, stream := range []string{"0", "1"} {
 		t.Run("stream="+stream, func(t *testing.T) {
 			t.Setenv(sendStreamEnabledEnvVar, stream)

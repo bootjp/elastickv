@@ -116,6 +116,8 @@ const (
 	// types not classified as heartbeat/replication/snapshot (e.g. surprise
 	// locally-addressed control types). Small buffer: traffic volume is tiny.
 	defaultOtherLaneBufPerPeer = 16
+	// Retained WAL comparisons compile the base revision's in-package tests.
+	dispatcherLanesEnvVar = "ELASTICKV_RAFT_DISPATCHER_LANES"
 	// preVoteEnvVar permits an operator to temporarily disable raft
 	// pre-vote during manual quorum recovery. It defaults to enabled.
 	preVoteEnvVar = "ELASTICKV_RAFT_PRE_VOTE"
@@ -6090,6 +6092,14 @@ func snapshotEveryFromEnv() uint64 {
 		return 1
 	}
 	return n
+}
+
+// dispatcherLanesEnabledFromEnv keeps the base revision's tests buildable for
+// retained WAL comparisons. Transport startup always enables multiple lanes.
+//
+//nolint:unused // The retained WAL overlay supplies the caller from the base revision.
+func dispatcherLanesEnabledFromEnv() bool {
+	return true
 }
 
 func preVoteEnabledFromEnv() bool {
