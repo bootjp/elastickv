@@ -167,7 +167,50 @@ newer writes.
 The full-readback benchmark control is for healthy replicas. A successful
 storage benchmark alone does not demonstrate a safe rollout.
 
-## Run the three-process quorum write experiment
+## Enable quorum write completion
+
+On each replica of an authenticated three-voter MVCC group, deploy a binary
+supporting quorum write receipts and use the existing async storage, peer
+authentication, WAL v2 and synchronous FSM apply settings. Set
+`ELASTICKV_MVCC_QUORUM_WRITE_ROSTER` to the path of a shared read-only JSON file.
+An unset variable leaves the ordinary completion path in use. Groups absent
+from the file also use ordinary completion. Protected native-admission groups,
+joint configurations, and groups with learners do not use quorum completion.
+
+Use each replica's authenticated WAL v2 commit record
+(`mvcc-wal.commit` under its Raft data directory) to obtain the numeric
+`Binding.Group` and `Binding.Replica` and the 16-byte `Binding.Lineage` and
+`Binding.Generation`. Check the records against the deployed group and trust
+inventory. Encode the byte arrays as 32 hexadecimal characters, preserving
+byte order. The outer object is keyed by the numeric group ID as a string.
+Each `voters` object is keyed by numeric replica ID as a string.
+
+```json
+{
+  "1": {
+    "lineage": "01000000000000000000000000000000",
+    "voters": {
+      "1": "11000000000000000000000000000000",
+      "2": "22000000000000000000000000000000",
+      "3": "33000000000000000000000000000000"
+    }
+  }
+}
+```
+
+The file contains identifiers only. Peer signatures use the existing local
+Raft signing keys. The bounded gRPC receipt queue is independent of ordinary
+Raft message ordering. Mixed versions, missing receipts and stale pins fall
+back to local WAL and normal apply. Installing a received snapshot suspends
+receipt participation on that replica. Refresh its pin from the replacement
+WAL and restart with the new roster after checking membership and health.
+
+For rollout, distribute the binary first with the option unset. Enable the
+same roster on the three nodes using a follower-first rolling restart. To
+disable, remove the roster setting and roll the three nodes again. The WAL conversion and binary downgrade procedures above
+still apply separately.
+
+## Test quorum write completion on three processes
 
 Using the observer modfile and overlay from above:
 
@@ -179,8 +222,8 @@ go test -modfile="$out/walobserver/observer.mod" \
 
 The test starts three independent replicas on loopback with separate Raft WAL
 and Pebble directories. It uses the real RawKV and TransactionalKV gRPC
-handlers. A separate, bounded test channel carries signed follower results to
-the Raft owner. No server flag enables the experiment.
+handlers and the production gRPC peer receipt path. Test controls delay or
+hold the leader WAL append and suppress or replay delivery of receipts.
 
 Followers share a terminal point-write result after authentication of the
 WAL v2 committed prefix, successful MVCC apply with sync enabled, and

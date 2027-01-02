@@ -6,12 +6,24 @@ import pb "github.com/bootjp/elastickv/proto"
 // point mutation. Raft calls it on the apply worker after normal apply returns.
 // A deduplicated no-op without this entry's durable marker falls back.
 func (f *kvFSM) CanShareQuorumWriteSuccess(payload []byte) bool {
-	syncMode, ok := f.store.(interface{ FSMApplySyncModeLabel() string })
-	if !ok || syncMode.FSMApplySyncModeLabel() != "sync" || !quorumPointWritePayload(payload) {
+	if !f.CanAttemptQuorumWriteSuccess(payload) {
 		return false
 	}
 	applied, found, err := f.LastAppliedIndex()
 	return err == nil && found && applied == f.pendingApplyIdx
+}
+
+// QuorumWriteSyncEnabled checks the local apply mode before the Raft engine
+// installs the receipt link.
+func (f *kvFSM) QuorumWriteSyncEnabled() bool {
+	syncMode, ok := f.store.(interface{ FSMApplySyncModeLabel() string })
+	return ok && syncMode.FSMApplySyncModeLabel() == "sync"
+}
+
+// CanAttemptQuorumWriteSuccess checks the same operation boundary before
+// collecting receipts that an eventual local apply would have to confirm.
+func (f *kvFSM) CanAttemptQuorumWriteSuccess(payload []byte) bool {
+	return f.QuorumWriteSyncEnabled() && quorumPointWritePayload(payload)
 }
 
 func quorumPointWritePayload(payload []byte) bool {

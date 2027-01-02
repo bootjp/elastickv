@@ -162,9 +162,15 @@ func TestQuorumWriteDivergenceBlocksAppliedPublication(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newCommittedQuorumWrite(t)
 			before := f.engine.AppliedIndex()
+			acknowledgements := 0
+			f.engine.phases.QuorumWriteAcknowledged = func() { acknowledgements++ }
 			f.engine.receiveQuorumWrite(f.first)
+			f.engine.receiveQuorumWrite(f.first)
+			require.Zero(t, acknowledgements)
 			f.engine.receiveQuorumWrite(f.second)
 			f.requireSuccess(t)
+			f.engine.receiveQuorumWrite(f.second)
+			require.Equal(t, 1, acknowledgements)
 			receipt := normalApplyReceipt{index: f.first.Index, data: f.data, shareQuorumSuccess: true}
 			tc.change(&receipt)
 			err := f.engine.publishPipelineReceipts([]normalApplyReceipt{receipt})

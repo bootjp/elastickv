@@ -37,7 +37,7 @@
 (defn invoke!
   "Invoke op against sqs-client, returning the parsed response.
    Throws ex-info on any error (SQS API error or transport failure).
-   ex-data: :type (SQS __type), :category (anomaly), :resp (raw)."
+   ex-data includes the operation, AWS request ID when present, error type, anomaly category and response."
   [sqs op request]
   (let [resp (aws/invoke sqs {:op op :request request})]
     (if (anomaly? resp)
@@ -51,9 +51,13 @@
                          (:cognitect.anomalies/message resp)
                          "")]
         (throw (ex-info (str "SQS " (or err-type category) ": " msg)
-                        {:type     err-type
-                         :category category
-                         :resp     resp})))
+                        {:type           err-type
+                         :category       category
+                         :sqs-operation  op
+                         :sqs-request-id (or (:RequestId resp)
+                                             (get-in resp [:ErrorResponse :RequestId])
+                                             (get-in (meta resp) [:http-response :headers "x-amzn-requestid"]))
+                         :resp           resp})))
       resp)))
 
 (defn build-test

@@ -23,9 +23,13 @@ jobs:
       GOTOOLCHAIN: local
       GOMAXPROCS: '2'
       BASE: ${{ inputs.baseline || github.event.pull_request.base.sha || github.event.before }}
+      CANDIDATE: ${{ github.sha }}
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 2
           persist-credentials: false
           path: candidate
       - uses: actions/checkout@v7
@@ -37,10 +41,21 @@ jobs:
         with:
           go-version-file: candidate/go.mod
           cache-dependency-path: candidate/go.sum
-      - name: Test comparison rules
-        run: python3 -B -m unittest discover -s candidate/scripts -p test_api_latency.py
-      - name: Compare Redis and DynamoDB client latencies
-        run: python3 candidate/scripts/api_latency.py
+      - name: Run the paired Go comparison
+        run: |
+          set -euo pipefail
+          harness=baseline
+          if [[ ! -f baseline/cmd/perfcheck/main.go ]]; then
+            harness=candidate
+          fi
+          (
+            cd "$harness"
+            go test ./internal/perfcheck/... ./cmd/perfcheck
+            go build -mod=readonly -o "$RUNNER_TEMP/perfcheck" ./cmd/perfcheck
+          )
+          "$RUNNER_TEMP/perfcheck" run --profile standalone \
+            --baseline baseline --candidate candidate --base-sha "$BASE" --candidate-sha "$CANDIDATE" \
+            --scratch "$RUNNER_TEMP/perf-build" --output results
       - uses: actions/upload-artifact@v7
         if: always()
         with:

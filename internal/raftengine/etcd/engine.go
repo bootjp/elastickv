@@ -256,20 +256,21 @@ type OpenConfig struct {
 
 	ProtectedLearnerCandidate ProtectedLearnerCandidate
 
-	asyncMVCCStorage       bool
-	quorumWriteExperiment  *quorumWriteLink
-	asyncSnapshotView      *pipelineSnapshotStorageView
-	receivedConfiguration  *receivedSnapshotConfiguration
-	receivedCommit         uint64
-	namespaceOwnership     io.Closer
-	namespaceRecovery      NamespaceRecoveryVerifier
-	directoryOwnership     *RaftDirectoryOwnership
-	mvccStartupCertificate *mvccStartupCertificate
-	mvccWALJournal         *mvccWALJournal
-	peerMVCCAuth           *MVCCPeerAuthentication
-	factoryTransport       bool
-	GroupID                uint64
-	NativeAdmission        raftengine.NativeAdmission
+	asyncMVCCStorage        bool
+	testBeforeStorageAppend func([]*raftpb.Entry)
+	quorumWriteRoster       *QuorumWriteRoster
+	asyncSnapshotView       *pipelineSnapshotStorageView
+	receivedConfiguration   *receivedSnapshotConfiguration
+	receivedCommit          uint64
+	namespaceOwnership      io.Closer
+	namespaceRecovery       NamespaceRecoveryVerifier
+	directoryOwnership      *RaftDirectoryOwnership
+	mvccStartupCertificate  *mvccStartupCertificate
+	mvccWALJournal          *mvccWALJournal
+	peerMVCCAuth            *MVCCPeerAuthentication
+	factoryTransport        bool
+	GroupID                 uint64
+	NativeAdmission         raftengine.NativeAdmission
 	// RecoveredAdmission runs synchronously after native startup replay and
 	// durable applied-index publication, before inbound delivery is enabled.
 	// It requires independently bound native WAL identity; nil keeps legacy startup.
@@ -1212,6 +1213,7 @@ func (e *Engine) initTransport(cfg OpenConfig) {
 		return
 	}
 	e.transport.protocol = e.protocol
+	e.installQuorumWriteTransport(cfg.quorumWriteRoster)
 	e.transport.setSnapshotRoutesRequired(e.requiresMVCCSnapshotRoutes())
 	for id, update := range e.snapshotAddressUpdates {
 		if peer, ok := e.peers[id]; ok {

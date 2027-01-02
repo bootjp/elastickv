@@ -179,6 +179,7 @@ func TestAuthenticatedAsyncMVCCSnapshotPublishesAndRecoversRoutes(t *testing.T) 
 	require.NoError(t, err)
 	require.Equal(t, moved, route.Address)
 	require.NoError(t, e.Close())
+	require.True(t, e.storagePipeline.quorumWrites.suspended, "exchanging the WAL must suspend receipt participation")
 	require.NoError(t, st.Close())
 
 	// Simulate losing the separate peer-file publication after generation
