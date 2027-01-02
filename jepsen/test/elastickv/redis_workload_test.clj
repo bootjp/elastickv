@@ -2,7 +2,9 @@
   (:require [clojure.test :refer :all]
             [elastickv.redis-workload :as workload]
             [elastickv.elle-checker :as elle]
-            [jepsen.redis.client :as rc]))
+            [jepsen.redis.client :as rc]
+            [taoensso.carmine.protocol :as protocol])
+  (:import [java.io ByteArrayInputStream DataInputStream]))
 
 (deftest complete-mops-parses-reads
   (let [op     {:type :invoke
@@ -102,7 +104,7 @@
 
 (deftest one-ambiguous-slot-cannot-hide-a-definitive-wrongtype
   (let [call {:type :invoke :f :txn :process 0 :value [[:append 1 7] [:append 2 8]]}
-        errors (mapv #(ex-info % {}) ["NOTLEADER" "WRONGTYPE"])
+        errors [(ex-info "NOTLEADER" {}) (ex-info "WRONGTYPE" {:prefix :redis})]
         reply (#'workload/complete-exec-results nil call errors)
         read-op {:type :ok :f :txn :process 1 :value [[:r 2 [8]]]}]
     (is (= [:notleader :wrongtype] (mapv :error (:exec-errors reply))))
@@ -116,3 +118,25 @@
                   (:valid? (elle/check-exec-replies {:valid? true} [call reply]))))]
     (is (false? (check [1 1])))
     (is (true? (check [1 2])))))
+
+(deftest all-error-exec-can-be-checked-as-an-indeterminate-transaction
+  (let [uncertain {:type :invoke :process 0 :f :txn :value [[:append 7 1] [:append 7 2]]}
+        reply (fn [message]
+                (let [wire (format "*2\r\n-%s\r\n-%s\r\n" message message)]
+                  (with-open [in (DataInputStream. (ByteArrayInputStream. (.getBytes wire "UTF-8")))]
+                    (#'workload/complete-exec-results nil uncertain
+                                                      (protocol/get-unparsed-reply in {})))))
+        committed {:type :invoke :process 1 :f :txn :value [[:append 7 3]]}
+        ok (assoc committed :type :ok :exec-lengths {0 3})
+        read-op {:type :invoke :process 2 :f :txn :value [[:r 7 nil]]}
+        check (fn [exec-reply values]
+                (elle/check-exec-replies
+                  {:valid? true}
+                  [uncertain exec-reply committed ok read-op
+                   (assoc read-op :type :ok :value [[:r 7 values]])]))
+        unknown (reply "ERR operation outcome unknown")
+        other-error (reply "ERR value is not an integer or out of range")]
+    (is (= :info (:type unknown)))
+    (is (= true (:valid? (check unknown [1 2 3]))))
+    (is (= false (:valid? (check unknown [1 3]))))
+    (is (= :unknown (:valid? (check other-error [1 2 3]))))))

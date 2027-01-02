@@ -38,11 +38,12 @@
         msg    (or (.getMessage e) "")
         upper  (str/upper-case msg)]
     (cond
+      (and (= :err prefix) (= "ERR operation outcome unknown" msg)) :outcome-unknown
+      (str/starts-with? upper "WRONGTYPE") :wrongtype
       prefix prefix
       (str/starts-with? upper "NOTLEADER") :notleader
       (str/starts-with? upper "MOVED")     :moved
       (str/starts-with? upper "ASK")       :ask
-      (str/starts-with? upper "WRONGTYPE") :wrongtype
       (str/starts-with? upper "ERR")       :err
       :else                                :exec-error)))
 
