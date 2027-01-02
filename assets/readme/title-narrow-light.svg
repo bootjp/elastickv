@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="324" height="108" viewBox="0 0 324 108">
+<title>Elastickv</title>
+<style>
+  text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  .ink { fill: #111827; }
+  .muted { fill: #465570; }
+  .emphasis { fill: #1844a5; }
+  .frame { fill: #f0f2f7; stroke: #ccd5e4; }
+  .plot { fill: #fafafc; stroke: #ccd5e4; }
+  .cell { fill: #f9fbff; stroke: #6e809e; }
+  .blue { fill: #e2ebff; stroke: #2563eb; }
+  .grid { fill: none; stroke: #ccd5e4; }
+  .flow, .replicate, .dashed { fill: none; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }
+  .flow { stroke: #6e809e; }
+  .replicate { stroke: #2563eb; }
+  .dashed { stroke: #6e809e; stroke-dasharray: 4 4; }
+  .flow-tip { fill: #6e809e; }
+  .replicate-tip { fill: #2563eb; }
+  .register { fill: #fafafc; stroke: #2563eb; stroke-width: 1.5; }
+  .contact { fill: #2563eb; }
+</style>
+<rect x="0.5" y="0.5" width="323" height="107" rx="8" class="frame"/>
+<text x="17" y="67" font-size="39" text-anchor="start" font-weight="650" class="ink">Elastickv</text>
+<g transform="translate(198 22) scale(0.6)">
+<path d="M0 54H34V14H90M34 54H90M34 54V94H90" class="replicate"/>
+<circle cx="2" cy="54" r="3" class="contact"/>
+<circle cx="34" cy="54" r="3" class="contact"/>
+<rect x="90" y="3" width="91" height="22" rx="3" class="register"/>
+<path d="M104 9v10m9-10v10m9-10v10m9-10v10" class="grid"/>
+<path d="M140 14h18" class="replicate"/>
+<circle cx="169" cy="14" r="2.3" class="contact"/>
+<rect x="90" y="43" width="91" height="22" rx="3" class="blue"/>
+<path d="M104 49v10m9-10v10m9-10v10m9-10v10" class="grid"/>
+<path d="M140 54h18" class="replicate"/>
+<circle cx="169" cy="54" r="2.3" class="contact"/>
+<rect x="90" y="83" width="91" height="22" rx="3" class="register"/>
+<path d="M104 89v10m9-10v10m9-10v10m9-10v10" class="grid"/>
+<path d="M140 94h18" class="replicate"/>
+<circle cx="169" cy="94" r="2.3" class="contact"/>
+</g>
+</svg>

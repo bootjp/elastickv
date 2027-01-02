@@ -1,4 +1,9 @@
-# Elastickv
+<h1>
+<a id="elastickv"></a>
+<!-- draw-readme:title -->
+<picture><source media="(min-width: 481px)" srcset="assets/readme/hide.svg" width="0" height="0"><source media="(prefers-color-scheme: dark)" srcset="assets/readme/title-narrow-dark.svg"><img src="assets/readme/title-narrow-light.svg" width="100%" align="absbottom" alt=""></picture><picture><source media="(max-width: 480px), (min-width: 668px) and (max-width: 767px), (min-width: 932px)" srcset="assets/readme/hide.svg" width="0" height="0"><source media="(prefers-color-scheme: dark)" srcset="assets/readme/title-compact-dark.svg"><img src="assets/readme/title-compact-light.svg" width="100%" align="absbottom" alt=""></picture><picture><source media="(max-width: 667px), (min-width: 768px) and (max-width: 931px), (min-width: 1266px)" srcset="assets/readme/hide.svg" width="0" height="0"><source media="(prefers-color-scheme: dark)" srcset="assets/readme/title-mid-dark.svg"><img src="assets/readme/title-mid-light.svg" width="100%" align="absbottom" alt=""></picture><picture><source media="(max-width: 1265px)" srcset="assets/readme/hide.svg" width="0" height="0"><source media="(prefers-color-scheme: dark)" srcset="assets/readme/title-dark.svg"><img src="assets/readme/title-light.svg" align="absbottom" alt="Elastickv"></picture>
+<!-- /draw-readme -->
+</h1>
 
 ## Overview
 
@@ -97,29 +102,11 @@ the original listener settings and the same node ID and data directory.
 Elastickv presents several APIs over a shared sharded KV engine.
 The routing layer selects the Raft group that owns a key range; each data group replicates its own log and applies committed changes to local MVCC storage.
 
-```mermaid
-flowchart TB
-  apps["Applications and existing clients"]
-  apis["Protocol adapters: Redis / DynamoDB / S3 / SQS / gRPC"]
-  routing["Shard routing and transaction coordination"]
-  catalog["Route catalog: key ranges → Raft groups"]
-  subgraph group["One Raft group, replicated across nodes"]
-    leader["Leader replica"]
-    follower1["Follower replica"]
-    follower2["Follower replica"]
-    disk1[("Local MVCC storage")]
-    disk2[("Local MVCC storage")]
-    disk3[("Local MVCC storage")]
-    leader --> disk1
-    follower1 --> disk2
-    follower2 --> disk3
-    leader -->|"Raft replication"| follower1
-    leader -->|"Raft replication"| follower2
-  end
-  apps --> apis --> routing
-  catalog -.->|"Routing metadata"| routing
-  routing -->|"Writes to owning group"| leader
-```
+<p>
+<!-- draw-readme:architecture -->
+<picture><source media="(min-width: 481px)" srcset="assets/readme/hide.svg" width="0" height="0"><source media="(prefers-color-scheme: dark)" srcset="assets/readme/architecture-narrow-dark.svg"><img src="assets/readme/architecture-narrow-light.svg" width="100%" align="absbottom" alt=""></picture><picture><source media="(max-width: 480px), (min-width: 668px) and (max-width: 767px), (min-width: 932px)" srcset="assets/readme/hide.svg" width="0" height="0"><source media="(prefers-color-scheme: dark)" srcset="assets/readme/architecture-compact-dark.svg"><img src="assets/readme/architecture-compact-light.svg" width="100%" align="absbottom" alt=""></picture><picture><source media="(max-width: 667px), (min-width: 768px) and (max-width: 931px), (min-width: 1266px)" srcset="assets/readme/hide.svg" width="0" height="0"><source media="(prefers-color-scheme: dark)" srcset="assets/readme/architecture-mid-dark.svg"><img src="assets/readme/architecture-mid-light.svg" width="100%" align="absbottom" alt=""></picture><picture><source media="(max-width: 1265px)" srcset="assets/readme/hide.svg" width="0" height="0"><source media="(prefers-color-scheme: dark)" srcset="assets/readme/architecture-dark.svg"><img src="assets/readme/architecture-light.svg" align="absbottom" alt="Architecture. Applications and existing clients send requests through the protocol adapters (Redis / DynamoDB / S3 / SQS / gRPC) to shard routing and transaction coordination. Route catalog: key ranges → Raft groups. The catalog supplies routing metadata to the routing layer. Writes go to the owning group's leader replica. One Raft group, replicated across nodes, is shown. Raft replication carries the leader's writes to both follower replicas. The leader and each follower apply committed changes to their own local MVCC storage."></picture>
+<!-- /draw-readme -->
+</p>
 
 A node can host replicas for multiple Raft groups.
 The route catalog is itself persisted through the default Raft group; nodes cache it for routing.

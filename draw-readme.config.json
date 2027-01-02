@@ -1,0 +1,10 @@
+{
+  "figures": {
+    "title": {
+      "alt": "Elastickv"
+    },
+    "architecture": {
+      "alt": "Architecture. Applications and existing clients send requests through the protocol adapters (Redis / DynamoDB / S3 / SQS / gRPC) to shard routing and transaction coordination. Route catalog: key ranges → Raft groups. The catalog supplies routing metadata to the routing layer. Writes go to the owning group's leader replica. One Raft group, replicated across nodes, is shown. Raft replication carries the leader's writes to both follower replicas. The leader and each follower apply committed changes to their own local MVCC storage."
+    }
+  }
+}
