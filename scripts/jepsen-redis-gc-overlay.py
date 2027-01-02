@@ -33,7 +33,7 @@ overlay("internal/server/background.go", [
 ])
 overlay("kv/redis_fence_gc_worker.go", [
     ("var physicalCursor []byte", "var physicalCursor []byte\n\tvar activationObserved bool"),
-    ("err := runRedisFenceGCStep(ctx, group, &physicalCursor, catalogGroupID)",
+    ("return runRedisFenceGCStep(ctx, group, &physicalCursor, catalogGroupID)",
      """err := runRedisFenceGCStep(store.JepsenRedisFenceGCContext(ctx, groupID), group, &physicalCursor, catalogGroupID)
         if !activationObserved {
             if reader, ok := group.Store.(store.RedisFenceGCStateReader); ok {
@@ -42,7 +42,8 @@ overlay("kv/redis_fence_gc_worker.go", [
                     activationObserved = true
                 }
             }
-        }"""),
+        }
+        return err"""),
 ])
 overlay("store/redis_fence_gc.go", [
     ('\t"math"\n', '\t"math"\n\t"log/slog"\n'),

@@ -88,6 +88,10 @@ func decodeV4ParticipantHold(payload []byte) (V4ParticipantHoldCommand, error) {
 
 // V4ParticipantPayloadScope is used by native maintenance admission.
 func V4ParticipantPayloadScope(payload []byte) (raftbootstrap.Witness, bool, error) {
+	if bytes.HasPrefix(payload, []byte(protectedRedisFenceGCFrame)) {
+		c, err := decodeProtectedRedisFenceGC(payload)
+		return c.Witness, true, err
+	}
 	if bytes.HasPrefix(payload, []byte(v4ParticipantHoldFrame)) {
 		c, err := decodeV4ParticipantHold(payload)
 		return c.Witness, true, err

@@ -317,12 +317,13 @@ func isTerminalProxyTxnError(err error) bool {
 
 func isRedisReadFenceUnavailable(err error) bool {
 	var reply redis.Error
-	return errors.Is(err, kv.ErrTSOCommitFloorUnavailable) ||
+	return errors.IsAny(err, kv.ErrTSOCommitFloorUnavailable, kv.ErrSnapshotPrepareDrainPending) ||
 		(errors.As(err, &reply) && reply.Error() == redisReadFenceUnavailableReply)
 }
 
 func isRedisExecTerminalProxyError(err error) bool {
 	return isExactRedisExecTerminalProxyError(err, errRedisExecRouteChangedAfterAmbiguousAttempt) ||
+		isExactRedisExecTerminalProxyError(err, errRedisAdmission) ||
 		isExactRedisExecTerminalProxyError(err, errRedisExecSplitShardLeaders) ||
 		isExactRedisExecTerminalProxyError(err, errRedisForwardingRoutePending)
 }

@@ -100,7 +100,12 @@ func (e *Engine) observeRedisFenceGC(request *pb.EtcdRaftRedisFenceGCProbe) bool
 
 func redisFenceGCProtocolMatches(local, requested uint32) bool {
 	return local != 0 && (requested == local ||
-		(local == raftengine.RedisTxnCleanupProtocolVersion && requested == raftengine.LegacyFenceProtectionProtocolVersion))
+		(local == raftengine.RedisTxnCleanupProtocolVersion && requested == raftengine.LegacyFenceProtectionProtocolVersion) ||
+		(local == raftengine.ProtectedRedisFenceGCProtocolVersion && requested == raftengine.V4RedisFenceFloorProtocolVersion))
+}
+
+func isProtectedRedisFenceGCProtocol(protocol uint32) bool {
+	return protocol == raftengine.V4RedisFenceFloorProtocolVersion || protocol == raftengine.ProtectedRedisFenceGCProtocolVersion
 }
 
 // VerifyRedisFenceGC obtains fresh confirmations for every applied member,
@@ -118,7 +123,7 @@ func (e *Engine) VerifyRedisFenceGCReplicas(ctx context.Context, term uint64) (u
 
 func (e *Engine) verifyRedisFenceGC(ctx context.Context, term uint64, requireLeader bool) (uint64, error) {
 	protocol := e.redisFenceGCProtocol()
-	if protocol == raftengine.V4RedisFenceFloorProtocolVersion {
+	if isProtectedRedisFenceGCProtocol(protocol) {
 		return 0, errors.WithStack(errRedisFenceGCCapabilityUnconfirmed)
 	}
 	if protocol == raftengine.RedisTxnCleanupProtocolVersion {
@@ -131,10 +136,20 @@ func (e *Engine) verifyRedisFenceGC(ctx context.Context, term uint64, requireLea
 // protected V4 participant appends a floor-bearing entry.
 func (e *Engine) VerifyV4RedisFenceFloor(ctx context.Context, term uint64) (uint64, error) {
 	const version = raftengine.V4RedisFenceFloorProtocolVersion
-	if e.redisFenceGCProtocol() != version {
+	if !redisFenceGCProtocolMatches(e.redisFenceGCProtocol(), version) {
 		return 0, errors.WithStack(errRedisFenceGCCapabilityUnconfirmed)
 	}
 	return e.verifyInternalRecordProtocol(ctx, term, true, version)
+}
+
+// VerifyProtectedRedisFenceGC checks every voter and learner at the same
+// applied configuration. Only the leader may use the result for retirement.
+func (e *Engine) VerifyProtectedRedisFenceGC(ctx context.Context, term uint64, requireLeader bool) (uint64, error) {
+	const version = raftengine.ProtectedRedisFenceGCProtocolVersion
+	if e.redisFenceGCProtocol() != version {
+		return 0, errors.WithStack(errRedisFenceGCCapabilityUnconfirmed)
+	}
+	return e.verifyInternalRecordProtocol(ctx, term, requireLeader, version)
 }
 
 func (e *Engine) VerifyRedisTxnCleanup(ctx context.Context, term uint64) (uint64, error) {

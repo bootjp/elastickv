@@ -138,6 +138,10 @@ func TestWriteRedisError(t *testing.T) {
 			"NOTLEADER read fence: " + raftengine.ErrLeadershipTransferInProgress.Error() + ": " + kv.ErrTSOCommitFloorUnavailable.Error()},
 		{"unavailable read fence has a stable response",
 			errors.Wrap(kv.ErrTSOCommitFloorUnavailable, "read fence: no known leader"), redisReadFenceUnavailableReply},
+		{"pending prepare drain has the same read fence response",
+			errors.Wrap(kv.ErrSnapshotPrepareDrainPending, "group 2"), redisReadFenceUnavailableReply},
+		{"an ambiguous write takes precedence over a pending prepare drain",
+			fmt.Errorf("%w: %w", kv.ErrTransactionOutcomeUnknown, kv.ErrSnapshotPrepareDrainPending), redisOutcomeUnknownReply},
 		{"an ambiguous write takes precedence over an unavailable fence",
 			fmt.Errorf("%w: %w", kv.ErrTransactionOutcomeUnknown, kv.ErrTSOCommitFloorUnavailable), redisOutcomeUnknownReply},
 		{"unknown outcome is not marked safe for leader retry",
@@ -453,16 +457,20 @@ func TestHandleProxyTxnCommandDecodedNotLeader(t *testing.T) {
 
 func TestHandleProxyTxnReadFenceUnavailable(t *testing.T) {
 	t.Parallel()
-	err := decodedRedisReply(redisReadFenceUnavailableReply)
-	cmd := redis.NewCmd(context.Background(), "RPUSH", "k", "v")
-	cmd.SetErr(err)
-	for _, handle := range []func(redcon.Conn) bool{
-		func(c redcon.Conn) bool { return handleProxyTxnError(c, err) },
-		func(c redcon.Conn) bool { return handleProxyTxnCommandError(c, []*redis.Cmd{cmd}) },
+	for _, err := range []error{
+		decodedRedisReply(redisReadFenceUnavailableReply),
+		errors.Wrap(kv.ErrSnapshotPrepareDrainPending, "group 2"),
 	} {
-		c := &captureConn{}
-		if !handle(c) || c.lastErr != redisReadFenceUnavailableReply || c.wroteArray {
-			t.Fatalf("reply = (%q, array=%v)", c.lastErr, c.wroteArray)
+		cmd := redis.NewCmd(context.Background(), "RPUSH", "k", "v")
+		cmd.SetErr(err)
+		for _, handle := range []func(redcon.Conn) bool{
+			func(c redcon.Conn) bool { return handleProxyTxnError(c, err) },
+			func(c redcon.Conn) bool { return handleProxyTxnCommandError(c, []*redis.Cmd{cmd}) },
+		} {
+			c := &captureConn{}
+			if !handle(c) || c.lastErr != redisReadFenceUnavailableReply || c.wroteArray {
+				t.Fatalf("reply = (%q, array=%v)", c.lastErr, c.wroteArray)
+			}
 		}
 	}
 }
@@ -491,5 +499,22 @@ func TestHandleProxyTxnCommandHeavyCommandBusyError(t *testing.T) {
 	}
 	if c.lastErr != errRedisHeavyCommandPoolFull.Error() {
 		t.Fatalf("last error = %q", c.lastErr)
+	}
+}
+
+func TestProxyTxnAdmissionRejectedRemainsATopLevelError(t *testing.T) {
+	t.Parallel()
+	for _, err := range []error{errRedisAdmission, decodedRedisReply(errRedisAdmission.Error())} {
+		cmd := redis.NewCmd(context.Background(), "RPUSH", "k", "v")
+		cmd.SetErr(err)
+		for _, handle := range []func(redcon.Conn) bool{
+			func(c redcon.Conn) bool { return handleProxyTxnError(c, err) },
+			func(c redcon.Conn) bool { return handleProxyTxnCommandError(c, []*redis.Cmd{cmd}) },
+		} {
+			c := &captureConn{}
+			if !handle(c) || c.lastErr != errRedisAdmission.Error() || c.wroteArray {
+				t.Fatalf("reply = (%q, array=%v)", c.lastErr, c.wroteArray)
+			}
+		}
 	}
 }

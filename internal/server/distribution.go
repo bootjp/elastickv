@@ -101,6 +101,7 @@ func startDistributionStartup(in distributionStartupInput) (distributionStartup,
 		return runDistributionCatalogStream(in.ctx, catalogRuntime, catalogWatchConns, in.cfg.Engine)
 	})
 	serverwiring.StartFlusher(in.ctx, in.eg, in.sampler)
+	startProtectedRedisFenceGC(in.ctx, in.eg, catalogRuntime, distCatalog, in.shardGroups, in.readTracker)
 	startKeyVizLeaderTermPublisher(in.ctx, in.eg, in.sampler, in.runtimes)
 	startMemoryWatchdog(in.ctx, in.eg, in.cancel)
 	splitMigrationConnCache := clusterbootstrap.NewBootstrapRuntimeConnCache(in.runtimes)
