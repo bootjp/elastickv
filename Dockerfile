@@ -18,7 +18,7 @@ COPY web/admin/ ./
 # emptyOutDir=true, so only --outDir is forwarded here.
 RUN npm run build -- --outDir /spa/dist
 
-FROM golang:1.26 AS build
+FROM golang:1.27 AS build
 # No direct fallback around the module blocklist.
 ENV GOPROXY=https://golang.flatt.tech
 WORKDIR $GOPATH/src/app
