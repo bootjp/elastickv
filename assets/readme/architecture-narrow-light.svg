@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="324" height="760" viewBox="0 0 324 760">
+<title>Architecture</title>
+<style>
+  text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  .ink { fill: #111827; }
+  .muted { fill: #465570; }
+  .emphasis { fill: #1844a5; }
+  .frame { fill: #f0f2f7; stroke: #ccd5e4; }
+  .plot { fill: #fafafc; stroke: #ccd5e4; }
+  .cell { fill: #f9fbff; stroke: #6e809e; }
+  .blue { fill: #e2ebff; stroke: #2563eb; }
+  .grid { fill: none; stroke: #ccd5e4; }
+  .flow, .replicate, .dashed { fill: none; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }
+  .flow { stroke: #6e809e; }
+  .replicate { stroke: #2563eb; }
+  .dashed { stroke: #6e809e; stroke-dasharray: 4 4; }
+  .flow-tip { fill: #6e809e; }
+  .replicate-tip { fill: #2563eb; }
+  .register { fill: #fafafc; stroke: #2563eb; stroke-width: 1.5; }
+  .contact { fill: #2563eb; }
+</style>
+<rect x="0.5" y="0.5" width="323" height="759" rx="8" class="frame"/>
+<rect x="12" y="408" width="300" height="339" rx="6" class="plot"/>
+<path d="M162 56V75M162 361V408M162 462V477" class="flow"/>
+<path d="M158 69l4 6 4-6z" class="flow-tip"/>
+<path d="M158 402l4 6 4-6z" class="flow-tip"/>
+<path d="M158 471l4 6 4-6z" class="flow-tip"/>
+<path d="M26 122H16V331H42" class="flow"/>
+<path d="M37 327l6 4-6 4z" class="flow-tip"/>
+<path d="M162 237V302" class="dashed"/>
+<path d="M158 296l4 6 4-6z" class="flow-tip"/>
+<text x="174" y="271" font-size="17" text-anchor="start" font-weight="450" class="muted">Routing metadata</text>
+<text x="174" y="380" font-size="17" text-anchor="start" font-weight="450" class="muted">Writes to</text>
+<text x="174" y="398" font-size="17" text-anchor="start" font-weight="450" class="muted">owning group</text>
+<rect x="14" y="14" width="296" height="42" rx="4" class="cell"/>
+<text x="162" y="41" font-size="17" text-anchor="middle" font-weight="450" class="ink">Applications and existing clients</text>
+<rect x="26" y="75" width="284" height="80" rx="4" class="cell"/>
+<text x="168" y="101" font-size="17" text-anchor="middle" font-weight="450" class="ink">Protocol adapters:</text>
+<text x="168" y="121" font-size="17" text-anchor="middle" font-weight="450" class="ink">Redis / DynamoDB / S3</text>
+<text x="168" y="141" font-size="17" text-anchor="middle" font-weight="450" class="ink">SQS / gRPC</text>
+<rect x="43" y="174" width="252" height="63" rx="4" class="cell"/>
+<text x="169" y="201" font-size="17" text-anchor="middle" font-weight="450" class="ink">Route catalog:</text>
+<text x="169" y="221" font-size="17" text-anchor="middle" font-weight="450" class="ink">key ranges → Raft groups</text>
+<rect x="43" y="302" width="252" height="59" rx="4" class="blue"/>
+<text x="169" y="327" font-size="18" text-anchor="middle" font-weight="650" class="emphasis">Shard routing and</text>
+<text x="169" y="348" font-size="18" text-anchor="middle" font-weight="650" class="emphasis">transaction coordination</text>
+<text x="162" y="433" font-size="17" text-anchor="middle" font-weight="650" class="ink">One Raft group,</text>
+<text x="162" y="453" font-size="17" text-anchor="middle" font-weight="650" class="ink">replicated across nodes</text>
+<path d="M94 498H28V618H83V640M230 498H296V618H241V640" class="replicate"/>
+<path d="M79 634l4 6 4-6z" class="replicate-tip"/>
+<path d="M237 634l4 6 4-6z" class="replicate-tip"/>
+<text x="162" y="608" font-size="17" text-anchor="middle" font-weight="450" class="emphasis">Raft replication</text>
+<path d="M162 519V543M83 680V694M241 680V694" class="flow"/>
+<path d="M158 537l4 6 4-6z" class="flow-tip"/>
+<path d="M79 688l4 6 4-6z" class="flow-tip"/>
+<path d="M237 688l4 6 4-6z" class="flow-tip"/>
+<rect x="94" y="477" width="136" height="42" rx="4" class="blue"/>
+<text x="162" y="504" font-size="17" text-anchor="middle" font-weight="650" class="emphasis">Leader replica</text>
+<rect x="76" y="543" width="172" height="41" rx="4" class="cell"/>
+<text x="162" y="569" font-size="17" text-anchor="middle" font-weight="450" class="ink">Local MVCC storage</text>
+<rect x="16" y="640" width="134" height="40" rx="4" class="cell"/>
+<text x="83" y="666" font-size="17" text-anchor="middle" font-weight="450" class="ink">Follower replica</text>
+<rect x="174" y="640" width="134" height="40" rx="4" class="cell"/>
+<text x="241" y="666" font-size="17" text-anchor="middle" font-weight="450" class="ink">Follower replica</text>
+<rect x="16" y="694" width="134" height="46" rx="4" class="cell"/>
+<text x="83" y="713" font-size="17" text-anchor="middle" font-weight="450" class="ink">Local MVCC</text>
+<text x="83" y="733" font-size="17" text-anchor="middle" font-weight="450" class="ink">storage</text>
+<rect x="174" y="694" width="134" height="46" rx="4" class="cell"/>
+<text x="241" y="713" font-size="17" text-anchor="middle" font-weight="450" class="ink">Local MVCC</text>
+<text x="241" y="733" font-size="17" text-anchor="middle" font-weight="450" class="ink">storage</text>
+</svg>
