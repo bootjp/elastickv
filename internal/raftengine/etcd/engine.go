@@ -108,8 +108,7 @@ const (
 	// responses for the same peer, so enqueueDispatchMessage coalesces this lane
 	// instead of reporting a dropped raft message and starving the leader lease.
 	defaultHeartbeatRespBufPerPeer = 128
-	// defaultSnapshotLaneBufPerPeer sizes the per-peer MsgSnap lane when the
-	// opt-in multi-lane dispatcher is enabled (see ELASTICKV_RAFT_DISPATCHER_LANES).
+	// defaultSnapshotLaneBufPerPeer sizes the per-peer MsgSnap lane.
 	// MsgSnap is rare and bulky; 4 is enough to absorb a retry or two without
 	// holding up MsgApp replication behind a multi-MiB payload.
 	defaultSnapshotLaneBufPerPeer = 4
@@ -117,11 +116,7 @@ const (
 	// types not classified as heartbeat/replication/snapshot (e.g. surprise
 	// locally-addressed control types). Small buffer: traffic volume is tiny.
 	defaultOtherLaneBufPerPeer = 16
-	// dispatcherLanesEnvVar toggles the multi-lane dispatcher (heartbeat /
-	// election / heartbeatResp / readIndexResp / replication / snapshot /
-	// other). When unset or "0", replication and snapshots share normal.
-	// Opt-in by design: the raft hot path is high blast radius and a regression
-	// here can cause cluster-wide elections.
+	// Retained WAL comparisons compile the base revision's in-package tests.
 	dispatcherLanesEnvVar = "ELASTICKV_RAFT_DISPATCHER_LANES"
 	// preVoteEnvVar permits an operator to temporarily disable raft
 	// pre-vote during manual quorum recovery. It defaults to enabled.
@@ -414,9 +409,8 @@ type Engine struct {
 	deferredReadyDispatchReports []dispatchReport
 	peerDispatchers              map[uint64]*peerQueues
 	perPeerQueueSize             int
-	// dispatcherLanesEnabled toggles the opt-in multi-lane dispatcher layout. Captured
-	// once at Open from ELASTICKV_RAFT_DISPATCHER_LANES so the run-time code
-	// path is branch-free per message and does not need to re-read env vars.
+	// Transport startup enables the independent replication and other lanes.
+	// Tests that construct an Engine directly can supply a shared queue instead.
 	dispatcherLanesEnabled bool
 	// snapshotEvery is the FSM-snapshot trigger threshold captured once at
 	// Open from ELASTICKV_RAFT_SNAPSHOT_COUNT. maybePersistLocalSnapshot
@@ -718,24 +712,19 @@ type dispatchRequest struct {
 // peerQueues holds separate dispatch channels per peer so that heartbeats
 // are never blocked behind large log-entry RPCs.
 //
-// Default layout: heartbeat + election + heartbeatResp + readIndexResp + normal + snapshot.
-//
-// Opt-in layout (ELASTICKV_RAFT_DISPATCHER_LANES=1): heartbeat + election +
-// heartbeatResp + readIndexResp + replication (MsgApp/MsgAppResp) + snapshot
-// (MsgSnap) + other. Each lane gets its own goroutine so a bulky MsgSnap
-// transfer cannot stall MsgApp replication and vice versa. Per-peer ordering
-// within a given message type is preserved because a single peer's MsgApp
-// stream all share one lane and one worker.
+// Transport startup creates separate heartbeat, election, heartbeat response,
+// read-index response, replication, snapshot, and other lanes. Each lane has
+// one worker per peer, so snapshots cannot stall replication and MsgApp stays ordered.
 type peerQueues struct {
 	normal          chan dispatchRequest
 	heartbeat       chan dispatchRequest
 	election        chan dispatchRequest
 	heartbeatResp   chan dispatchRequest
 	readIndexResp   chan dispatchRequest
-	replication     chan dispatchRequest // opt-in mode only; nil otherwise
+	replication     chan dispatchRequest
 	snapshot        chan dispatchRequest
-	snapshotRetryAt time.Time            // owner only
-	other           chan dispatchRequest // opt-in mode only; nil otherwise
+	snapshotRetryAt time.Time // owner only
+	other           chan dispatchRequest
 	ctx             context.Context
 	cancel          context.CancelFunc
 }
@@ -1242,7 +1231,7 @@ func (e *Engine) initTransport(cfg OpenConfig) {
 	// Size the per-peer dispatch buffer to match the Raft inflight limit so that
 	// the channel never drops messages that Raft's flow-control would permit.
 	e.perPeerQueueSize = cfg.MaxInflightMsg
-	e.dispatcherLanesEnabled = dispatcherLanesEnabledFromEnv()
+	e.dispatcherLanesEnabled = true
 	e.dispatchStopCh = make(chan struct{})
 	e.transport.SetSpoolDir(cfg.DataDir)
 	e.transport.SetFSMSnapDir(e.fsmSnapDir)
@@ -3580,11 +3569,8 @@ func isBlockingInboundStepMsg(t raftpb.MessageType) bool {
 	return t == raftpb.MsgSnap || t == raftpb.MsgApp || t == raftpb.MsgAppResp
 }
 
-// selectDispatchLane picks the per-peer channel for msgType. In the legacy
-// layout it returns pd.heartbeatResp for MsgHeartbeatResp, pd.election for
-// votes and leader transfer, pd.heartbeat for other priority traffic, and
-// pd.snapshot for snapshot transfers and pd.normal for other traffic.
-// The opt-in multi-lane layout also isolates log replication.
+// selectDispatchLaneForMessage gives heartbeat responses carrying a read
+// context their own lane when the peer queues include one.
 func (e *Engine) selectDispatchLaneForMessage(pd *peerQueues, msg raftpb.Message) chan dispatchRequest {
 	msgType := msg.GetType()
 	if msgType == raftpb.MsgHeartbeatResp && len(msg.GetContext()) > 0 && pd.readIndexResp != nil {
@@ -6108,18 +6094,12 @@ func snapshotEveryFromEnv() uint64 {
 	return n
 }
 
-// dispatcherLanesEnabledFromEnv returns true when the multi-lane dispatcher has
-// been explicitly opted into via ELASTICKV_RAFT_DISPATCHER_LANES. The value
-// is parsed with strconv.ParseBool, which accepts the standard tokens
-// (1, t, T, TRUE, true, True enable; 0, f, F, FALSE, false, False disable).
-// An empty string or any unrecognized value disables the feature.
+// dispatcherLanesEnabledFromEnv keeps the base revision's tests buildable for
+// retained WAL comparisons. Transport startup always enables multiple lanes.
+//
+//nolint:unused // The retained WAL overlay supplies the caller from the base revision.
 func dispatcherLanesEnabledFromEnv() bool {
-	v := strings.TrimSpace(os.Getenv(dispatcherLanesEnvVar))
-	enabled, err := strconv.ParseBool(v)
-	if err != nil {
-		return false
-	}
-	return enabled
+	return true
 }
 
 func preVoteEnabledFromEnv() bool {

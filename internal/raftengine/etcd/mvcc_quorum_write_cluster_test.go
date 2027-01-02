@@ -101,7 +101,7 @@ func TestWALV2QuorumWriteReplica(t *testing.T) {
 	wire := &quorumLabWire{peerBits: peerBits, auth: auth, pins: roster.groups[local.Binding.Group]}
 	wire.enabled.Store(true)
 	factory := NewFactory(FactoryConfig{
-		SharedGRPCListener: true, AsyncMVCCStorage: true, QuorumWriteRoster: roster,
+		SharedGRPCListener: true, QuorumWriteRoster: roster,
 		testBeforeStorageAppend: wire.beforeAppend, TickInterval: 30 * time.Millisecond, ElectionTick: 15,
 		MaxInflightMsg: cfg.MaxInflightMsg,
 	}).WithDirectoryOwnership(owner).WithMVCCPeerAuthentication(auth).WithMVCCRecovery(recovery)

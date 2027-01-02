@@ -18,14 +18,12 @@ import (
 )
 
 func TestRemoveServerDeliversCommitAfterPeerTeardown(t *testing.T) {
+	t.Setenv(dispatcherLanesEnvVar, "0")
 	for _, stream := range []string{"0", "1"} {
-		for _, lanes := range []string{"0", "1"} {
-			t.Run("stream="+stream+"/lanes="+lanes, func(t *testing.T) {
-				t.Setenv(sendStreamEnabledEnvVar, stream)
-				t.Setenv(dispatcherLanesEnvVar, lanes)
-				testRemovalCommitAfterPeerTeardown(t, 0)
-			})
-		}
+		t.Run("stream="+stream, func(t *testing.T) {
+			t.Setenv(sendStreamEnabledEnvVar, stream)
+			testRemovalCommitAfterPeerTeardown(t, 0)
+		})
 	}
 }
 
@@ -49,6 +47,7 @@ func testRemovalCommitAfterPeerTeardown(t *testing.T, group uint64) {
 	t.Cleanup(cancel)
 	require.NoError(t, openTransportTestNode(ctx, nodes[0], peers[:1], true))
 	leader := waitForLeaderNode(t, nodes[:1])
+	require.True(t, leader.engine.dispatcherLanesEnabled, "transport startup must always enable independent lanes")
 	require.NoError(t, openTransportTestNode(ctx, nodes[1], peers, false))
 	addIndex, err := leader.engine.AddVoter(ctx, nodes[1].peer.ID, nodes[1].peer.Address, 0)
 	require.NoError(t, err)

@@ -2429,11 +2429,9 @@ func TestLeaderLossLeavesPendingProposalOutcomeUnknown(t *testing.T) {
 	require.Empty(t, engine.pendingProposals)
 }
 
-// TestSelectDispatchLane_Default verifies that, when the opt-in
-// multi-lane dispatcher is disabled (default), election traffic has its own
-// lane, heartbeats and read-index traffic share a lane, heartbeat responses
-// use their coalescing response lane, and snapshots bypass normal replication.
-func TestSelectDispatchLane_Default(t *testing.T) {
+// TestSelectDispatchLane_SharedQueue verifies routing in a fixture using a
+// shared queue for replication and other traffic.
+func TestSelectDispatchLane_SharedQueue(t *testing.T) {
 	t.Parallel()
 	engine := &Engine{dispatcherLanesEnabled: false}
 	pd := &peerQueues{
@@ -2461,7 +2459,7 @@ func TestSelectDispatchLane_Default(t *testing.T) {
 	}
 	for mt, want := range cases {
 		got := engine.selectDispatchLane(pd, mt)
-		require.Equalf(t, want, got, "legacy mode routing for %s", mt)
+		require.Equalf(t, want, got, "shared queue routing for %s", mt)
 	}
 	got := engine.selectDispatchLaneForMessage(pd, raftpb.Message{
 		Type:    messageTypePtr(raftpb.MsgHeartbeatResp),
@@ -2470,10 +2468,7 @@ func TestSelectDispatchLane_Default(t *testing.T) {
 	require.Equal(t, pd.readIndexResp, got)
 }
 
-// TestSelectDispatchLane_MultiLane verifies that, when ELASTICKV_RAFT_DISPATCHER_LANES
-// is enabled, MsgApp/MsgAppResp goes to the replication lane, MsgSnap goes to
-// the snapshot lane, election traffic has its own lane, and heartbeats and
-// read-index traffic share the heartbeat lane.
+// TestSelectDispatchLane_MultiLane verifies the routing used by transport startup.
 func TestSelectDispatchLane_MultiLane(t *testing.T) {
 	t.Parallel()
 	engine := &Engine{dispatcherLanesEnabled: true}
@@ -2588,9 +2583,8 @@ func TestMultiLaneDispatcher_SnapshotDoesNotBlockReplication(t *testing.T) {
 	engine.dispatchWG.Wait()
 }
 
-// TestMultiLaneDispatcher_RemovePeerClosesAllLanes confirms removePeer closes
-// every lane (not just normal/heartbeat) so no worker goroutine leaks under
-// the opt-in multi-lane layout.
+// TestMultiLaneDispatcher_RemovePeerClosesAllLanes confirms that peer removal
+// closes the lanes and joins their workers.
 func TestMultiLaneDispatcher_RemovePeerClosesAllLanes(t *testing.T) {
 	t.Parallel()
 	stopCh := make(chan struct{})
@@ -2633,27 +2627,6 @@ func TestMultiLaneDispatcher_RemovePeerClosesAllLanes(t *testing.T) {
 
 	// Subsequent sends to the removed peer must be dropped without panic.
 	require.NoError(t, engine.enqueueDispatchMessage(raftpb.Message{Type: messageTypePtr(raftpb.MsgApp), To: uint64Ptr(2)}))
-}
-
-// TestDispatcherLanesEnabledFromEnv pins env-var parsing so a regression in
-// the feature flag can't silently flip the default.
-func TestDispatcherLanesEnabledFromEnv(t *testing.T) {
-	cases := []struct {
-		val  string
-		want bool
-	}{
-		{"", false},
-		{"0", false},
-		{"1", true},
-		{"true", true},
-		{"TRUE", true},
-		{"false", false},
-		{"yes", false},
-	}
-	for _, c := range cases {
-		t.Setenv(dispatcherLanesEnvVar, c.val)
-		require.Equalf(t, c.want, dispatcherLanesEnabledFromEnv(), "env=%q", c.val)
-	}
 }
 
 // deferringSnapshotStateMachine declines every snapshot with the deferral

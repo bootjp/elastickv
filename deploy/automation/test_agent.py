@@ -718,8 +718,8 @@ class RolloutTests(unittest.TestCase):
         }
         runtime.pods = Mock(side_effect=lambda: copy.deepcopy(pods))
         runtime.pvcs = Mock(return_value={"data": "retained"})
-        runtime.wait = lambda predicate, timeout: predicate() or (_ for _ in ()).throw(
-            agent.ReleaseError("predicate false")
+        runtime.wait = lambda predicate, timeout: (
+            predicate() or (_ for _ in ()).throw(agent.ReleaseError("predicate false"))
         )
         runtime._verified = Mock(return_value=True)
         leader = ["n1"]

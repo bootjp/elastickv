@@ -31,27 +31,17 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func TestMVCCProvisionedGroupMigratesOnServerStartup(t *testing.T) {
-	for _, async := range []string{"0", "1"} {
-		t.Run("async="+async, func(t *testing.T) {
-			t.Setenv("ELASTICKV_MVCC_ASYNC_STORAGE", async)
-			checkMVCCProvisionedGroupStartup(t)
-		})
-	}
-}
-
 type provisionedMVCCGroupFixture struct {
 	id, root, dir, provisionDir string
 	group                       noderuntime.GroupSpec
 }
 
-func checkMVCCProvisionedGroupStartup(t *testing.T) {
-	t.Helper()
+func TestMVCCProvisionedGroupMigratesOnServerStartup(t *testing.T) {
 	f := seedProvisionedMVCCGroup(t, true)
 	id, root, dir, group := f.id, f.root, f.dir, f.group
 	fsmDir := filepath.Join(dir, "fsm.db")
-	for _, async := range []string{"0", "1"} {
-		t.Setenv("ELASTICKV_MVCC_ASYNC_STORAGE", async)
+	// Exercise the first migration startup and the restart of the converted group.
+	for range 2 {
 		factory, err := newRaftFactory(noderuntime.RaftEngineEtcd, nil)
 		require.NoError(t, err)
 		runtimes, _, err := buildShardGroups(id, root, []noderuntime.GroupSpec{group}, false, false,

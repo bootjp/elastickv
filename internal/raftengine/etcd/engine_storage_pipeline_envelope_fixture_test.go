@@ -78,6 +78,10 @@ func newEnvelopeNativeCluster(t *testing.T, missingCipher bool) *envelopeNativeC
 	t.Helper()
 	nodes, peers := newTransportTestNodes(t, 3)
 	startTransportTestServers(nodes, peers)
+	// Match Open's startup gate before any engine starts sending Raft messages.
+	for _, node := range nodes {
+		node.transport.setStartupIngressBlocked(true)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &envelopeNativeCluster{cipher: newEnvelopeNativeCipher(t), asyncNativeAcceptanceCluster: &asyncNativeAcceptanceCluster{
 		nodes: nodes, peers: peers, ctx: ctx, cancel: cancel, events: make(chan raftpb.Message, 4096),

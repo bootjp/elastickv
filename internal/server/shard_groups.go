@@ -33,7 +33,6 @@ func newRaftFactory(engineType noderuntime.RaftEngineType, registry *monitoring.
 			// startRaftServers registers Internal and Raft together.
 			SharedGRPCListener: true,
 
-			AsyncMVCCStorage:  os.Getenv("ELASTICKV_MVCC_ASYNC_STORAGE") == "1",
 			QuorumWriteRoster: roster,
 			TickInterval:      etcdTickInterval,
 			HeartbeatTick:     durationToTicks(heartbeatTimeout, etcdTickInterval, etcdHeartbeatMinTicks),

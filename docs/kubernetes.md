@@ -214,6 +214,7 @@ SigV4 verification permits unsigned transport and forwarding headers, but requir
 The payload hash is already part of the canonical request, so `x-amz-content-sha256` may be omitted from `SignedHeaders`.
 This keeps ACLs, metadata, checksums, and SQS operation selectors protected; see the [S3 signing requirements](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sig-v4-header-based-auth.html).
 For an existing deployment, carry the existing API settings and credentials into its environment-specific overlay.
+See the [server environment reference](operations/server-environment.md) for runtime settings and their defaults.
 
 For local checks, use `kubectl -n elastickv port-forward service/elastickv 9000:9000 9324:9324`.
 With matching AWS CLI credentials configured outside the repository, test S3 bucket creation, upload, download, and deletion through `http://127.0.0.1:9000`.
