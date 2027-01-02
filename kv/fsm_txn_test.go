@@ -229,7 +229,7 @@ func TestCommitApplyStartTSUsesStagedCommitRecord(t *testing.T) {
 	stagedCommitKey := distribution.MigrationStagedDataKey(9, txnCommitKey(primary, startTS))
 	require.NoError(t, st.PutAt(ctx, stagedCommitKey, encodeTxnCommitRecord(commitTS), commitTS, 0))
 
-	applyStartTS, err := fsm.commitApplyStartTS(ctx, primary, startTS, commitTS, readKeys)
+	applyStartTS, err := fsm.commitApplyStartTS(ctx, TxnMeta{PrimaryKey: primary, CommitTS: commitTS}, startTS, readKeys)
 	require.NoError(t, err)
 	require.Equal(t, commitTS, applyStartTS)
 }
@@ -249,7 +249,7 @@ func TestCommitRejectsStagedRollbackRecord(t *testing.T) {
 	stagedRollbackKey := distribution.MigrationStagedDataKey(9, txnRollbackKey(primary, startTS))
 	require.NoError(t, st.PutAt(ctx, stagedRollbackKey, encodeTxnRollbackRecord(), startTS, 0))
 
-	_, err := fsm.commitApplyStartTS(ctx, primary, startTS, commitTS, readKeys)
+	_, err := fsm.commitApplyStartTS(ctx, TxnMeta{PrimaryKey: primary, CommitTS: commitTS}, startTS, readKeys)
 	require.Error(t, err)
 	require.ErrorIs(t, err, ErrTxnAlreadyAborted)
 }

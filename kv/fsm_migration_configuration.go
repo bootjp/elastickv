@@ -83,7 +83,7 @@ func (f *kvFSM) verifyMigrationCleanupConfiguration(ctx context.Context, req *pb
 }
 
 func (f *kvFSM) rejectUnboundSourceCleanup(ctx context.Context, jobID uint64) error {
-	reader, ok := f.store.(store.MigrationTargetReadinessReader)
+	reader, ok := f.migrationReadinessReader()
 	if !ok {
 		return nil
 	}

@@ -98,11 +98,14 @@ func TestS3CommitUploadPartReadSet(t *testing.T) {
 }
 
 // This harness sends one offloaded chunk. Inspect the concrete reference,
-// descriptor, and reference-count writes after dispatch accounting.
+// descriptor, pin release and reference-count writes after dispatch accounting.
 func requireOffloadedPartWrite(t *testing.T, req *kv.OperationGroup[kv.OP], u s3OCCReproUpload, body string) {
 	t.Helper()
-	require.Len(t, req.Elems, 3)
-	ref, descriptor, count := req.Elems[0], req.Elems[1], req.Elems[2]
+	require.Len(t, req.Elems, 4)
+	ref, descriptor, release, count := req.Elems[0], req.Elems[1], req.Elems[2], req.Elems[3]
+	require.Equal(t, kv.Del, release.Op)
+	require.True(t, s3keys.ValidChunkBlobPinKey(release.Key))
+	require.Contains(t, req.ReadKeys, release.Key)
 	require.Equal(t, kv.Put, descriptor.Op)
 	require.Equal(t, u.partKey, descriptor.Key)
 	part := decodeS3PartDescriptorOrNil(descriptor.Value)
@@ -257,6 +260,7 @@ func TestS3DeleteBucketWritesUploadPartGenerationFence(t *testing.T) {
 			want   uint64
 		}{
 			{name: "current", stored: 4, want: 4},
+			{name: "behind bucket generation", stored: 3, want: 4},
 			{name: "legacy missing generation key", want: 4},
 			{name: "ahead of bucket generation", stored: 7, want: 7},
 		} {
@@ -283,6 +287,10 @@ func TestS3DeleteBucketWritesUploadPartGenerationFence(t *testing.T) {
 				h.waitCleanups()
 				req := h.coord.lastTxnWriting(t, metaKey)
 				assert.Len(t, req.Elems, 3)
+				cleanupKey := s3keys.BucketCleanupKey(bucket, 4)
+				assert.Contains(t, req.Elems, &kv.Elem[kv.OP]{Op: kv.Put, Key: cleanupKey})
+				_, err = h.st.GetAt(context.Background(), cleanupKey, ^uint64(0))
+				require.ErrorIs(t, err, store.ErrKeyNotFound)
 				foundGenerationFence := false
 				for _, elem := range req.Elems {
 					if bytes.Equal(elem.Key, metaKey) {

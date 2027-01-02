@@ -41,7 +41,15 @@ type nativeRaftStorage struct {
 	logger             *zap.Logger
 	snapDir            string
 	mvccJournal        *mvccWALJournal
+	scrub              *walV2Scrubber
 	verifiedRouteState *walVerifiedRouteState
+}
+
+// Check the selected backend at each use. Installation and optional WAL
+// features have different requirements for non-native storage.
+func nativeStorageFor(persist etcdstorage.Storage) (*nativeRaftStorage, bool) {
+	native, ok := persist.(*nativeRaftStorage)
+	return native, ok
 }
 
 func newNativeRaftStorage(logger *zap.Logger, w *wal.WAL, snapDir string) *nativeRaftStorage {
@@ -151,6 +159,13 @@ func (s *nativeRaftStorage) saveWithVerifiedRoutes(state *raftpb.HardState, entr
 
 func (s *nativeRaftStorage) saveLocked(state *raftpb.HardState, entries []*raftpb.Entry) error {
 	if s.mvccJournal != nil {
+		if s.mvccJournal.current.Version == mvccWALV2 {
+			writer, ok := any(s.w).(mvccWALV2Writer)
+			if !ok || s.w == nil || !s.mvccJournal.canWriteV2() {
+				return errors.New("WAL v2 requires an explicitly enabled native observer")
+			}
+			return s.saveInspectedV2(state, entries, writer)
+		}
 		return s.mvccJournal.save(state, entries, s.Storage.Save, s.Storage.Sync)
 	}
 	if err := s.Storage.Save(state, entries); err != nil {
@@ -179,10 +194,20 @@ func (s *nativeRaftStorage) Release(snapshot *raftpb.Snapshot) error {
 func (s *nativeRaftStorage) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.Storage == nil {
-		return nil
+	defer s.detachJoinedInspectorLocked()
+	return closePersist(s.Storage)
+}
+
+func (s *nativeRaftStorage) detachJoinedInspectorLocked() {
+	// The factory can reuse the journal for offline redo. Detach only this
+	// storage's joined worker. Its fault remains latched on the old engine.
+	if s.scrub != nil && s.mvccJournal != nil && s.mvccJournal.inspection == s.scrub {
+		select {
+		case <-s.scrub.done:
+			s.mvccJournal.inspection = nil
+		default:
+		}
 	}
-	return errors.WithStack(s.Storage.Close())
 }
 
 type diskState struct {
@@ -302,7 +327,7 @@ func bootstrapNewCluster(logger *zap.Logger, walDir, snapDir, fsmSnapDir string,
 		return nil, errors.Wrap(ErrWALIdentity, "preparation-bound identity cannot create replacement WAL")
 	}
 	if len(peers) == 1 {
-		return bootstrapWalState(logger, walDir, snapDir, fsmSnapDir, cfg.StateMachine, peers, cfg.NativeIdentity)
+		return bootstrapWalState(logger, walDir, snapDir, fsmSnapDir, cfg, peers)
 	}
 	if !cfg.Bootstrap {
 		if cfg.NativeIdentity != nil {
@@ -310,14 +335,15 @@ func bootstrapNewCluster(logger *zap.Logger, walDir, snapDir, fsmSnapDir string,
 		}
 		return joinWalState(logger, walDir, snapDir, fsmSnapDir)
 	}
-	return bootstrapWalState(logger, walDir, snapDir, fsmSnapDir, cfg.StateMachine, peers, cfg.NativeIdentity)
+	return bootstrapWalState(logger, walDir, snapDir, fsmSnapDir, cfg, peers)
 }
 
 func joinWalState(logger *zap.Logger, walDir, snapDir, fsmSnapDir string) (*diskState, error) {
 	return persistBootState(logger, walDir, snapDir, fsmSnapDir, nil, persistedState{})
 }
 
-func bootstrapWalState(logger *zap.Logger, walDir, snapDir, fsmSnapDir string, fsm StateMachine, peers []Peer, identity ...*WALIdentity) (*diskState, error) {
+func bootstrapWalState(logger *zap.Logger, walDir, snapDir, fsmSnapDir string, cfg OpenConfig, peers []Peer) (*diskState, error) {
+	fsm := cfg.StateMachine
 	// Bootstrap snapshot always has index 1.
 	const bootstrapIndex = uint64(1)
 	if err := recordNamespaceConfiguration(fsm, bootstrapIndex, confStateForPeers(peers)); err != nil {
@@ -327,7 +353,8 @@ func bootstrapWalState(logger *zap.Logger, walDir, snapDir, fsmSnapDir string, f
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	crc32c, writeErr := writeFSMSnapshotFile(snapshot, fsmSnapDir, bootstrapIndex)
+	capture := restartCapture{Snapshot: snapshot}
+	crc32c, writeErr := writeFSMSnapshotFile(&capture, fsmSnapDir, bootstrapIndex)
 	closeErr := snapshot.Close()
 	if writeErr != nil {
 		return nil, writeErr
@@ -337,13 +364,15 @@ func bootstrapWalState(logger *zap.Logger, walDir, snapDir, fsmSnapDir string, f
 	}
 	token := encodeSnapshotToken(bootstrapIndex, crc32c)
 	boot := bootstrapStateForPeers(peers, token)
-	return persistBootState(logger, walDir, snapDir, fsmSnapDir, fsm, boot, identity...)
+	capture.publish(fsmSnapDir, cfg.GroupID, &boot.Snapshot)
+	return persistBootState(logger, walDir, snapDir, fsmSnapDir, fsm, boot, cfg.NativeIdentity)
 }
 
 // walRestoreState is constructed only by readWALRestoreState, which selects a
 // WAL-valid snapshot and successfully reads the WAL from that exact boundary.
 // Its unexported type carries that provenance into the origin-aware restorer.
 type walRestoreState struct {
+	groupID          uint64
 	verifiedIdentity *WALIdentity
 	snapshot         raftpb.Snapshot
 	snapshotPeers    []Peer
@@ -394,11 +423,11 @@ func loadWalState(logger *zap.Logger, walDir, snapDir, fsmSnapDir string, fsm St
 }
 
 func loadWalStateRecovery(logger *zap.Logger, walDir, snapDir, fsmSnapDir string, fsm StateMachine, obs raftengine.ColdStartObserver, verify NamespaceRecoveryVerifier, identity ...*WALIdentity) (*diskState, error) {
-	return loadWalStateWithRecoveryJournal(logger, walDir, snapDir, fsmSnapDir, fsm, obs, verify, nil, nil, identity...)
+	return loadWalStateWithRecoveryJournal(logger, walDir, snapDir, fsmSnapDir, fsm, obs, verify, nil, nil, 0, identity...)
 }
 
 func loadWalStateWithRecoveryJournal(logger *zap.Logger, walDir, snapDir, fsmSnapDir string, fsm StateMachine,
-	obs raftengine.ColdStartObserver, verify NamespaceRecoveryVerifier, journal *mvccWALJournal, receipt *mvccWALRecoveryReceipt, identity ...*WALIdentity,
+	obs raftengine.ColdStartObserver, verify NamespaceRecoveryVerifier, journal *mvccWALJournal, receipt *mvccWALRecoveryReceipt, groupID uint64, identity ...*WALIdentity,
 ) (*diskState, error) {
 	image, err := readNamespaceRecoveryImage(walDir, verify)
 	if err != nil {
@@ -408,10 +437,11 @@ func loadWalStateWithRecoveryJournal(logger *zap.Logger, walDir, snapDir, fsmSna
 	if err != nil {
 		return nil, err
 	}
+	selected.groupID = groupID
 	committedReplayTarget := coldStartReplayTarget(selected.snapshot, selected.hardState)
 	effectiveApplied, externalValidated, err := recoverWALSnapshot(logger, selected, image, walDir, fsmSnapDir, fsm, obs, verify, journal, receipt, committedReplayTarget)
 	if err == nil {
-		effectiveApplied, err = finalizeWALRecoveryPosition(fsm, selected, effectiveApplied, committedReplayTarget, snapDir, fsmSnapDir)
+		effectiveApplied, err = finalizeWALRecoveryPosition(selected, effectiveApplied, committedReplayTarget, snapDir, fsmSnapDir)
 	}
 	if err != nil {
 		if closeErr := selected.w.Close(); closeErr != nil {
@@ -449,16 +479,8 @@ func loadWalStateWithRecoveryJournal(logger *zap.Logger, walDir, snapDir, fsmSna
 	}, nil
 }
 
-func finalizeWALRecoveryPosition(fsm StateMachine, selected *walRestoreState, applied, target uint64, snapDir, fsmSnapDir string) (uint64, error) {
-	if etcdraft.IsEmptySnap(&selected.snapshot) && requiresStartupReplay(fsm) {
-		if reader, ok := fsm.(raftengine.AppliedIndexReader); ok {
-			have, _, err := reader.LastAppliedIndex()
-			if err != nil {
-				return 0, errors.WithStack(err)
-			}
-			applied = have
-		}
-	}
+func finalizeWALRecoveryPosition(selected *walRestoreState, applied, target uint64, snapDir, fsmSnapDir string) (uint64, error) {
+
 	if applied > target {
 		return 0, errors.WithStack(errors.Newf("FSM applied index %d is ahead of WAL commit %d", applied, target))
 	}
@@ -529,13 +551,14 @@ func restoreSnapshotWithOrigin(fsm StateMachine, selected *walRestoreState, targ
 	if marker != nil {
 		receipt = nil // External restore keeps its original validation path.
 	}
-	index, err := restoreAuthenticatedOrLegacySnapshot(fsm, snapshot, target, dir, obs, logger, receipt)
+	index, err := restoreAuthenticatedOrLegacySnapshot(fsm, selected, target, dir, obs, logger, receipt)
 	return index, false, err
 }
 
-func restoreAuthenticatedOrLegacySnapshot(fsm StateMachine, snapshot raftpb.Snapshot, target uint64, dir string,
+func restoreAuthenticatedOrLegacySnapshot(fsm StateMachine, selected *walRestoreState, target uint64, dir string,
 	obs raftengine.ColdStartObserver, logger *zap.Logger, receipt *mvccWALRecoveryReceipt,
 ) (uint64, error) {
+	snapshot := selected.snapshot
 	index, err := recoverMigratedInlineSnapshotHeader(fsm, snapshot, target, receipt)
 	if err != nil {
 		return 0, err
@@ -544,7 +567,7 @@ func restoreAuthenticatedOrLegacySnapshot(fsm StateMachine, snapshot raftpb.Snap
 		reportColdStart(obs, logger, coldStartSkip, snapshotIndex(&snapshot), target, index)
 		return index, nil
 	}
-	return restoreSnapshotState(fsm, snapshot, target, dir, obs, logger)
+	return restoreSnapshotState(fsm, snapshot, target, dir, selected.groupID, obs, logger)
 }
 
 // reportColdStartExecute emits the executed-arm of the cold-start
@@ -722,16 +745,25 @@ func loadPersistedSnapshotMarker(logger *zap.Logger, walDir string, snapshotter 
 	if err != nil {
 		return raftpb.Snapshot{}, nil, errors.WithStack(err)
 	}
+	marker, err := matchingSnapshotMarker(loaded, walSnaps)
+	if err != nil {
+		return raftpb.Snapshot{}, nil, err
+	}
+	if marker == nil {
+		return raftpb.Snapshot{}, nil, errors.New("selected Raft snapshot has no WAL marker")
+	}
+	return *loaded, marker, nil
+}
+
+func matchingSnapshotMarker(loaded *raftpb.Snapshot, walSnaps []*walpb.Snapshot) (*walpb.Snapshot, error) {
+	meta := loaded.GetMetadata()
 	for i := len(walSnaps) - 1; i >= 0; i-- {
 		marker := walSnaps[i]
-		if marker.GetIndex() == loaded.GetMetadata().GetIndex() && marker.GetTerm() == loaded.GetMetadata().GetTerm() {
-			if err := validateWALSnapshotAddressUpdates(marker, loaded.GetMetadata()); err != nil {
-				return raftpb.Snapshot{}, nil, err
-			}
-			return *loaded, marker, nil
+		if marker.GetIndex() == meta.GetIndex() && marker.GetTerm() == meta.GetTerm() {
+			return marker, validateWALSnapshotAddressUpdates(marker, meta)
 		}
 	}
-	return raftpb.Snapshot{}, nil, errors.New("selected Raft snapshot has no WAL marker")
+	return nil, nil
 }
 
 // restoreSnapshotState restores or skip-gates the FSM cold start and
@@ -746,12 +778,12 @@ func loadPersistedSnapshotMarker(logger *zap.Logger, walDir string, snapshotter 
 // <= have or the Pebble store would observe them twice (OCC
 // conflicts; HLC ceiling inversion). The execute path returns
 // snapshot.Metadata.Index to leave engine behaviour unchanged.
-func restoreSnapshotState(fsm StateMachine, snapshot raftpb.Snapshot, replayTarget uint64, fsmSnapDir string, obs raftengine.ColdStartObserver, logger *zap.Logger) (uint64, error) {
+func restoreSnapshotState(fsm StateMachine, snapshot raftpb.Snapshot, replayTarget uint64, fsmSnapDir string, groupID uint64, obs raftengine.ColdStartObserver, logger *zap.Logger) (uint64, error) {
 	if etcdraft.IsEmptySnap(&snapshot) || len(snapshot.Data) == 0 || fsm == nil {
 		return 0, nil
 	}
 	if isSnapshotToken(snapshot.Data) {
-		return restoreSnapshotStateFromToken(fsm, snapshot, replayTarget, fsmSnapDir, obs, logger)
+		return restoreSnapshotStateFromToken(fsm, snapshot, replayTarget, fsmSnapDir, groupID, obs, logger)
 	}
 	// Legacy format: full FSM payload embedded in snapshot.Data.
 	if err := restoreIndexedSnapshot(fsm, bytes.NewReader(snapshot.Data), snapshotIndex(&snapshot)); err != nil {
@@ -775,18 +807,16 @@ func restoreSnapshotState(fsm StateMachine, snapshot raftpb.Snapshot, replayTarg
 // Metrics + log fire AFTER the restore-side work succeeds (coderabbit
 // Major #934): a header/CRC failure must not register a "successful"
 // outcome in the soak metrics.
-func restoreSnapshotStateFromToken(fsm StateMachine, snapshot raftpb.Snapshot, replayTarget uint64, fsmSnapDir string, obs raftengine.ColdStartObserver, logger *zap.Logger) (uint64, error) {
-	tok, err := decodeSnapshotToken(snapshot.Data)
+func restoreSnapshotStateFromToken(fsm StateMachine, snapshot raftpb.Snapshot, replayTarget uint64, fsmSnapDir string, groupID uint64, obs raftengine.ColdStartObserver, logger *zap.Logger) (uint64, error) {
+	key, err := restartKey(groupID, &snapshot)
 	if err != nil {
 		return 0, err
 	}
-	if tok.Index != snapshotIndex(&snapshot) {
-		return 0, errors.WithStack(ErrFSMSnapshotTokenInvalid)
-	}
+	tok := key.token
 	decision, have := decideSkipOutcome(fsm, tok.Index, replayTarget)
 	snapPath := fsmSnapPath(fsmSnapDir, tok.Index)
 	if decision == coldStartSkip {
-		if err := applyHeaderStateOnSkip(fsm, snapPath, tok.CRC32C); err != nil {
+		if err := key.restoreHeader(fsm, fsmSnapDir, obs); err != nil {
 			return 0, err
 		}
 		reportColdStart(obs, logger, decision, tok.Index, replayTarget, have)
@@ -966,7 +996,7 @@ func applyVerifiedSnapshotHeader(fsm StateMachine, file *os.File, payloadSize in
 // verifyFSMSnapshotPrefix runs the cheap checks shared with
 // openAndRestoreFSMSnapshot: size and footer-vs-tokenCRC. Returns the
 // on-disk footer value. Typed errors surface unchanged.
-func verifyFSMSnapshotPrefix(file *os.File, fileSize int64, snapPath string, tokenCRC uint32) (uint32, error) {
+func verifyFSMSnapshotPrefix(file io.ReaderAt, fileSize int64, snapPath string, tokenCRC uint32) (uint32, error) {
 	if fileSize < fsmMinFileSize {
 		return 0, errors.Wrapf(ErrFSMSnapshotTooSmall,
 			"file too small: %d bytes (minimum %d)", fileSize, fsmMinFileSize)
@@ -1250,7 +1280,7 @@ func persistReadyWithRoutes(persist etcdstorage.Storage, rd etcdraft.Ready, peer
 		}
 	}
 	if routes != nil {
-		native, ok := persist.(*nativeRaftStorage)
+		native, ok := nativeStorageFor(persist)
 		if !ok {
 			return errors.New("WAL verified routes require native storage")
 		}
@@ -1268,7 +1298,7 @@ func saveReadySnapshot(persist etcdstorage.Storage, snapshot *raftpb.Snapshot, p
 	if len(peers) == 0 {
 		return errors.WithStack(persist.SaveSnap(snapshot))
 	}
-	native, ok := persist.(*nativeRaftStorage)
+	native, ok := nativeStorageFor(persist)
 	if !ok {
 		return errors.New("WAL snapshot peer inventory requires native storage")
 	}

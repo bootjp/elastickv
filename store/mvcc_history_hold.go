@@ -69,9 +69,6 @@ func (s *pebbleStore) readMVCCHistoryHold() (mvccHistoryState, bool, error) {
 	if err := s.requireOpenDBLocked(); err != nil {
 		return state, false, err
 	}
-	if !s.usesLogicalMVCCRules() {
-		return state, false, nil
-	}
 	err := s.readOnlineMetadataLocked(mvccHistoryHoldKey, &state)
 	if errors.Is(err, ErrKeyNotFound) {
 		return state, false, nil
@@ -220,7 +217,7 @@ func (s *pebbleStore) stageV4HistoryPrepare(ctx context.Context, index uint64, h
 }
 
 func (s *pebbleStore) validateMVCCHistoryHold(index uint64, proposed MVCCHistoryHold, phase MVCCHistoryHoldPhase, state mvccHistoryState, exists bool) error {
-	if !s.usesLogicalMVCCRules() || !proposed.valid() || index < proposed.PrepareIndex {
+	if !proposed.valid() || index < proposed.PrepareIndex {
 		return errors.WithStack(ErrStaleMVCCHistoryHold)
 	}
 	if !validMVCCHistoryHoldTransition(index, proposed, phase, state, exists) {

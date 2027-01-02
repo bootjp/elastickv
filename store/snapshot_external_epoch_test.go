@@ -28,7 +28,7 @@ func TestExternalSnapshotDropsOnlyConfigurationEpochAllVersions(t *testing.T) {
 	seedExternalExistingEpoch(t, source)
 	adjacent := append(MigrationConfigurationIndexKey(), []byte("|user")...)
 	require.NoError(t, source.PutAt(t.Context(), adjacent, []byte("keep"), 30, 0))
-	for _, format := range []string{"mvcc", "native", "sst"} {
+	for _, format := range []string{"mvcc", "native"} {
 		t.Run(format, func(t *testing.T) {
 			raw := externalTestFormat(t, source, format)
 			for _, memory := range []bool{true, false} {

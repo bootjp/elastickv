@@ -59,6 +59,8 @@ var (
 	// ErrStaleAdmissionTerm proves a term-fenced proposal was rejected before
 	// it entered the Raft log.
 	ErrStaleAdmissionTerm = errors.New("raft engine: stale admission term")
+	// ErrProposalAdmissionRejected marks a validation error before Raft append.
+	ErrProposalAdmissionRejected = errors.New("raft engine: proposal admission rejected")
 	// ErrSnapshotDeferred indicates StateMachine.Snapshot declined to
 	// produce a snapshot right now and wants the caller to try again
 	// later. It is the only Snapshot error a caller may treat as

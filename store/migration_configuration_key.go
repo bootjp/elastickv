@@ -19,7 +19,7 @@ func MigrationConfigurationIndexKey() []byte {
 // An exact decoded-key comparison preserves adjacent logical keys.
 func sanitizeExternalConfigurationEpoch(ctx context.Context, db *pebble.DB) error {
 	key := MigrationConfigurationIndexKey()
-	iter, err := db.NewIter(&pebble.IterOptions{LowerBound: key, UpperBound: PrefixScanEnd(key)})
+	iter, err := db.NewIter(&pebble.IterOptions{LowerBound: pebbleMemComparableKeys.versionStart(key), UpperBound: pebbleMemComparableKeys.versionEnd(key)})
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -30,7 +30,7 @@ func sanitizeExternalConfigurationEpoch(ctx context.Context, db *pebble.DB) erro
 		if err := ctx.Err(); err != nil {
 			return errors.WithStack(err)
 		}
-		logicalKey, _ := decodeKeyView(iter.Key())
+		logicalKey, _ := pebbleMemComparableKeys.decode(iter.Key())
 		if !bytes.Equal(logicalKey, key) {
 			continue
 		}
@@ -46,7 +46,7 @@ func sanitizeExternalConfigurationEpoch(ctx context.Context, db *pebble.DB) erro
 	if err := errors.Join(errors.WithStack(iter.Error()), errors.WithStack(ctx.Err())); err != nil {
 		return err
 	}
-	if err := batch.Delete(metaAppliedIndexBytes, nil); err != nil {
+	if err := batch.Delete(pebbleMemComparableKeys.meta(metaAppliedIndexBytes), nil); err != nil {
 		return errors.WithStack(err)
 	}
 	return errors.WithStack(batch.Commit(pebble.Sync))

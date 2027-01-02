@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"testing"
 
-	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/stretchr/testify/require"
 )
 
@@ -67,18 +66,15 @@ func TestOwnershipPartitionSourceZeroFloorAndConfigurationCAS(t *testing.T) {
 func TestOwnershipPartitionRootManifestExternalRefusal(t *testing.T) {
 	t.Parallel()
 	key := append([]byte("!dist|meta|ownership_partition/"), make([]byte, 40)...)
-	for _, format := range []string{"mvcc", "native", "sst", "encrypted-native", "encrypted-sst"} {
+	for _, format := range []string{"mvcc", "native", "encrypted-native"} {
 		t.Run(format, func(t *testing.T) {
 			var raw []byte
 			var options []PebbleStoreOption
-			if format == "encrypted-native" || format == "encrypted-sst" {
-				fixture := newEncryptedStoreFixture(t, 7)
-				ps, ok := fixture.mvcc.(*pebbleStore)
-				require.True(t, ok)
-				ps.sstIngestSnapshots = format == "encrypted-sst"
-				require.NoError(t, fixture.mvcc.PutAt(t.Context(), key, []byte("root manifest"), 1, 0))
-				raw = externalTestSnapshot(t, fixture.mvcc)
-				options = []PebbleStoreOption{WithEncryption(fixture.cipher, encryption.NewDeterministicNonceFactory(0xABCD, 2), func() (uint32, bool) { return fixture.keyID, true })}
+			if format == "encrypted-native" {
+				var source MVCCStore
+				source, options = snapshotSourceForFormat(t, format)
+				require.NoError(t, source.PutAt(t.Context(), key, []byte("root manifest"), 1, 0))
+				raw = externalTestSnapshot(t, source)
 			} else {
 				source := externalTestMemory(t)
 				require.NoError(t, source.PutAt(t.Context(), key, []byte("root manifest"), 1, 0))

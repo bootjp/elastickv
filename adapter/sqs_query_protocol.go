@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/xml"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"sort"
@@ -337,7 +338,7 @@ func (s *SQSServer) handleQuerySendMessage(w http.ResponseWriter, r *http.Reques
 		writeSQSQueryError(w, err)
 		return
 	}
-	writeSQSQueryResponse(w, "SendMessage", querySendMessageResultFromMap(out))
+	writeSQSQueryResponse(w, "SendMessage", out)
 }
 
 func (s *SQSServer) handleQueryReceiveMessage(w http.ResponseWriter, r *http.Request, form url.Values) {
@@ -356,7 +357,7 @@ func (s *SQSServer) handleQueryReceiveMessage(w http.ResponseWriter, r *http.Req
 		writeSQSQueryError(w, err)
 		return
 	}
-	writeSQSQueryResponse(w, "ReceiveMessage", queryReceiveMessageResultFromMaps(messages))
+	writeSQSQueryResponse(w, "ReceiveMessage", newQueryReceiveMessageResult(messages))
 }
 
 func (s *SQSServer) handleQueryDeleteMessage(w http.ResponseWriter, r *http.Request, form url.Values) {
@@ -1048,23 +1049,6 @@ func queryTagPairs(tags map[string]string) []queryTagPair {
 	return out
 }
 
-type querySendMessageResult struct {
-	XMLName                xml.Name `xml:"SendMessageResult"`
-	MessageId              string   `xml:"MessageId"`
-	MD5OfMessageBody       string   `xml:"MD5OfMessageBody"`
-	MD5OfMessageAttributes string   `xml:"MD5OfMessageAttributes,omitempty"`
-	SequenceNumber         string   `xml:"SequenceNumber,omitempty"`
-}
-
-func querySendMessageResultFromMap(out map[string]string) querySendMessageResult {
-	return querySendMessageResult{
-		MessageId:              out[sqsFieldMessageID],
-		MD5OfMessageBody:       out["MD5OfMessageBody"],
-		MD5OfMessageAttributes: out["MD5OfMessageAttributes"],
-		SequenceNumber:         out["SequenceNumber"],
-	}
-}
-
 type queryReceiveMessageResult struct {
 	XMLName  xml.Name       `xml:"ReceiveMessageResult"`
 	Messages []queryMessage `xml:"Message,omitempty"`
@@ -1091,17 +1075,17 @@ type queryMessageAttributeValue struct {
 	BinaryValue string `xml:"BinaryValue,omitempty"`
 }
 
-func queryReceiveMessageResultFromMaps(messages []map[string]any) queryReceiveMessageResult {
+func newQueryReceiveMessageResult(messages []*sqsReceivedMessage) queryReceiveMessageResult {
 	out := queryReceiveMessageResult{Messages: make([]queryMessage, 0, len(messages))}
 	for _, m := range messages {
 		qm := queryMessage{
-			MessageId:              stringValueFromAny(m[sqsFieldMessageID]),
-			ReceiptHandle:          stringValueFromAny(m["ReceiptHandle"]),
-			MD5OfBody:              stringValueFromAny(m["MD5OfBody"]),
-			Body:                   stringValueFromAny(m["Body"]),
-			MD5OfMessageAttributes: stringValueFromAny(m["MD5OfMessageAttributes"]),
-			Attributes:             queryAttributePairs(stringMapFromAny(m["Attributes"])),
-			MessageAttributes:      queryMessageAttributePairs(messageAttributesFromAny(m["MessageAttributes"])),
+			MessageId:              m.MessageID,
+			ReceiptHandle:          m.ReceiptHandle,
+			MD5OfBody:              m.MD5OfBody,
+			Body:                   m.Body,
+			MD5OfMessageAttributes: m.MD5OfMessageAttributes,
+			Attributes:             queryAttributePairs(m.Attributes),
+			MessageAttributes:      queryMessageAttributePairs(m.MessageAttributes),
 		}
 		out.Messages = append(out.Messages, qm)
 	}
@@ -1221,41 +1205,6 @@ func queryBatchErrorEntries(entries []sqsBatchResultErrorEntry) []queryBatchResu
 	return out
 }
 
-func stringValueFromAny(v any) string {
-	switch t := v.(type) {
-	case string:
-		return t
-	default:
-		return ""
-	}
-}
-
-func stringMapFromAny(v any) map[string]string {
-	switch t := v.(type) {
-	case map[string]string:
-		return t
-	case map[string]any:
-		out := make(map[string]string, len(t))
-		for k, val := range t {
-			if s, ok := val.(string); ok {
-				out[k] = s
-			}
-		}
-		return out
-	default:
-		return nil
-	}
-}
-
-func messageAttributesFromAny(v any) map[string]sqsMessageAttributeValue {
-	switch t := v.(type) {
-	case map[string]sqsMessageAttributeValue:
-		return t
-	default:
-		return nil
-	}
-}
-
 // queryResponseEnvelope wraps the per-verb result in the AWS
 // outer-envelope shape:
 //
@@ -1365,6 +1314,9 @@ func writeSQSQueryError(w http.ResponseWriter, err error) {
 		XMLNS:     sqsQueryNamespace,
 		Error:     queryErrorBody{Type: errorTypeForStatus(status), Code: code, Message: message},
 		RequestId: newQueryRequestID(),
+	}
+	if status == http.StatusInternalServerError && code == sqsErrInternalFailure {
+		slog.Error("sqs query internal error", "request_id", env.RequestId, "err", err)
 	}
 	body, marshalErr := xml.MarshalIndent(env, "", "  ")
 	if marshalErr != nil {

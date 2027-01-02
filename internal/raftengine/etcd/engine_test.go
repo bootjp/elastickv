@@ -73,6 +73,7 @@ type countingSnapshotStateMachine struct {
 }
 
 type transportTestNode struct {
+	receiptGroup  uint64
 	peer          Peer
 	lis           net.Listener
 	server        *grpc.Server
@@ -2137,6 +2138,7 @@ func cleanupTransportTestNodes(t *testing.T, nodes []*transportTestNode) {
 
 func openTransportTestNode(ctx context.Context, node *transportTestNode, peers []Peer, bootstrap bool) error {
 	engine, err := Open(ctx, OpenConfig{
+		GroupID:       node.receiptGroup,
 		NodeID:        node.peer.NodeID,
 		LocalID:       node.peer.ID,
 		LocalAddress:  node.peer.Address,

@@ -77,3 +77,43 @@ func TestShardedCoordinatorObserveReadForKeyLeaderAndRoute(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, sampleCall{routeID: route.RouteID, op: keyviz.OpRead, label: keyviz.LabelRedis, key: []byte("b"), keyLen: 1}, rec.snapshot()[0])
 }
+
+func TestLeaseReadFenceAccounting(t *testing.T) {
+	t.Parallel()
+	routes := distribution.NewEngine()
+	routes.UpdateRoute(nil, nil, 1)
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	groups := map[uint64]*ShardGroup{1: {Engine: newStubLeaderEngine(), Store: st}}
+	for _, sharded := range []bool{false, true} {
+		rec := new(recordingSampler)
+		var owner Coordinator = (&Coordinate{engine: newStubLeaderEngine()}).WithSampler(rec, 1)
+		if sharded {
+			owner = NewShardedCoordinator(routes, groups, 1, NewHLC(), NewShardStore(routes, groups)).WithSampler(rec).WithKeyVizLabelsEnabled(true)
+		}
+		c := WithKeyVizLabel(CoordinatorForwarder{Inner: owner}, keyviz.LabelRedis)
+		ctx := t.Context()
+		key := []byte("single-read")
+		// Standalone command observation and the internal fence describe the same read.
+		require.NoError(t, LeaseReadFenceForKeys(ctx, c, [][]byte{key}))
+		ObserveReadForKeyThrough(c, ctx, key)
+		require.Len(t, rec.snapshot(), 1)
+		require.Equal(t, keyviz.LabelRedis, rec.snapshot()[0].label)
+		// A later normal lease on the same parent context must still be observed.
+		_, err := LeaseReadForKeyThrough(c, ctx, key)
+		require.NoError(t, err)
+		require.Len(t, rec.snapshot(), 2)
+	}
+}
+
+func TestLeaseReadFenceRequiresKeyAndContext(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	key := [][]byte{[]byte("key")}
+	c := &Coordinate{engine: newStubLeaderEngine()}
+	require.ErrorIs(t, LeaseReadFenceForKeys(ctx, c, nil), ErrInvalidRequest)
+	require.ErrorIs(t, LeaseReadFenceForKeys(ctx, nil, key), ErrInvalidRequest)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	require.ErrorIs(t, LeaseReadFenceForKeys(canceled, c, key), context.Canceled)
+}

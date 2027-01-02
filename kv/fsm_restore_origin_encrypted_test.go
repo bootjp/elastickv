@@ -70,9 +70,9 @@ func TestExternalRestoreEncryptedV2SnapshotSeedsTSO(t *testing.T) {
 	verifyEncryptedTSORestore(t, "proof-free", true, bytes.Join([][]byte{prefix, snapshot}, nil))
 }
 
-func encryptedRestoreStore(t *testing.T, cipher *encryption.Cipher, sst bool, nonceEpoch uint16) store.MVCCStore {
+func encryptedRestoreStore(t *testing.T, cipher *encryption.Cipher, nonceEpoch uint16) store.MVCCStore {
 	t.Helper()
-	st, err := store.NewPebbleStore(t.TempDir(), store.WithSSTIngestSnapshots(sst),
+	st, err := store.NewPebbleStore(t.TempDir(),
 		store.WithEncryption(cipher, encryption.NewDeterministicNonceFactory(1, nonceEpoch), func() (uint32, bool) { return 1, true }))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
@@ -113,46 +113,42 @@ func encryptedRestorePayload(t *testing.T, st store.MVCCStore, mode string) []by
 
 func TestExternalRestoreEncryptedKVAndTSOLineage(t *testing.T) {
 	t.Parallel()
-	for _, format := range []string{"native", "sst"} {
-		for _, mode := range []string{"proof-free", "epoch-only", "migration-bearing"} {
-			t.Run(format+"/"+mode, func(t *testing.T) {
-				keys := encryption.NewKeystore()
-				require.NoError(t, keys.Set(1, bytes.Repeat([]byte{0x37}, encryption.KeySize)))
-				cipher, err := encryption.NewCipher(keys)
-				require.NoError(t, err)
-				source := encryptedRestoreStore(t, cipher, format == "sst", 1)
-				body := encryptedRestorePayload(t, source, mode)
-				assertEncryptedRestoreNeedsCipher(t, body)
-				for _, header := range []bool{false, true} {
-					t.Run(map[bool]string{false: "headerless", true: "header"}[header], func(t *testing.T) {
-						raw := bytes.Clone(body)
-						if header {
-							prefix := make([]byte, hlcSnapshotHeaderLen)
-							copy(prefix, hlcSnapshotMagic[:])
-							binary.BigEndian.PutUint64(prefix[len(hlcSnapshotMagic):], 9000)
-							raw = bytes.Join([][]byte{prefix, body}, nil)
-						}
-						destination := encryptedRestoreStore(t, cipher, format == "sst", 2)
-						verifyEncryptedKVRestore(t, destination, mode, header, raw)
-						verifyEncryptedTSORestore(t, mode, header, raw)
-					})
-				}
-			})
-		}
+	for _, mode := range []string{"proof-free", "epoch-only", "migration-bearing"} {
+		t.Run(mode, func(t *testing.T) {
+			keys := encryption.NewKeystore()
+			require.NoError(t, keys.Set(1, bytes.Repeat([]byte{0x37}, encryption.KeySize)))
+			cipher, err := encryption.NewCipher(keys)
+			require.NoError(t, err)
+			source := encryptedRestoreStore(t, cipher, 1)
+			body := encryptedRestorePayload(t, source, mode)
+			assertEncryptedRestoreNeedsCipher(t, body)
+			for _, header := range []bool{false, true} {
+				t.Run(map[bool]string{false: "headerless", true: "header"}[header], func(t *testing.T) {
+					raw := bytes.Clone(body)
+					if header {
+						prefix := make([]byte, hlcSnapshotHeaderLen)
+						copy(prefix, hlcSnapshotMagic[:])
+						binary.BigEndian.PutUint64(prefix[len(hlcSnapshotMagic):], 9000)
+						raw = bytes.Join([][]byte{prefix, body}, nil)
+					}
+					destination := encryptedRestoreStore(t, cipher, 2)
+					verifyEncryptedKVRestore(t, destination, mode, header, raw)
+					verifyEncryptedTSORestore(t, mode, header, raw)
+				})
+			}
+		})
 	}
 }
 
-// A plain store can install the raw snapshot but cannot read its ordinary
-// values. TSO validation must therefore work without decrypting user payloads.
+// Full restore authenticates data rows. TSO only reads metadata.
 func assertEncryptedRestoreNeedsCipher(t *testing.T, body []byte) {
 	t.Helper()
 	plain, err := store.NewPebbleStore(t.TempDir())
 	require.NoError(t, err)
 	defer func() { require.NoError(t, plain.Close()) }()
-	require.NoError(t, plain.Restore(bytes.NewReader(body)))
-	value, err := plain.GetAt(t.Context(), []byte("ordinary"), 30)
-	require.ErrorContains(t, err, "encrypted value present but no cipher configured")
-	require.Empty(t, value)
+	require.ErrorContains(t, plain.Restore(bytes.NewReader(body)), "encrypted value")
+	_, err = plain.GetAt(t.Context(), []byte("ordinary"), 30)
+	require.ErrorIs(t, err, store.ErrKeyNotFound)
 }
 
 func verifyEncryptedKVRestore(t *testing.T, st store.MVCCStore, mode string, header bool, raw []byte) {

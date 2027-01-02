@@ -69,7 +69,7 @@ func (s *pebbleStore) planLogicalTxnDecisionSweep(ctx context.Context, cursor []
 func (s *pebbleStore) scanLogicalTxnDecisionSweep(ctx context.Context, scan, lookup *pebble.Iterator, lower []byte, floor uint64) (page TxnDecisionGCPage, err error) {
 	budget := txnDecisionGCCandidateBytes
 	for scanned := 0; ; scanned++ {
-		key, err := s.nextHistoryKeyWithPrefixLimit(ctx, scan, lookup, lower, txnDecisionGCMaxKeyBytes+1)
+		key, err := s.nextHistoryKeyWithin(ctx, scan, lower, nextHistoryKeyLimit{})
 		if err != nil {
 			return page, err
 		}

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+
+	"github.com/bootjp/elastickv/internal/txnrecord"
 )
 
 // InternalRecordGCReport describes one immutable snapshot. An offline
@@ -109,7 +111,8 @@ func validGCTransactionLock(_, value []byte) bool {
 		commitTSFlag = 1 << 1
 		knownFlags   = primaryFlag | commitTSFlag
 	)
-	if len(value) < headerBytes || value[0] != 1 || value[17]&^byte(knownFlags) != 0 {
+	value, _, ok := txnrecord.Split(value)
+	if !ok || len(value) < headerBytes || value[17]&^byte(knownFlags) != 0 {
 		return false
 	}
 	primary := value[headerBytes:]
@@ -129,12 +132,13 @@ func validGCTransactionIntent(_, value []byte) bool {
 }
 
 func validGCCommitRecord(suffix, value []byte) bool {
-	return len(suffix) >= 8 && len(value) == 9 && value[0] == 1 &&
-		binary.BigEndian.Uint64(value[1:]) > binary.BigEndian.Uint64(suffix[len(suffix)-8:])
+	ts, _, ok := txnrecord.Decision(value, true)
+	return ok && len(suffix) >= 8 && ts > binary.BigEndian.Uint64(suffix[len(suffix)-8:])
 }
 
 func validGCRollbackRecord(suffix, value []byte) bool {
-	return len(suffix) >= 8 && len(value) == 1 && value[0] == 1
+	_, _, ok := txnrecord.Decision(value, false)
+	return len(suffix) >= 8 && ok
 }
 
 func validGCRedisFence(_, value []byte) bool {

@@ -17,7 +17,6 @@ import (
 	"github.com/bootjp/elastickv/internal/noderuntime"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
-	"github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/kv"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
@@ -113,17 +112,7 @@ func migrateOfflineEncryptedE2E(t *testing.T, f *bootstrapRotationE2EFixture, en
 	require.NoError(t, err)
 	require.Equal(t, bound, again)
 	require.Equal(t, before, offlineDataFiles(t, bound.BackupDir))
-	ownership, err := etcd.AcquireOfflineBaselineOwnership(f.dir)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, ownership.Close()) }()
-	options, err := clusterbootstrap.BootstrapOfflineOptions(r, f.manifest.BaselineContext, f.manifest, ownership)
-	require.NoError(t, err)
-	evidence, err := etcd.VerifyOfflineBaselinePrepared(t.Context(), options, f.manifest)
-	require.NoError(t, err)
-	ack, err := clusterbootstrap.SignBootstrapPreparedAck(f.config, f.manifest, f.config.Local.Member, evidence.DurableProofDigest)
-	require.NoError(t, err)
-	encoded, err := clusterbootstrap.MarshalBootstrapPreparedAck(ack, f.manifest)
-	require.NoError(t, err)
+	encoded := attestMigratedMember(t, r, f.manifest, f.config)
 	activation, err := clusterbootstrap.AssembleBootstrapActivation(f.manifest, f.manifest.BaselineContext, [][]byte{encoded})
 	require.NoError(t, err)
 	return activation

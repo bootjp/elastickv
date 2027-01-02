@@ -78,7 +78,7 @@ func TestRedisKeyIndexBackfillRequiresWriterRegistration(t *testing.T) {
 func TestRedisKeyIndexSurvivesMVCCStartupMigration(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	db, err := newPebbleStoreInFormat(t.TempDir(), pebbleLegacyKeys, WithRedisKeyIndex())
+	db, err := newPebbleStoreInFormat(t.TempDir(), pebbleMemComparableKeys, WithRedisKeyIndex())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 

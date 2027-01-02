@@ -481,6 +481,9 @@ func (s *pebbleStore) MigrationReadinessForJob(ctx context.Context, job uint64) 
 	return state, nil
 }
 
+// ErrV4TxnLockScanBudget identified exhausted legacy scan probes.
+//
+// Deprecated: MVCC v2 returns a continuation cursor at the candidate limit.
 var ErrV4TxnLockScanBudget = errors.New("V4 source lock scan exceeded its legacy physical work limit")
 
 // ScanV4TxnLocks visits a bounded number of candidates, including invisible
@@ -494,13 +497,9 @@ func (s *pebbleStore) ScanV4TxnLocks(ctx context.Context, start []byte, limit in
 		return nil, nil, errors.WithStack(ErrMigrationOwnership)
 	}
 	var last []byte
-	// The legacy version-skip probe has a separate fixed bound per
-	// invocation. This budget also counts fallback iterator steps,
-	// interleaved exact lookups, and prefix recovery.
-	legacyWork := limit * scanVersionProbeLimit
 	rows, more, err := s.scanPageWithPhysicalLimit(ctx, pebbleScanOptions{
 		start: start, end: PrefixScanEnd(txnLockKeyPrefix), readTS: ^uint64(0),
-		limit: limit + 1, workLimit: limit, lastCandidate: &last, legacyWork: &legacyWork,
+		limit: limit + 1, workLimit: limit, lastCandidate: &last,
 	})
 	if err != nil || !more {
 		return rows, nil, err

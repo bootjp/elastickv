@@ -67,6 +67,16 @@ func TestMVCCLearnerSnapshotRequestSurvivesSnapshotAndReaddition(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, snapshot.Close())
 
+	unprovisioned, _ := makeFSM()
+	committed := false
+	err = unprovisioned.RestoreWithRaftSnapshotCommitAtAndNamespace(bytes.NewReader(body.Bytes()), 10, []uint64{1, 2}, func() error {
+		committed = true
+		return nil
+	})
+	require.ErrorIs(t, err, errMVCCSnapshotWithoutProvision)
+	require.NotErrorIs(t, err, raftengine.ErrSnapshotDeferred)
+	require.False(t, committed)
+
 	successor, _ := makeFSM()
 	require.NoError(t, successor.Restore(bytes.NewReader(body.Bytes())))
 	recovered, err := successor.PendingLearnerSnapshots(ctx)

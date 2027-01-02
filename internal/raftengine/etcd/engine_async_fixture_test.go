@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
@@ -320,23 +321,212 @@ func asyncStorageAwait[T any](t *testing.T, h *asyncStorageRuntime, ch <-chan T,
 	}
 }
 
+// proposeAfterStorageAdmission is for tests of progress after admission.
+// Storage backpressure here precedes copying, ID allocation and handoff.
+// Other errors can leave the outcome unknown and must not be retried.
+// Tests of admission itself must call Engine.Propose directly.
+func proposeAfterStorageAdmission(ctx context.Context, engine *Engine, payload []byte) (*raftengine.ProposalResult, error) {
+	for {
+		result, err := engine.Propose(ctx, payload)
+		if result != nil || !errors.Is(err, errStorageWorkBackpressure) {
+			return result, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+func startAdmissionProposal(ctx context.Context, engine *Engine, payload []byte) <-chan proposalResult {
+	done := make(chan proposalResult, 1)
+	go func() {
+		result, err := proposeAfterStorageAdmission(ctx, engine, payload)
+		done <- proposalResult{result: result, err: err}
+	}()
+	return done
+}
+
+func TestProposeAfterStorageAdmissionDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		engine := newPipelineAdmissionFixture(t)
+		engine.proposeCh = make(chan proposalRequest, 1)
+		engine.storagePipeline.bulkPaused.Store(true)
+		// Expire between retry ticks so the context must interrupt a wait.
+		budget := 2500 * time.Microsecond
+		ctx, cancel := context.WithTimeout(t.Context(), budget)
+		defer cancel()
+		start := time.Now()
+		done := startAdmissionProposal(ctx, engine, []byte("still paused"))
+		time.Sleep(1500 * time.Microsecond)
+		synctest.Wait()
+		require.Empty(t, done)
+		require.Empty(t, engine.proposeCh)
+		got := <-done
+		require.ErrorIs(t, got.err, context.DeadlineExceeded)
+		require.Nil(t, got.result)
+		require.Equal(t, budget, time.Since(start))
+		require.Empty(t, engine.proposeCh)
+		require.Zero(t, engine.nextRequestID.Load())
+	})
+}
+
+func TestProposeAfterStorageAdmissionShutdownWhilePaused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		engine := newPipelineAdmissionFixture(t)
+		engine.proposeCh = make(chan proposalRequest, 1)
+		engine.storagePipeline.bulkPaused.Store(true)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		done := startAdmissionProposal(ctx, engine, []byte("shutting down"))
+		synctest.Wait()
+		require.Empty(t, done)
+
+		stopped := time.Now()
+		engine.requestShutdown()
+		got := <-done
+		require.ErrorIs(t, got.err, errClosed)
+		require.Nil(t, got.result)
+		require.NoError(t, ctx.Err())
+		require.LessOrEqual(t, time.Since(stopped), time.Millisecond)
+		require.Zero(t, engine.nextRequestID.Load())
+		require.Empty(t, engine.proposeCh)
+	})
+}
+
+func TestProposeAfterStorageAdmissionCanceledWhilePaused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		engine := newPipelineAdmissionFixture(t)
+		engine.proposeCh = make(chan proposalRequest, 1)
+		engine.storagePipeline.bulkPaused.Store(true)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := startAdmissionProposal(ctx, engine, []byte("paused"))
+		time.Sleep(1500 * time.Microsecond)
+		synctest.Wait()
+		require.Empty(t, done)
+		cancel()
+		synctest.Wait()
+		select {
+		case got := <-done:
+			require.ErrorIs(t, got.err, context.Canceled)
+			require.Nil(t, got.result)
+		default:
+			t.Fatal("cancellation did not interrupt admission backoff")
+		}
+		require.Zero(t, engine.nextRequestID.Load())
+		require.Empty(t, engine.proposeCh)
+	})
+}
+
+func TestProposeAfterStorageAdmissionCallerCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		engine := newPipelineAdmissionFixture(t)
+		engine.proposeCh = make(chan proposalRequest, 1)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := startAdmissionProposal(ctx, engine, []byte("no reply"))
+		req := <-engine.proposeCh
+		// Release even a detached proposer if an assertion below fails.
+		defer func() { req.done <- proposalResult{err: context.Canceled} }()
+		cancel()
+		synctest.Wait()
+		select {
+		case got := <-done:
+			require.ErrorIs(t, got.err, context.Canceled)
+			require.Nil(t, got.result)
+		default:
+			t.Fatal("caller cancellation did not interrupt the pending proposal")
+		}
+		require.Empty(t, engine.proposeCh)
+		require.Equal(t, uint64(1), engine.nextRequestID.Load())
+	})
+}
+
+func holdProposalAdmission(t *testing.T, engine *Engine, reserveBudget bool) func() {
+	t.Helper()
+	pipeline := engine.storagePipeline
+	if reserveBudget {
+		full, err := pipeline.proposalBudget.tryAcquire(pipelineBulkBytes)
+		require.NoError(t, err)
+		return full.Release
+	}
+	pipeline.bulkPaused.Store(true)
+	return func() { pipeline.bulkPaused.Store(false) }
+}
+
+func TestProposeAfterStorageAdmissionStopsAfterHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		reserveBudget bool
+		firstRetry    bool
+		reply         proposalResult
+	}{
+		{name: "first bulk retry", firstRetry: true, reply: proposalResult{result: &raftengine.ProposalResult{CommitIndex: 11}}},
+		{name: "first budget retry", firstRetry: true, reserveBudget: true, reply: proposalResult{result: &raftengine.ProposalResult{CommitIndex: 12}}},
+		{name: "budget exhausted", reserveBudget: true, reply: proposalResult{result: &raftengine.ProposalResult{CommitIndex: 12}}},
+		{name: "leadership lost", reply: proposalResult{err: errors.WithStack(raftengine.ErrLeadershipLost)}},
+		{name: "not leader", reply: proposalResult{err: errors.WithStack(errNotLeader)}},
+		{name: "term changed", reply: proposalResult{err: raftengine.ErrStaleAdmissionTerm}},
+		{name: "configuration changed", reply: proposalResult{err: raftengine.ErrProposalConfigurationChanged}},
+		{name: "transferring", reply: proposalResult{err: errors.WithStack(errLeadershipTransferInProgress)}},
+		{name: "deadline", reply: proposalResult{err: context.DeadlineExceeded}},
+		{name: "canceled", reply: proposalResult{err: errors.WithStack(context.Canceled)}},
+		{name: "committed", reply: proposalResult{result: &raftengine.ProposalResult{CommitIndex: 11}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				engine := newPipelineAdmissionFixture(t)
+				engine.proposeCh = make(chan proposalRequest, 1)
+				resume := holdProposalAdmission(t, engine, tc.reserveBudget)
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				payload := []byte("single handoff")
+				done := startAdmissionProposal(ctx, engine, payload)
+
+				// Exercise the first retry as well as a later tick. A long
+				// timer can accidentally line up with a single release time.
+				if !tc.firstRetry {
+					time.Sleep(3500 * time.Microsecond)
+				}
+				synctest.Wait()
+				require.Empty(t, done)
+				require.Empty(t, engine.proposeCh)
+				resumed := time.Now()
+				resume()
+				select {
+				case req := <-engine.proposeCh:
+					require.LessOrEqual(t, time.Since(resumed), time.Millisecond)
+					require.Equal(t, payload, req.payload)
+					require.Equal(t, uint64(1), req.id)
+					req.done <- tc.reply
+				case <-ctx.Done():
+					t.Fatal("proposal did not resume after admission")
+				}
+
+				// A second handoff has an unknown outcome, even after leadership loss.
+				select {
+				case got := <-done:
+					require.ErrorIs(t, got.err, tc.reply.err)
+					require.Equal(t, tc.reply.result, got.result)
+				case <-engine.proposeCh:
+					t.Fatal("retried a proposal after handoff")
+				case <-ctx.Done():
+					t.Fatal("proposal did not return its outcome")
+				}
+			})
+		})
+	}
+}
+
 func (h *asyncStorageRuntime) propose(payload []byte) chan proposalResult {
 	done := make(chan proposalResult, 1)
 	h.proposals.Add(1)
 	go func() {
 		defer h.proposals.Done()
-		for {
-			result, err := h.engine.Propose(h.ctx, payload)
-			if !errors.Is(err, errStorageWorkBackpressure) {
-				done <- proposalResult{result: result, err: err}
-				return
-			}
-			// This sentinel is returned only by reservation BEFORE request-ID
-			// allocation/copy/handoff. Wait for that admission, never retry an
-			// unknown, leadership error or possibly replicated operation.
-			// Admission assertions call Engine.Propose directly instead.
-			runtime.Gosched()
-		}
+		result, err := proposeAfterStorageAdmission(h.ctx, h.engine, payload)
+		done <- proposalResult{result: result, err: err}
 	}()
 	return done
 }

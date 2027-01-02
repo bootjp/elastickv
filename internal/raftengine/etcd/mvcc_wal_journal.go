@@ -10,9 +10,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/bootjp/elastickv/internal/atomicdir"
 	"github.com/cockroachdb/errors"
+	etcdstorage "go.etcd.io/etcd/server/v3/storage"
 	raftpb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -24,6 +26,7 @@ const (
 )
 
 type mvccWALPreparation struct {
+	Version  uint8 `json:",omitempty"`
 	KeyID    string
 	Binding  mvccWALRecoveryBinding
 	Sequence uint64
@@ -38,24 +41,39 @@ type mvccWALPreparation struct {
 }
 
 type mvccWALJournal struct {
-	dir          string
-	certificate  mvccStartupCertificate
-	current      mvccWALRecoveryReceipt
-	log          []*raftpb.Entry
-	committed    mvccWALCommittedHash
-	pending      bool
-	introduction *mvccWALIntroduction
-	received     *mvccSnapshotGeneration
+	// experimentalV2 requests automatic conversion in laboratory fixtures.
+	// allowV2 accepts only an explicitly converted journal at startup.
+	experimentalV2  bool
+	allowV2         bool
+	verifyEverySave bool
+	observeReadback func(float64)
+	inspection      *walV2Scrubber
+	dir             string
+	certificate     mvccStartupCertificate
+	current         mvccWALRecoveryReceipt
+	log             []*raftpb.Entry
+	committed       mvccWALCommittedHash
+	pending         bool
+	introduction    *mvccWALIntroduction
+	received        *mvccSnapshotGeneration
 }
 
 func (j *mvccWALJournal) tagPreparation(p mvccWALPreparation) ([32]byte, error) {
+	domain := "elastickv/mvcc/wal-prepare/v1\x00"
+	switch p.Version {
+	case 0:
+	case mvccWALV2:
+		domain = "elastickv/mvcc/wal-prepare/v2\x00"
+	default:
+		return [32]byte{}, errors.New("unsupported WAL preparation version")
+	}
 	p.Tag = [32]byte{}
 	body, err := json.Marshal(p)
 	if err != nil {
 		return [32]byte{}, errors.WithStack(err)
 	}
 	mac := hmac.New(sha256.New, j.certificate.key[:])
-	_, _ = mac.Write([]byte("elastickv/mvcc/wal-prepare/v1\x00"))
+	_, _ = mac.Write([]byte(domain))
 	_, _ = mac.Write(body)
 	return [32]byte(mac.Sum(nil)), nil
 }
@@ -65,10 +83,17 @@ func (j *mvccWALJournal) authenticatePrepared(p mvccWALPreparation) error {
 	if err != nil {
 		return err
 	}
-	if !hmac.Equal(tag[:], p.Tag[:]) || p.KeyID != j.current.KeyID || p.Binding != j.current.Binding {
+	if p.Version != j.current.Version || !hmac.Equal(tag[:], p.Tag[:]) || p.KeyID != j.current.KeyID || p.Binding != j.current.Binding {
 		return errors.New("WAL preparation authentication failed")
 	}
+	return j.checkPreparedSequence(p)
+}
+
+func (j *mvccWALJournal) checkPreparedSequence(p mvccWALPreparation) error {
 	if p.Sequence == j.current.Sequence && p.Tag == j.current.PreparedTag {
+		if p.Version == mvccWALV2 && j.current.Previous != p.Previous {
+			return errors.New("stale preparation has a different predecessor")
+		}
 		return nil // The commit replacement was durable before preparation removal.
 	}
 	if j.current.Sequence == math.MaxUint64 || p.Sequence != j.current.Sequence+1 || p.Previous != j.current.Tag {
@@ -113,7 +138,7 @@ func (j *mvccWALJournal) nextPreparation() (mvccWALPreparation, error) {
 		return mvccWALPreparation{}, errors.New("WAL journal sequence exhausted")
 	}
 	return mvccWALPreparation{
-		KeyID: j.current.KeyID, Binding: j.current.Binding,
+		Version: j.current.Version, KeyID: j.current.KeyID, Binding: j.current.Binding,
 		Sequence: j.current.Sequence + 1, Previous: j.current.Tag,
 	}, nil
 }
@@ -195,6 +220,9 @@ func (j *mvccWALJournal) save(state *raftpb.HardState, entries []*raftpb.Entry,
 	if j.pending {
 		return errors.New("WAL journal has an unresolved preparation")
 	}
+	if j.current.Version != 0 {
+		return errors.New("legacy WAL save requires a legacy receipt")
+	}
 	if raftHardStateEmpty(state) && len(entries) == 0 {
 		return nil
 	}
@@ -224,7 +252,11 @@ func (j *mvccWALJournal) applyPreparation(ctx context.Context, p mvccWALPreparat
 	if err := syncDir(walDir); err != nil {
 		return err
 	}
+	started := time.Now()
 	observed, retained, err := j.readSynchronizedPreparation(ctx, walDir, p)
+	if j.observeReadback != nil {
+		j.observeReadback(time.Since(started).Seconds())
+	}
 	if err != nil {
 		return err
 	}
@@ -237,7 +269,7 @@ func (j *mvccWALJournal) applyPreparation(ctx context.Context, p mvccWALPreparat
 
 func (j *mvccWALJournal) readSynchronizedPreparation(ctx context.Context, walDir string, p mvccWALPreparation) (mvccWALCommittedHash, []*raftpb.Entry, error) {
 	if len(p.Snapshot) == 0 {
-		return readMVCCWALSave(ctx, walDir, j.committed, p)
+		return readMVCCWALSave(ctx, walDir, j.committed, j.log, p)
 	}
 	return j.readPreparedResult(ctx, walDir, p)
 }
@@ -251,47 +283,81 @@ func (j *mvccWALJournal) readPreparedResult(ctx context.Context, walDir string, 
 			return mvccWALCommittedHash{}, nil, err
 		}
 	}
-	return readMVCCWALWithHash(ctx, j.dir, walDir, first)
+	return readJournalWAL(ctx, j.dir, walDir, first, j.current.Version)
 }
 
 func (j *mvccWALJournal) confirm(p mvccWALPreparation, committed mvccWALCommittedHash, entries []*raftpb.Entry) error {
-	observed := committed.boundary
+	if err := j.publishReceipt(p, committed.boundary); err != nil {
+		return err
+	}
+	j.log, j.committed = entries, committed
+	return nil
+}
+
+// The owner holds the native storage lock through installation of the
+// matching logical view. A cleanup error leaves the journal fenced.
+func (j *mvccWALJournal) publishReceipt(p mvccWALPreparation, observed mvccWALRecoveryBoundary) error {
 	if p.After != observed.logical() {
 		return errors.New("synchronized WAL differs from the authenticated preparation")
 	}
 	next := j.current
 	next.Sequence, next.PreparedTag, next.Boundary = p.Sequence, p.Tag, observed
+	if next.Version == mvccWALV2 {
+		next.Previous = j.current.Tag
+	}
 	var err error
 	next.Tag, err = next.tag(j.certificate.key)
 	if err != nil {
 		return err
 	}
-	if err := writeMVCCWALJournalRecord(j.dir, mvccWALCommitFile, next); err != nil {
+	if err := j.inspection.writeRecord(j.dir, mvccWALCommitFile, next); err != nil {
 		return err
 	}
-	if err := removeMVCCWALPreparation(j.dir); err != nil {
+	if err := j.inspection.removePreparation(j.dir); err != nil {
 		return err
 	}
-	j.current, j.log, j.committed = next, entries, committed
+	if err := j.inspection.failure(); err != nil {
+		return err
+	}
+	j.current = next
 	return nil
 }
 
-func hasMVCCWALJournal(persist any) bool {
-	native, ok := persist.(*nativeRaftStorage)
+func hasMVCCWALJournal(persist etcdstorage.Storage) bool {
+	native, ok := nativeStorageFor(persist)
 	return ok && native.mvccJournal != nil
 }
 
-// authorizeMVCCApply compares the whole batch before executing either an
-// application or a configuration entry. Checkpoints and new WAL commits can
-// run concurrently with the apply worker, but cannot replace committed bytes.
-func authorizeMVCCApply(persist any, applied uint64, entries []*raftpb.Entry) error {
-	native, ok := persist.(*nativeRaftStorage)
+type walV2ApplyEvidence struct {
+	binding mvccWALRecoveryBinding
+	term    uint64
+}
+
+func authorizeMVCCApply(persist etcdstorage.Storage, applied uint64, entries []*raftpb.Entry) error {
+	_, err := authorizeMVCCApplyWithEvidence(persist, applied, entries)
+	return err
+}
+
+func authorizeMVCCApplyWithEvidence(persist etcdstorage.Storage, applied uint64, entries []*raftpb.Entry) (walV2ApplyEvidence, error) {
+	native, ok := nativeStorageFor(persist)
 	if !ok || native.mvccJournal == nil || len(entries) == 0 {
-		return nil
+		return walV2ApplyEvidence{}, nil
 	}
 	native.mu.Lock()
 	defer native.mu.Unlock()
 	j := native.mvccJournal
+	if err := j.authorizeApplyBatch(applied, entries); err != nil {
+		return walV2ApplyEvidence{}, err
+	}
+	if j.current.Version == mvccWALV2 {
+		return walV2ApplyEvidence{binding: j.current.Binding, term: j.current.Boundary.Term}, nil
+	}
+	return walV2ApplyEvidence{}, nil
+}
+
+// authorizeApplyBatch compares the complete batch under the storage lock.
+// A checkpoint may change the base, but cannot replace committed bytes.
+func (j *mvccWALJournal) authorizeApplyBatch(applied uint64, entries []*raftpb.Entry) error {
 	boundary := j.current.Boundary
 	if j.pending || applied < boundary.SnapshotIndex || applied > boundary.Commit ||
 		uint64(len(entries)) > boundary.Commit-applied {
@@ -303,17 +369,31 @@ func authorizeMVCCApply(persist any, applied uint64, entries []*raftpb.Entry) er
 			return errors.New("Raft apply differs from the next authenticated WAL entry")
 		}
 	}
-	return nil
+	return j.inspection.failure()
 }
 
 func removeMVCCWALPreparation(dir string) error {
-	if err := atomicdir.Remove(filepath.Join(dir, mvccWALPrepareFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	return (*walV2Scrubber)(nil).removePreparation(dir)
+}
+
+func (w *walV2Scrubber) removePreparation(dir string) error {
+	if err := w.mutateDirectory(func() error {
+		err := atomicdir.Remove(filepath.Join(dir, mvccWALPrepareFile))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return errors.WithStack(err)
+	}); err != nil {
 		return errors.WithStack(err)
 	}
 	return syncDir(dir)
 }
 
 func writeMVCCWALJournalRecord(dir, name string, record any) error {
+	return (*walV2Scrubber)(nil).writeRecord(dir, name, record)
+}
+
+func (w *walV2Scrubber) writeRecord(dir, name string, record any) error {
 	raw, err := json.Marshal(record)
 	if err != nil {
 		return errors.WithStack(err)
@@ -321,7 +401,10 @@ func writeMVCCWALJournalRecord(dir, name string, record any) error {
 	if len(raw) > maxMVCCWALJournalBytes {
 		return errors.New("WAL recovery record exceeds size limit")
 	}
-	return writeAndSyncFile(filepath.Join(dir, name), raw)
+	return replaceGuardedFile(filepath.Join(dir, name), func(dst io.Writer) error {
+		_, err := dst.Write(raw)
+		return errors.WithStack(err)
+	}, w.mutateDirectory)
 }
 
 func readMVCCWALJournalRecord(dir, name string, record any) (err error) {

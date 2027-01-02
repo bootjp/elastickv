@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
+	"github.com/bootjp/elastickv/internal/testutil"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -14,15 +17,44 @@ import (
 func openTestMemComparableStore(t testing.TB, keys pebbleKeyFormat, opts ...PebbleStoreOption) *pebbleStore {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "fsm.db")
-	if keys == pebbleMemComparableKeys {
-		require.NoError(t, writeSnapshotCandidate(dir, keys, false, func(db *pebble.DB) error {
-			return keys.initializeEmptySnapshotDB(db)
-		}))
-	}
+	require.NoError(t, writeSnapshotCandidate(dir, keys, false, keys.initializeEmptySnapshotDB))
 	s, err := newPebbleStoreInFormat(dir, keys, opts...)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	return s
+}
+
+func TestFreshMemComparableStorePublishesOverExistingEmptyDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "existing")
+	require.NoError(t, os.Mkdir(dir, 0o750))
+	before, err := os.Stat(dir)
+	require.NoError(t, err)
+	beforeOwner := testutil.RequireType[*syscall.Stat_t](t, before.Sys())
+	groups, err := os.Getgroups()
+	require.NoError(t, err)
+	for _, group := range groups {
+		if group == int(beforeOwner.Gid) || os.Chown(dir, -1, group) != nil {
+			continue
+		}
+		before, err = os.Stat(dir)
+		require.NoError(t, err)
+		beforeOwner = testutil.RequireType[*syscall.Stat_t](t, before.Sys())
+		t.Log("testing publication across different directory groups")
+		break
+	}
+	st, err := NewPebbleStore(dir + string(os.PathSeparator))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	after, err := os.Stat(dir)
+	require.NoError(t, err)
+	require.False(t, os.SameFile(before, after), "the fully formatted database must be published from a sibling")
+	require.Equal(t, before.Mode().Perm(), after.Mode().Perm())
+	afterOwner := testutil.RequireType[*syscall.Stat_t](t, after.Sys())
+	require.Equal(t, beforeOwner.Uid, afterOwner.Uid)
+	require.Equal(t, beforeOwner.Gid, afterOwner.Gid)
+	format, err := readMigrationFormat(dir)
+	require.NoError(t, err)
+	require.Equal(t, mvccV2ComparerName, format.Format)
 }
 
 func TestMemComparableStoreSeekAcrossVersionsAndPrefixes(t *testing.T) {
@@ -136,68 +168,63 @@ func TestMemComparableStoreRaftBatchAndVersionGC(t *testing.T) {
 	require.False(t, exists)
 }
 
-func TestMemComparableStoreRestoresSnapshotAcrossFormats(t *testing.T) {
-	ctx := t.Context()
-	sources := []struct {
-		name string
-		keys pebbleKeyFormat
-		sst  bool
-	}{
-		{name: "native-v1", keys: pebbleLegacyKeys},
-		{name: "sst-v1", keys: pebbleLegacyKeys, sst: true},
-		{name: "native-v2", keys: pebbleMemComparableKeys},
-	}
-	for _, input := range sources {
-		t.Run(input.name, func(t *testing.T) {
-			source := openTestMemComparableStore(t, input.keys, WithSSTIngestSnapshots(input.sst))
-			for n, key := range []string{"a", "a\x00", "a\xff"} {
-				require.NoError(t, source.PutAt(ctx, []byte(key), []byte(key), uint64(n+1), 0))
-			}
-			require.NoError(t, source.DeleteAt(ctx, []byte("a\x00"), 4))
-			require.NoError(t, source.SetDurableAppliedIndex(7))
-			snap, err := source.Snapshot()
-			require.NoError(t, err)
-			var stream bytes.Buffer
-			_, err = snap.WriteTo(&stream)
-			require.NoError(t, err)
-			require.NoError(t, snap.Close())
+func TestMemComparablePointBoundsReuseBuffer(t *testing.T) {
+	t.Parallel()
+	const format = pebbleMemComparableKeys
+	scratch := make([]byte, 64)
+	for _, key := range [][]byte{[]byte("alpha"), {'a', 0, 0xff}, {0xff}} {
+		point := format.appendPoint(scratch, key, 20)
+		require.Same(t, &scratch[0], &point[0])
+		decoded, ts := format.decode(point)
+		require.Equal(t, key, decoded)
+		require.Equal(t, uint64(20), ts)
 
-			for _, targetKeys := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
-				t.Run(fmt.Sprint(targetKeys), func(t *testing.T) {
-					target := openTestMemComparableStore(t, targetKeys)
-					require.NoError(t, target.Restore(bytes.NewReader(stream.Bytes())))
-					applied, present, err := target.LastAppliedIndex()
-					require.True(t, present)
-					require.NoError(t, err)
-					require.Equal(t, uint64(7), applied)
-					value, err := target.GetAt(ctx, []byte("a\x00"), 3)
-					require.NoError(t, err)
-					require.Equal(t, []byte("a\x00"), value)
-					_, err = target.GetAt(ctx, []byte("a\x00"), 4)
-					require.ErrorIs(t, err, ErrKeyNotFound)
-					if targetKeys == pebbleMemComparableKeys {
-						marker, err := readMigrationFormat(target.dir)
-						require.NoError(t, err)
-						require.Equal(t, mvccV2ComparerName, marker.Format)
-					}
-				})
-			}
-		})
+		end := format.appendVersionEnd(point, key)
+		require.Same(t, &scratch[0], &end[0])
+		require.Negative(t, bytes.Compare(format.point(key, 0), end))
+		extension := append(bytes.Clone(key), 0)
+		require.Positive(t, bytes.Compare(format.versionStart(extension), end))
 	}
+}
+
+func TestMemComparableStoreRestoresSnapshotV2(t *testing.T) {
+	ctx := t.Context()
+	source := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	keys := []string{"a", "a\x00", "a\xff"}
+	for n, key := range keys {
+		require.NoError(t, source.PutAt(ctx, []byte(key), []byte(key), uint64(n+1), 0))
+	}
+	require.NoError(t, source.DeleteAt(ctx, []byte("a\x00"), 4))
+	require.NoError(t, source.SetDurableAppliedIndex(7))
+	snap, err := source.Snapshot()
+	require.NoError(t, err)
+	var stream bytes.Buffer
+	_, err = snap.WriteTo(&stream)
+	require.NoError(t, snap.Close())
+	require.NoError(t, err)
+
+	target := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, target.Restore(&stream))
+	requireStoreAppliedIndex(t, target, 7)
+	for _, key := range keys {
+		value, err := target.GetAt(ctx, []byte(key), 3)
+		require.NoError(t, err)
+		require.Equal(t, []byte(key), value)
+	}
+	_, err = target.GetAt(ctx, []byte("a\x00"), 4)
+	require.ErrorIs(t, err, ErrKeyNotFound)
+	marker, err := readMigrationFormat(target.dir)
+	require.NoError(t, err)
+	require.Equal(t, mvccV2ComparerName, marker.Format)
 }
 
 func TestMemComparableStoreExportsInLogicalOrder(t *testing.T) {
 	ctx := t.Context()
 	source := openTestMemComparableStore(t, pebbleMemComparableKeys)
-	legacy := openTestMemComparableStore(t, pebbleLegacyKeys)
-	for _, s := range []*pebbleStore{source, legacy} {
-		require.NoError(t, s.PutAt(ctx, []byte("a"), []byte("older"), 1, 0))
-		require.NoError(t, s.PutAt(ctx, []byte("a\x00"), []byte("extension"), 7, 0))
-		require.NoError(t, s.DeleteAt(ctx, []byte("a"), 1<<56))
-	}
-	legacyPage, err := legacy.ExportVersions(ctx, ExportVersionsOptions{MaxVersions: 1})
-	require.NoError(t, err)
-	_, err = source.ExportVersions(ctx, ExportVersionsOptions{MaxVersions: 1, Cursor: legacyPage.NextCursor})
+	require.NoError(t, source.PutAt(ctx, []byte("a"), []byte("older"), 1, 0))
+	require.NoError(t, source.PutAt(ctx, []byte("a\x00"), []byte("extension"), 7, 0))
+	require.NoError(t, source.DeleteAt(ctx, []byte("a"), 1<<56))
+	_, err := source.ExportVersions(ctx, ExportVersionsOptions{MaxVersions: 1, Cursor: encodeExportCursor([]byte("a"), 1, exportCursorTagEmitted)})
 	require.ErrorIs(t, err, ErrInvalidExportCursor)
 	require.ErrorContains(t, err, "restart the export")
 
@@ -213,8 +240,6 @@ func TestMemComparableStoreExportsInLogicalOrder(t *testing.T) {
 		}
 		require.NotEmpty(t, opts.Cursor)
 		require.NoError(t, ValidateExportCursorForRange(opts.Cursor, nil, nil))
-		_, err = legacy.ExportVersions(ctx, opts)
-		require.ErrorIs(t, err, ErrInvalidExportCursor)
 	}
 	require.Empty(t, opts.Cursor)
 	require.Equal(t, []MVCCVersion{
@@ -226,58 +251,32 @@ func TestMemComparableStoreExportsInLogicalOrder(t *testing.T) {
 
 func TestMemComparableLogicalApplyIgnoresInterleavedVersions(t *testing.T) {
 	ctx := t.Context()
-	for _, keys := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
-		t.Run(fmt.Sprint(keys), func(t *testing.T) {
-			s := openTestMemComparableStore(t, keys)
-			for _, fixture := range []struct {
-				key string
-				ts  uint64
-			}{{"a", 1}, {"a\x00", 100}, {"a", 110}, {"a\xff\xff", 111}, {"a\xff\xff\xff", 112}} {
-				require.NoError(t, s.PutAt(ctx, []byte(fixture.key), []byte(fixture.key), fixture.ts, 0))
-			}
-			iter, err := s.db.NewIter(nil)
-			require.NoError(t, err)
-			ts, found, err := s.logicalLatestCommitTS(iter, []byte("a"))
-			require.NoError(t, err)
-			require.True(t, found)
-			require.Equal(t, uint64(110), ts)
-			batch := s.db.NewBatch()
-			require.NoError(t, s.stageLogicalDeletePrefixes(iter, batch, []PrefixDelete{
-				{Prefix: []byte("a\xff"), ExcludePrefix: []byte("a\xff\xff\xff")},
-			}, 113))
-			require.NoError(t, batch.Commit(pebble.Sync))
-			require.NoError(t, batch.Close())
-			require.NoError(t, iter.Close())
-			tombstone, err := s.CommittedVersionAt(ctx, []byte("a\xff\xff"), 113)
-			require.NoError(t, err)
-			require.True(t, tombstone)
-			excluded, err := s.CommittedVersionAt(ctx, []byte("a\xff\xff\xff"), 113)
-			require.NoError(t, err)
-			require.False(t, excluded)
-		})
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	for _, fixture := range []struct {
+		key string
+		ts  uint64
+	}{{"a", 1}, {"a\x00", 100}, {"a", 110}, {"a\xff\xff", 111}, {"a\xff\xff\xff", 112}} {
+		require.NoError(t, s.PutAt(ctx, []byte(fixture.key), []byte(fixture.key), fixture.ts, 0))
 	}
-}
-
-func TestMemComparableStoreOpensVerifiedMigrationCandidate(t *testing.T) {
-	dir := t.TempDir()
-	cut := writeMigrationFixture(t, dir)
-	result, err := PrepareMemComparableMigration(t.Context(), dir, cut)
+	iter, err := s.db.NewIter(nil)
 	require.NoError(t, err)
-	s, err := newPebbleStoreInFormat(result.Path, pebbleMemComparableKeys)
+	ts, found, err := s.logicalLatestCommitTS(iter, []byte("a"))
 	require.NoError(t, err)
-	index, present, err := s.LastAppliedIndex()
+	require.True(t, found)
+	require.Equal(t, uint64(110), ts)
+	batch := s.db.NewBatch()
+	require.NoError(t, s.stageLogicalDeletePrefixes(iter, batch, []PrefixDelete{
+		{Prefix: []byte("a\xff"), ExcludePrefix: []byte("a\xff\xff\xff")},
+	}, 113))
+	require.NoError(t, batch.Commit(pebble.Sync))
+	require.NoError(t, batch.Close())
+	require.NoError(t, iter.Close())
+	tombstone, err := s.CommittedVersionAt(ctx, []byte("a\xff\xff"), 113)
 	require.NoError(t, err)
-	require.True(t, present)
-	require.Equal(t, cut.AppliedIndex, index)
-	value, err := s.GetAt(t.Context(), []byte("a\x00"), 999)
+	require.True(t, tombstone)
+	excluded, err := s.CommittedVersionAt(ctx, []byte("a\xff\xff\xff"), 113)
 	require.NoError(t, err)
-	require.Equal(t, []byte("TTL"), value)
-	_, err = s.GetAt(t.Context(), []byte("a\x00"), 1000)
-	require.ErrorIs(t, err, ErrKeyNotFound)
-	require.NoError(t, s.Close())
-
-	_, err = NewPebbleStore(result.Path)
-	require.ErrorContains(t, err, "authorized store format")
+	require.False(t, excluded)
 }
 
 func TestMemComparableSnapshotRejectsIncompleteBodyBeforeRaftCommit(t *testing.T) {
@@ -328,44 +327,40 @@ func TestMemComparableSnapshotRejectsIncompleteBodyBeforeRaftCommit(t *testing.T
 }
 
 func TestMemComparableAppliedIndexSurvivesControlWritesAndDuplicateImports(t *testing.T) {
-	for _, format := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
-		t.Run(format.comparer().Name, func(t *testing.T) {
-			source := openTestMemComparableStore(t, format)
-			ctx := t.Context()
-			controlKey := []byte(ReplicatedControlPrefix + "backup-pin")
-			applied, err := source.ApplyReplicatedControlState(ctx, controlKey, []byte("pin"), 10)
-			require.NoError(t, err)
-			require.True(t, applied)
-			requireStoreAppliedIndex(t, source, 10)
-			applied, err = source.ApplyReplicatedControlState(ctx, controlKey, []byte("stale"), 10)
-			require.NoError(t, err)
-			require.False(t, applied)
+	source := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	ctx := t.Context()
+	controlKey := []byte(ReplicatedControlPrefix + "backup-pin")
+	applied, err := source.ApplyReplicatedControlState(ctx, controlKey, []byte("pin"), 10)
+	require.NoError(t, err)
+	require.True(t, applied)
+	requireStoreAppliedIndex(t, source, 10)
+	applied, err = source.ApplyReplicatedControlState(ctx, controlKey, []byte("stale"), 10)
+	require.NoError(t, err)
+	require.False(t, applied)
 
-			opts := ImportVersionsOptions{JobID: 1, BracketID: 2, BatchSeq: 1, AppliedIndex: 11, Cursor: []byte("first"),
-				Versions: []MVCCVersion{{Key: []byte("staged"), CommitTS: 20, Value: []byte("imported")}}}
-			imported, err := source.ImportVersionsRaft(ctx, opts)
-			require.NoError(t, err)
-			require.False(t, imported.Duplicate)
-			opts.AppliedIndex++
-			imported, err = source.ImportVersionsRaft(ctx, opts)
-			require.NoError(t, err)
-			require.True(t, imported.Duplicate)
-			requireStoreAppliedIndex(t, source, 12)
+	opts := ImportVersionsOptions{JobID: 1, BracketID: 2, BatchSeq: 1, AppliedIndex: 11, Cursor: []byte("first"),
+		Versions: []MVCCVersion{{Key: []byte("staged"), CommitTS: 20, Value: []byte("imported")}}}
+	imported, err := source.ImportVersionsRaft(ctx, opts)
+	require.NoError(t, err)
+	require.False(t, imported.Duplicate)
+	opts.AppliedIndex++
+	imported, err = source.ImportVersionsRaft(ctx, opts)
+	require.NoError(t, err)
+	require.True(t, imported.Duplicate)
+	requireStoreAppliedIndex(t, source, 12)
 
-			snapshot, err := source.Snapshot()
-			require.NoError(t, err)
-			var data bytes.Buffer
-			_, err = snapshot.WriteTo(&data)
-			require.NoError(t, err)
-			require.NoError(t, snapshot.Close())
-			target := openTestMemComparableStore(t, format)
-			require.NoError(t, target.RestoreRaftSnapshotGeneration(&data, 12, []byte("generation"), func() error { return nil }))
-			requireStoreAppliedIndex(t, target, 12)
-			pin, err := target.GetAt(ctx, controlKey, 20)
-			require.NoError(t, err)
-			require.Equal(t, []byte("pin"), pin)
-		})
-	}
+	snapshot, err := source.Snapshot()
+	require.NoError(t, err)
+	var data bytes.Buffer
+	_, err = snapshot.WriteTo(&data)
+	require.NoError(t, err)
+	require.NoError(t, snapshot.Close())
+	target := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	require.NoError(t, target.RestoreRaftSnapshotGeneration(&data, 12, []byte("generation"), func() error { return nil }))
+	requireStoreAppliedIndex(t, target, 12)
+	pin, err := target.GetAt(ctx, controlKey, 20)
+	require.NoError(t, err)
+	require.Equal(t, []byte("pin"), pin)
 }
 
 func requireStoreAppliedIndex(t *testing.T, st *pebbleStore, want uint64) {

@@ -3,6 +3,7 @@ package etcd
 import (
 	"bytes"
 	"context"
+	"hash/crc32"
 	"io"
 	"net"
 	"testing"
@@ -82,7 +83,9 @@ func TestSnapshotSendersSurfaceTheReceiversStatus(t *testing.T) {
 		open := func(uint64) (io.ReadCloser, error) {
 			return io.NopCloser(bytes.NewReader(payload)), nil
 		}
-		err := newTransport(t).streamFSMSnapshot(context.Background(), msg, 9, open)
+		streamed := msg
+		streamed.Snapshot = &raftpb.Snapshot{Data: encodeSnapshotToken(9, crc32.Checksum(payload, crc32cTable)), Metadata: msg.Snapshot.Metadata}
+		err := newTransport(t).streamFSMSnapshot(context.Background(), streamed, open)
 		require.Equal(t, codes.FailedPrecondition, grpcStatusCode(err))
 	})
 }

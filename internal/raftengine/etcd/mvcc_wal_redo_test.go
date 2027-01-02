@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/kv"
@@ -116,8 +118,12 @@ func TestMVCCWALCheckpointReleasesOnlySegmentsBeforeItsRecoveryWindow(t *testing
 		},
 		Data: []byte("new snapshot base"),
 	}
+	observations := 0
+	j.observeReadback = func(float64) { observations++ }
 	require.NoError(t, storage.SaveSnap(checkpoint))
+	require.Equal(t, 1, observations)
 	after := j.current.Boundary
+	require.Equal(t, indexAtCheckpoint, after.SnapshotIndex)
 	require.Greater(t, after.FirstSegment, before.FirstSegment)
 	require.NoError(t, storage.Release(checkpoint))
 	require.NoError(t, storage.Close())
@@ -198,7 +204,7 @@ func openMVCCWALTestJournal(t *testing.T, dir string) (*mvccWALJournal, *nativeR
 	return j, openMVCCWALTestStorage(t, j)
 }
 
-func openMVCCWALTestStorage(t *testing.T, j *mvccWALJournal) *nativeRaftStorage {
+func openMVCCWALTestStorage(t testing.TB, j *mvccWALJournal) *nativeRaftStorage {
 	t.Helper()
 	base := walpb.Snapshot{Index: proto.Uint64(j.current.Boundary.SnapshotIndex), Term: proto.Uint64(j.current.Boundary.SnapshotTerm)}
 	w, _, _, err := openAndReadWAL(zap.NewNop(), filepath.Join(j.dir, walDirName), base)
@@ -371,7 +377,8 @@ func TestMVCCWALRedoReopensAfterExchangeBeforeConfirm(t *testing.T) {
 	require.NoError(t, err)
 	walDir := filepath.Join(dir, walDirName)
 	require.NoError(t, copyMVCCWALPrefix(walDir, stage, j.current.Boundary))
-	require.NoError(t, j.replayWALStage(t.Context(), stage, p, nil))
+	_, err = j.replayWALStage(t.Context(), stage, p, nil)
+	require.NoError(t, err)
 	require.NoError(t, baselineAtomicExchange(walDir, stage))
 	require.NoError(t, syncDir(dir))
 	require.NoError(t, j.recover(t.Context(), nil))
@@ -541,6 +548,8 @@ func TestMVCCWALSaveReadsAfterSync(t *testing.T) {
 			state := &raftpb.HardState{Term: proto.Uint64(before.Term + 1), Commit: proto.Uint64(index)}
 			syncFailure := errors.New("injected WAL sync failure")
 			writeCalled := false
+			observations := 0
+			j.observeReadback = func(float64) { observations++ }
 			err := j.save(state, nil, func(*raftpb.HardState, []*raftpb.Entry) error {
 				require.FileExists(t, filepath.Join(j.dir, mvccWALPrepareFile))
 				writeCalled = true
@@ -557,6 +566,7 @@ func TestMVCCWALSaveReadsAfterSync(t *testing.T) {
 				return storage.Storage.Sync()
 			})
 			if syncFails {
+				require.Zero(t, observations)
 				require.ErrorIs(t, err, syncFailure)
 				require.Equal(t, receipt, j.current)
 				require.FileExists(t, filepath.Join(j.dir, mvccWALPrepareFile))
@@ -567,6 +577,7 @@ func TestMVCCWALSaveReadsAfterSync(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
+			require.Equal(t, 1, observations)
 			require.Equal(t, state.GetTerm(), j.current.Boundary.Term)
 			require.NoFileExists(t, filepath.Join(j.dir, mvccWALPrepareFile))
 			require.Equal(t, committed.boundary.Committed[:], committed.digest.Sum(nil))
@@ -574,6 +585,60 @@ func TestMVCCWALSaveReadsAfterSync(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, full, j.current.Boundary)
 			require.Equal(t, full.Committed[:], j.committed.digest.Sum(nil))
+		})
+	}
+}
+
+func TestMVCCWALReadbackDuration(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		delay          time.Duration
+		cancelReadback bool
+	}{
+		{"success", 375 * time.Millisecond, false},
+		{"verification canceled", 125 * time.Millisecond, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j, storage := openMVCCWALTestJournal(t, t.TempDir())
+			t.Cleanup(func() { require.NoError(t, storage.Close()) })
+			before := j.current
+			entries := []*raftpb.Entry{testMVCCWALEntry(before.Boundary.Commit+1, before.Boundary.Term, "verify")}
+			p, err := j.prepare(t.Context(), nil, entries)
+			require.NoError(t, err)
+
+			synctest.Test(t, func(t *testing.T) {
+				// The first context check while hashing the decoded suffix is inside readback.
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				paused := &pausedMembershipRetryContext{Context: ctx, resolved: make(chan struct{}), resume: make(chan struct{})}
+				go func() {
+					select {
+					case <-paused.resolved:
+						time.Sleep(tc.delay)
+						if tc.cancelReadback {
+							cancel()
+						}
+						close(paused.resume)
+					case <-ctx.Done():
+					}
+				}()
+				var samples []float64
+				j.observeReadback = func(s float64) { samples = append(samples, s) }
+				err := j.applyPreparation(paused, p, func() error {
+					return storage.Storage.Save(nil, entries)
+				}, func() error {
+					time.Sleep(time.Second) // Sync time must stay outside the sample.
+					return storage.Storage.Sync()
+				})
+				if tc.cancelReadback {
+					require.ErrorIs(t, err, context.Canceled)
+					require.Equal(t, before, j.current)
+					require.True(t, j.pending)
+				} else {
+					require.NoError(t, err)
+				}
+				require.Equal(t, []float64{tc.delay.Seconds()}, samples)
+			})
 		})
 	}
 }
@@ -601,6 +666,8 @@ func TestMVCCWALSaveRejectsChangedPreviousPadding(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, storage.Close()) })
 	before := j.current
 	state := &raftpb.HardState{Term: proto.Uint64(before.Boundary.Term + 1), Commit: proto.Uint64(before.Boundary.Commit)}
+	observations := 0
+	j.observeReadback = func(float64) { observations++ }
 	err := j.save(state, nil, storage.Storage.Save, func() error {
 		path := filepath.Join(j.dir, walDirName, before.Boundary.FirstSegment)
 		file, err := os.OpenFile(path, os.O_RDWR, 0)
@@ -616,6 +683,7 @@ func TestMVCCWALSaveRejectsChangedPreviousPadding(t *testing.T) {
 		require.NoError(t, err)
 		return storage.Storage.Sync()
 	})
+	require.Equal(t, 1, observations)
 	require.ErrorContains(t, err, "previous WAL bytes differ")
 	require.Equal(t, before, j.current)
 	require.True(t, j.pending)
@@ -671,7 +739,87 @@ func BenchmarkMVCCWALHardStateOnly(b *testing.B) {
 	}
 }
 
-func benchmarkMVCCWALSnapshot(b *testing.B, size int) (*mvccWALJournal, *nativeRaftStorage) {
+func BenchmarkMVCCWALSaveReadback42MiB(b *testing.B) {
+	history := benchmarkMVCCWALHistory()
+	j, storage := benchmarkMVCCWALSnapshot(b, 64, history...)
+	before := j.current.Boundary
+	state := &raftpb.HardState{Term: proto.Uint64(before.Term + 1), Commit: proto.Uint64(before.Last)}
+	p, err := j.prepare(b.Context(), state, nil)
+	require.NoError(b, err)
+	require.NoError(b, storage.Storage.Save(state, nil))
+	require.NoError(b, storage.Sync())
+	walDir := filepath.Join(j.dir, walDirName)
+	b.ReportAllocs()
+	b.SetBytes(42 << 20)
+	for b.Loop() {
+		observed, _, err := j.readSynchronizedPreparation(b.Context(), walDir, p)
+		if err != nil || observed.boundary.logical() != p.After {
+			b.Fatalf("synchronized WAL differs from the preparation: %v", err)
+		}
+	}
+}
+
+func BenchmarkMVCCWALSaveSynchronized42MiB(b *testing.B) {
+	benchmarkSynchronizedWALSave(b, true)
+}
+
+func benchmarkSynchronizedWALSave(b *testing.B, resume bool) {
+	journal, storage := benchmarkMVCCWALSnapshot(b, 64, benchmarkMVCCWALHistory()...)
+	storage.mvccJournal = journal
+	before := journal.current.Boundary
+	term := before.Term
+	b.ReportAllocs()
+	for b.Loop() {
+		if !resume {
+			journal.committed.decoded = nil
+		}
+		term++
+		state := &raftpb.HardState{Term: proto.Uint64(term), Commit: proto.Uint64(before.Last)}
+		if err := storage.Save(state, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// Both save variants and uncommitted verification use this fixture. Changing
+// its size requires a new benchmark name and an explicit CI baseline transition.
+func TestBenchmarkMVCCWALHistorySize(t *testing.T) {
+	history := benchmarkMVCCWALHistory()
+	require.Len(t, history, (42<<20)/4096)
+	for _, entry := range history {
+		if len(entry.Data) != 4096 {
+			t.Fatalf("benchmark history entry has %d bytes, want 4096", len(entry.Data))
+		}
+	}
+}
+
+func benchmarkMVCCWALHistory() []*raftpb.Entry {
+	const entrySize = 4 << 10
+	body := bytes.Repeat([]byte{'a'}, entrySize)
+	history := make([]*raftpb.Entry, (42<<20)/entrySize)
+	for i := range history {
+		history[i] = &raftpb.Entry{Term: proto.Uint64(1), Index: proto.Uint64(uint64(i) + 4), Data: body}
+	}
+	return history
+}
+
+func benchmarkMVCCWALSnapshot(b *testing.B, size int, history ...*raftpb.Entry) (*mvccWALJournal, *nativeRaftStorage) {
+	b.Helper()
+	return benchmarkMVCCWALWithCommit(b, size, uint64(len(history))+2, history...)
+}
+
+func BenchmarkMVCCWALUncommitted42MiB(b *testing.B) {
+	j, storage := benchmarkMVCCWALWithCommit(b, 64, 2, benchmarkMVCCWALHistory()...)
+	storage.mvccJournal = j
+	term := j.current.Boundary.Term
+	b.ReportAllocs()
+	for b.Loop() {
+		term++
+		require.NoError(b, storage.Save(&raftpb.HardState{Term: proto.Uint64(term), Commit: proto.Uint64(2)}, nil))
+	}
+}
+
+func benchmarkMVCCWALWithCommit(b *testing.B, size int, commit uint64, history ...*raftpb.Entry) (*mvccWALJournal, *nativeRaftStorage) {
 	b.Helper()
 	dir := b.TempDir()
 	snapDir := filepath.Join(dir, snapDirName)
@@ -685,7 +833,9 @@ func benchmarkMVCCWALSnapshot(b *testing.B, size int) (*mvccWALJournal, *nativeR
 		testMVCCWALEntry(2, 1, "committed suffix"),
 		testMVCCWALEntry(3, 1, "uncommitted suffix"),
 	}
-	require.NoError(b, storage.Save(&raftpb.HardState{Term: proto.Uint64(1), Commit: proto.Uint64(2)}, entries))
+	entries = append(entries, history...)
+
+	require.NoError(b, storage.Save(&raftpb.HardState{Term: proto.Uint64(1), Commit: proto.Uint64(commit)}, entries))
 	crc, err := writeFSMSnapshotFile(&recoveryProofSnapshot{data: bytes.Repeat([]byte{1}, size)}, filepath.Join(dir, fsmSnapDirName), 1)
 	require.NoError(b, err)
 	require.NoError(b, storage.SaveSnap(&raftpb.Snapshot{
@@ -713,4 +863,10 @@ func benchmarkMVCCWALSnapshot(b *testing.B, size int) (*mvccWALJournal, *nativeR
 
 func testMVCCWALEntry(index, term uint64, body string) *raftpb.Entry {
 	return &raftpb.Entry{Index: proto.Uint64(index), Term: proto.Uint64(term), Data: []byte(body)}
+}
+
+// Compare the two paths in the same process with identical history and syncs.
+func BenchmarkMVCCWALResumePair(b *testing.B) {
+	b.Run("full", func(b *testing.B) { benchmarkSynchronizedWALSave(b, false) })
+	b.Run("resume", func(b *testing.B) { benchmarkSynchronizedWALSave(b, true) })
 }

@@ -59,6 +59,7 @@ func WithInternalWriteGate(gate kv.MutationWriteGate) InternalOption {
 func WithInternalTimestampAllocator(alloc kv.TimestampAllocator) InternalOption {
 	return func(i *Internal) {
 		i.tsAllocator = alloc
+		i.tsAfter = kv.BindTimestampAfter(alloc)
 	}
 }
 
@@ -180,6 +181,7 @@ type Internal struct {
 	transactionManager              kv.Transactional
 	clock                           *kv.HLC
 	tsAllocator                     kv.TimestampAllocator
+	tsAfter                         kv.TimestampAfterSource
 	timestampAdmissionIssuer        kv.TSOPhysicalBandAllocator
 	timestampAdmissionToken         string
 	twoGroupPrepareGroupID          uint64
@@ -353,6 +355,9 @@ func forwardStatusForReceiver(req *pb.ForwardRequest, err error, commitAttempt b
 func forwardCommitStatus(reqs []*pb.Request, err error) error {
 	phase, ok := kv.ForwardFailurePhaseForRequests(reqs)
 	if ok {
+		if reason, decision := ownerPrepareForwardVerdict(reqs, err); decision != pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_UNSPECIFIED {
+			return &forwardWireFailure{wire: kv.ForwardDecisionStatus(phase, reason, decision), cause: err}
+		}
 		if reason, definitive := indexedForwardRejection(reqs, phase, err); definitive {
 			return &forwardWireFailure{wire: kv.ForwardDecisionStatus(phase, reason, pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_DEFINITIVELY_ABORTED), cause: err}
 		}
@@ -360,8 +365,23 @@ func forwardCommitStatus(reqs []*pb.Request, err error) error {
 	return forwardUnknownStatus(reqs, err)
 }
 
+func ownerPrepareForwardVerdict(reqs []*pb.Request, err error) (pb.ForwardFailureReason, pb.ForwardDecisionClass) {
+	owned, primary := kv.ForwardOwnerPrepare(reqs)
+	switch {
+	case owned && kv.IsOwnerPrepareNotSubmitted(err):
+		return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_FENCE, pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_REJECTED_BEFORE_SUBMISSION
+	case primary && kv.IsIndexedForeignPrimaryOwnerConflict(err):
+		return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CONFLICT, pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_DEFINITIVELY_ABORTED
+	default:
+		return pb.ForwardFailureReason_FORWARD_FAILURE_REASON_UNSPECIFIED, pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_UNSPECIFIED
+	}
+}
+
 func forwardApplyRejectionReason(reqs []*pb.Request, err error) pb.ForwardFailureReason {
-	conflict := errors.Is(err, store.ErrWriteConflict)
+	// An item write has no CAS mutation. A certified first-attempt lock rejection is
+	// a write conflict and carries the same noncommit proof.
+	itemLocked := len(reqs) == 1 && kv.IsDynamoItemAttempt(reqs[0]) && errors.Is(err, kv.ErrTxnLocked)
+	conflict := errors.Is(err, store.ErrWriteConflict) || itemLocked
 	fence := errors.Is(err, kv.ErrRouteWriteFenced) || errors.Is(err, kv.ErrRouteCutoverPending)
 	switch {
 	case conflict && fence:
@@ -1143,17 +1163,17 @@ func (i *Internal) promoteStagedVersions(ctx context.Context, req *pb.PromoteSta
 	if err := i.verifyMigrationPromoteProposal(ctx); err != nil {
 		return nil, err
 	}
-	_, active, err := i.readMVCCHistoryMode(ctx)
+	_, logical, err := i.readMVCCHistoryMode(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if err := validatePromoteStagedVersionsRequest(req, active); err != nil {
+	if err := validatePromoteStagedVersionsRequest(req, logical); err != nil {
 		return nil, errors.WithStack(err)
 	}
 	if err := i.requireMigrationNamespaceAdmission(ctx); err != nil {
 		return nil, err
 	}
-	result, err := i.proposeMigrationPromote(ctx, req, active)
+	result, err := i.proposeMigrationPromote(ctx, req)
 	if err != nil {
 		return nil, migrationHistoryRPCError(err)
 	}
@@ -1345,10 +1365,10 @@ func (i *Internal) verifyMigrationCleanupEnabled(ctx context.Context) error {
 	return nil
 }
 
-func validatePromoteStagedVersionsRequest(req *pb.PromoteStagedVersionsRequest, active bool) error {
+func validatePromoteStagedVersionsRequest(req *pb.PromoteStagedVersionsRequest, logical bool) error {
 	prefix := distribution.MigrationStagedDataKeyPrefix(req.GetJobId())
 	err := store.ValidatePromotionCursorForRange(req.GetCursor(), prefix, store.PrefixScanEnd(prefix))
-	if err != nil && active {
+	if err != nil && logical {
 		err = store.ValidateMVCCHistoryCursorForRange(req.GetCursor(), prefix, store.PrefixScanEnd(prefix))
 	}
 	if err != nil {
@@ -1470,11 +1490,15 @@ func (i *Internal) proposeMigrationImport(ctx context.Context, req *pb.ImportRan
 	}
 }
 
-func (i *Internal) proposeMigrationPromote(ctx context.Context, req *pb.PromoteStagedVersionsRequest, active bool) (store.PromoteVersionsResult, error) {
+func (i *Internal) proposeMigrationPromote(ctx context.Context, req *pb.PromoteStagedVersionsRequest) (store.PromoteVersionsResult, error) {
 	var hold store.MVCCHistoryHold
 	var cmd []byte
-	var err error
-	if active {
+	// Native v2 emits logical cursors even without an online history plan.
+	exact, err := store.RequiresExactHistoryPlan(ctx, i.store, req.GetJobId())
+	if err != nil {
+		return store.PromoteVersionsResult{}, errors.WithStack(err)
+	}
+	if exact {
 		if err := i.verifyInternalLeaderApplied(ctx); err != nil {
 			return store.PromoteVersionsResult{}, err
 		}
@@ -1707,12 +1731,12 @@ func (i *Internal) nextTimestampAfter(ctx context.Context, min uint64, label str
 		return 0, errors.Wrap(kv.ErrTxnCommitTSRequired, label)
 	}
 	if i.tsAllocator != nil {
-		ts, err := i.nextTimestampAfterFromAllocator(ctx, min, label)
+		ts, err := i.tsAfter.NextAfter(ctx, min)
 		if err == nil {
 			return ts, nil
 		}
 		if !errors.Is(err, kv.ErrTSOAllocatorRequired) {
-			return 0, err
+			return 0, errors.Wrap(err, label)
 		}
 	}
 	return i.nextLegacyTimestampAfter(min, label)
@@ -1726,24 +1750,6 @@ func (i *Internal) nextLegacyTimestampAfter(min uint64, label string) (uint64, e
 	ts, err := i.nextLegacyTimestamp(label)
 	if err != nil {
 		return 0, err
-	}
-	if ts <= min {
-		return 0, errors.Wrap(kv.ErrTxnCommitTSRequired, label)
-	}
-	return ts, nil
-}
-
-func (i *Internal) nextTimestampAfterFromAllocator(ctx context.Context, min uint64, label string) (uint64, error) {
-	if after, ok := i.tsAllocator.(kv.TimestampAfterAllocator); ok {
-		ts, err := after.NextAfter(ctx, min)
-		if err != nil {
-			return 0, errors.Wrap(err, label)
-		}
-		return ts, nil
-	}
-	ts, err := i.tsAllocator.Next(ctx)
-	if err != nil {
-		return 0, errors.Wrap(err, label)
 	}
 	if ts <= min {
 		return 0, errors.Wrap(kv.ErrTxnCommitTSRequired, label)
@@ -1796,7 +1802,10 @@ func (i *Internal) ensureRawWriteAllowed(r *pb.Request) error {
 }
 
 func (i *Internal) stampTxnTimestamps(ctx context.Context, reqs []*pb.Request) (uint64, error) {
-	startTS := forwardedTxnStartTS(reqs)
+	startTS, err := forwardedTxnStartTS(reqs)
+	if err != nil {
+		return 0, err
+	}
 	if startTS == 0 {
 		ts, err := i.nextTimestamp(ctx, "stampTxnTimestamps startTS")
 		if err != nil {
@@ -1813,6 +1822,10 @@ func (i *Internal) stampTxnTimestamps(ctx context.Context, reqs []*pb.Request) (
 		return 0, errors.WithStack(ErrTxnTimestampOverflow)
 	}
 
+	return i.stampWithForwardedTxnStart(ctx, reqs, startTS)
+}
+
+func (i *Internal) stampWithForwardedTxnStart(ctx context.Context, reqs []*pb.Request, startTS uint64) (uint64, error) {
 	// Assign the unified timestamp to all requests in the transaction.
 	for _, r := range reqs {
 		if r != nil {
@@ -1903,13 +1916,19 @@ func forwardedTxnUserMutations(muts []*pb.Mutation) []*pb.Mutation {
 	return out
 }
 
-func forwardedTxnStartTS(reqs []*pb.Request) uint64 {
+func forwardedTxnStartTS(reqs []*pb.Request) (uint64, error) {
+	var startTS uint64
 	for _, r := range reqs {
-		if r != nil && r.Ts != 0 {
-			return r.Ts
+		// V5 binds a plan to the original read. Only its commit timestamp
+		// may be missing. Never borrow a start from another request.
+		if kv.HasDynamoItemMeta(r) && (len(reqs) != 1 || r.GetTs() == 0) {
+			return 0, kv.ErrInvalidRequest
+		}
+		if startTS == 0 {
+			startTS = r.GetTs()
 		}
 	}
-	return 0
+	return startTS, nil
 }
 
 func forwardedTxnMetaMutation(r *pb.Request, metaPrefix []byte) (*pb.Mutation, bool) {
@@ -1979,6 +1998,16 @@ func stampRequestMutationCommitTS(reqs []*pb.Request, commitTS uint64) error {
 	return nil
 }
 
+// Legacy batches skip undecodable metadata here. Item attempts must
+// always reach the stamp as a single validated one-phase operation.
+func forwardedStampMeta(req *pb.Request, count int) (kv.TxnMeta, bool, error) {
+	meta, err := kv.DecodeTxnMetaForLeaderStamp(req)
+	if kv.HasDynamoItemMeta(req) && (count != 1 || err != nil) {
+		return kv.TxnMeta{}, false, errors.Join(kv.ErrInvalidRequest, err)
+	}
+	return meta, err == nil, nil
+}
+
 // collectForwardedTxnMetas also reports whether an already-set commit timestamp
 // arrived on a resolution request. Only COMMIT and ABORT replay a timestamp the
 // primary recorded; Phase_NONE is a one-phase transaction that chose its own and
@@ -1995,8 +2024,11 @@ func collectForwardedTxnMetas(reqs []*pb.Request) ([]forwardedTxnMetaToUpdate, u
 		if !ok {
 			continue
 		}
-		meta, err := kv.DecodeTxnMeta(m.Value)
+		meta, valid, err := forwardedStampMeta(r, len(reqs))
 		if err != nil {
+			return nil, 0, false, err
+		}
+		if !valid {
 			continue
 		}
 		// Narrowed for every meta, not only the ones that arrive carrying a

@@ -239,6 +239,10 @@ type AppliedIndexWriter interface {
 	SetDurableAppliedIndex(idx uint64) error
 }
 
+// SnapshotHeaderReadLimit bounds the verified prefix supplied to
+// RestoreSnapshotHeader. All accepted KV headers must fit in this prefix.
+const SnapshotHeaderReadLimit = 2 << 10
+
 // SnapshotHeaderApplier is an OPTIONAL extension that lets the
 // cold-start skip gate preserve the header state (HLC ceiling,
 // Stage 8a cutover) the FSM's Restore would normally apply, without

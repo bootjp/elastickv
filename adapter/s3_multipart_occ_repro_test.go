@@ -370,24 +370,19 @@ func (h *s3OCCReproHarness) blobVersions(u s3OCCReproUpload) map[uint64]int {
 }
 
 // waitCleanups returns once every asynchronous cleanup launched so far has
-// finished: each holds a cleanupSem slot for its whole run, so owning every
-// slot proves none is still running.
+// finished. Owning every slot in both pools proves no cleanup is running.
 func (h *s3OCCReproHarness) waitCleanups() {
 	h.t.Helper()
-	acquired := 0
-	defer func() {
-		for range acquired {
-			<-h.server.cleanupSem
-		}
-	}()
 	timer := time.NewTimer(s3OCCReproWaitTimeout)
 	defer timer.Stop()
-	for range cap(h.server.cleanupSem) {
-		select {
-		case h.server.cleanupSem <- struct{}{}:
-			acquired++
-		case <-timer.C:
-			h.t.Fatal("asynchronous S3 cleanups did not finish")
+	for _, slots := range []chan struct{}{h.server.cleanupSem, h.server.bucketCleanupSem} {
+		for range cap(slots) {
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			case <-timer.C:
+				h.t.Fatal("asynchronous S3 cleanups did not finish")
+			}
 		}
 	}
 }

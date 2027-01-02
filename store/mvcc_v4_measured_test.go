@@ -18,7 +18,7 @@ func BenchmarkV4MeasuredAdmission(b *testing.B) {
 				return err
 			}
 		}
-		budget, err := v4AdmissionBudget(tx, s, true)
+		budget, err := v4AdmissionBudgetWithCredit(tx, s, true, 0)
 		if err != nil {
 			return err
 		}
@@ -32,7 +32,7 @@ func BenchmarkV4MeasuredAdmission(b *testing.B) {
 					if mode == "recount" {
 						s.raftEntryScopeFrom(tx).v4Measured = v4MeasuredUsage{}
 					}
-					_, err := v4AdmissionBudget(tx, s, false)
+					_, err := v4AdmissionBudgetWithCredit(tx, s, false, 0)
 					return err
 				})
 				if err != nil {
@@ -44,48 +44,59 @@ func BenchmarkV4MeasuredAdmission(b *testing.B) {
 }
 
 func TestV4MeasuredUsageMatchesFullScan(t *testing.T) {
-	for _, format := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
-		s := openTestMemComparableStore(t, format)
-		check := func(ctx context.Context) {
-			t.Helper()
-			got, err := v4AdmissionBudget(ctx, s, true)
-			require.NoError(t, err)
-			sc := s.raftEntryScopeFrom(ctx)
-			warm := sc.v4Measured
-			require.Same(t, sc.db, warm.db.Value())
-			sc.v4Measured = v4MeasuredUsage{}
-			want, err := v4AdmissionBudget(ctx, s, true)
-			require.NoError(t, err)
-			require.Equal(t, want, got)
-			require.True(t, warm == sc.v4Measured)
-		}
-		ctx := t.Context()
-		page := []byte("migration-v4/page")
-		slot := []byte("migration-v4-index/slot")
-		require.NoError(t, s.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
-			require.NoError(t, stageV4Metadata(tx, s, page, make([]byte, 4096)))
-			check(tx)
-			require.NoError(t, stageV4Metadata(tx, s, slot, make([]byte, 8)))
-			require.NoError(t, stageV4Metadata(tx, s, page, make([]byte, 100)))
-			check(tx)
-			return nil
-		}))
-		require.Equal(t, int64(2), s.v4Measured.records)
-		err := s.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
-			require.NoError(t, stageV4Metadata(tx, s, page, make([]byte, 512)))
-			check(tx)
-			return context.Canceled
-		})
-		require.ErrorIs(t, err, context.Canceled)
-		require.NoError(t, s.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
-			check(tx)
-			for _, name := range []string{"migration-v4-index0", "migration-v40", "other"} {
-				require.NoError(t, stageV4Metadata(tx, s, []byte(name), make([]byte, 150)))
-			}
-			require.NoError(t, s.DeleteRaftControlMetadata(context.WithValue(tx, v4MetadataScope{}, true), slot))
-			check(tx)
-			return nil
-		}))
-		require.Equal(t, int64(1), s.v4Measured.records)
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	admit := func(ctx context.Context) v4ControlBudget {
+		t.Helper()
+		budget, err := v4AdmissionBudgetWithCredit(ctx, s, true, 0)
+		require.NoError(t, err)
+		return budget
 	}
+	check := func(ctx context.Context) {
+		t.Helper()
+		sc := s.raftEntryScopeFrom(ctx)
+		// Admission would silently rebuild a missing measurement.
+		warm := sc.v4Measured
+		// Compare pointers directly so a failure never formats a live Pebble DB.
+		require.True(t, warm.db.Value() == sc.db, "missing measurement for the active database before admission")
+		got := admit(ctx)
+		sc.v4Measured = v4MeasuredUsage{}
+		want := admit(ctx)
+		require.Equal(t, want, got)
+		require.True(t, sc.v4Measured.db.Value() == sc.db, "recount did not populate the measurement")
+		require.Equal(t, sc.v4Measured.records, warm.records)
+		require.Equal(t, sc.v4Measured.size, warm.size)
+	}
+	ctx := t.Context()
+	page := []byte("migration-v4/page")
+	slot := []byte("migration-v4-index/slot")
+	require.NoError(t, s.ApplyRaftEntry(ctx, 1, func(tx context.Context) error {
+		require.NoError(t, stageV4Metadata(tx, s, page, make([]byte, 4096)))
+		admit(tx) // Seed the first measurement from the staged page.
+		check(tx)
+		require.NoError(t, stageV4Metadata(tx, s, slot, make([]byte, 8)))
+		check(tx)
+		require.NoError(t, stageV4Metadata(tx, s, page, make([]byte, 100)))
+		check(tx)
+		return nil
+	}))
+	committed := s.v4Measured
+	require.Equal(t, int64(2), committed.records)
+	err := s.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
+		require.NoError(t, stageV4Metadata(tx, s, page, make([]byte, 512)))
+		check(tx)
+		return context.Canceled
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, committed == s.v4Measured, "aborted entry changed the committed measurement")
+	require.NoError(t, s.ApplyRaftEntry(ctx, 2, func(tx context.Context) error {
+		check(tx)
+		for _, name := range []string{"migration-v4-index0", "migration-v40", "other"} {
+			require.NoError(t, stageV4Metadata(tx, s, []byte(name), make([]byte, 150)))
+		}
+		check(tx)
+		require.NoError(t, s.DeleteRaftControlMetadata(context.WithValue(tx, v4MetadataScope{}, true), slot))
+		check(tx)
+		return nil
+	}))
+	require.Equal(t, int64(1), s.v4Measured.records)
 }

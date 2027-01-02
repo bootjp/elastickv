@@ -108,6 +108,10 @@ func validExternalRestoreOrigin(marker externalRestoreOrigin, digest []byte) boo
 }
 
 func verifiedExternalRestorePayload(f *os.File, tokenCRC uint32) (string, int64, error) {
+	return verifiedExternalRestorePayloadContext(context.Background(), f, tokenCRC)
+}
+
+func verifiedExternalRestorePayloadContext(ctx context.Context, f *os.File, tokenCRC uint32) (string, int64, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return "", 0, errors.WithStack(err)
@@ -121,7 +125,7 @@ func verifiedExternalRestorePayload(f *os.File, tokenCRC uint32) (string, int64,
 	}
 	payloadSize := info.Size() - fsmFooterSize
 	digest, crc := sha256.New(), crc32.New(crc32cTable)
-	n, err := io.Copy(io.MultiWriter(digest, crc), io.LimitReader(f, payloadSize))
+	n, err := io.Copy(io.MultiWriter(digest, crc), migrationContextReader{ctx: ctx, r: io.LimitReader(f, payloadSize)})
 	if err != nil {
 		return "", 0, errors.WithStack(err)
 	}

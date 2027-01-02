@@ -159,6 +159,11 @@ func (r *baselineProbeReader) row(key, value []byte) error {
 			return err
 		}
 	}
+	normalized, err := normalizedMVCCKey(key)
+	if err != nil {
+		return errors.Wrap(ErrBootstrapBaselineInvalid, "invalid v2 baseline key")
+	}
+	key = normalized
 	if isPebbleMetaKey(key) {
 		if err := r.metadata(key, value); err != nil {
 			return err
@@ -293,12 +298,12 @@ func (r *baselineProbeReader) transactionVersion(key []byte, ts uint64, tombston
 		}
 		return nil
 	}
-	if !bytes.HasPrefix(key, txnInternalKeyPrefix) {
+	if !bytes.HasPrefix(key, txnInternalKeyPrefix) || isTxnAttemptReceipt(key) {
 		return nil
 	}
 	// TxnMeta is a wire-only synthetic mutation, not persisted transaction state.
 	// Do not guess future/unknown transaction codecs or interpret them as settled.
-	for _, prefix := range []string{txnDecisionCommitPrefix, txnDecisionRollbackPrefix, "!txn|ok|", "!txn|backup|", "!txn|meta|attempt|"} {
+	for _, prefix := range []string{txnDecisionCommitPrefix, txnDecisionRollbackPrefix, "!txn|ok|", "!txn|backup|"} {
 		if bytes.HasPrefix(key, []byte(prefix)) {
 			return nil
 		}

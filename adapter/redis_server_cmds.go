@@ -597,7 +597,7 @@ func (r *RedisServer) scan(conn redcon.Conn, cmd redcon.Command) {
 		writeRedisError(conn, err)
 		return
 	}
-	if r.tryIndexedScan(conn, cursor, pattern, count) {
+	if r.prepareScan(conn, cursor, pattern, count) {
 		return
 	}
 	offset, err := strconv.Atoi(string(cmd.Args[1]))
@@ -670,6 +670,10 @@ func (r *RedisServer) dbsize(conn redcon.Conn, _ redcon.Command) {
 		return
 	}
 
+	if err := r.leaseRedisKeyspace(verifyCtx); err != nil {
+		writeRedisError(conn, err)
+		return
+	}
 	keys, err := r.visibleKeys([]byte("*"), r.handlerContext(conn))
 	if err != nil {
 		writeRedisError(conn, err)

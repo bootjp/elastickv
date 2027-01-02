@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bootjp/elastickv/distribution"
@@ -36,11 +37,22 @@ func TestDeltaCompactor_TTLInlineMigratesLegacyString(t *testing.T) {
 	t.Parallel()
 
 	st, c := newDeltaCompactorTestFixture(t)
-	ctx := context.Background()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	ctx := t.Context()
 	key := []byte("ttl:migrate:string")
 	expireAt := time.Now().Add(time.Hour)
 	require.NoError(t, st.PutAt(ctx, redisStrKey(key), []byte("value"), 1, 0))
 	require.NoError(t, st.PutAt(ctx, redisTTLKey(key), encodeRedisTTL(expireAt), 2, 0))
+
+	withFallback, withoutFallback := legacyTTLReaders(t, st)
+	before := st.LastCommitTS()
+	got, err := withFallback.ttlAt(ctx, key, before)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, expireAt.UnixMilli(), got.UnixMilli())
+	got, err = withoutFallback.ttlAt(ctx, key, before)
+	require.NoError(t, err)
+	require.Nil(t, got)
 
 	require.NoError(t, c.SyncOnce(ctx))
 
@@ -52,6 +64,14 @@ func TestDeltaCompactor_TTLInlineMigratesLegacyString(t *testing.T) {
 	require.Equal(t, []byte("value"), value)
 	require.NotNil(t, ttl)
 	require.Equal(t, redisExpireAtMillis(expireAt), redisExpireAtMillis(*ttl))
+
+	// Migration also keeps the index in sync. Remove it so only the inline
+	// deadline can satisfy this read.
+	require.NoError(t, st.DeleteAt(ctx, redisTTLKey(key), readTS+1))
+	got, err = withoutFallback.ttlAt(ctx, key, readTS+1)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, expireAt.UnixMilli(), got.UnixMilli())
 }
 
 func TestDeltaCompactor_TTLInlineMigratesLegacyHLL(t *testing.T) {
@@ -196,44 +216,32 @@ func TestDeltaCompactor_TTLInlineMigratesLegacyStreamTTL(t *testing.T) {
 	require.Empty(t, got.Entries)
 }
 
-func TestRedisTTLAt_LegacyFallbackCanBeDisabled(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
-	st := store.NewMVCCStore()
-	key := []byte("ttl:fallback:disabled")
-	expireAt := time.Now().Add(time.Hour)
-	require.NoError(t, st.PutAt(ctx, redisStrKey(key), []byte("legacy"), 1, 0))
-	require.NoError(t, st.PutAt(ctx, redisTTLKey(key), encodeRedisTTL(expireAt), 2, 0))
-
-	withFallback := &RedisServer{store: st}
-	got, err := withFallback.ttlAt(ctx, key, 2)
-	require.NoError(t, err)
-	require.NotNil(t, got)
-
-	withoutFallback := &RedisServer{store: st, disableLegacyTTLReadFallback: true}
-	got, err = withoutFallback.ttlAt(ctx, key, 2)
-	require.NoError(t, err)
-	require.Nil(t, got)
+func legacyTTLReaders(t *testing.T, st store.MVCCStore) (*RedisServer, *RedisServer) {
+	t.Helper()
+	withFallback := NewRedisServer(nil, "", st, nil, nil, nil)
+	t.Cleanup(func() { require.NoError(t, withFallback.Close()) })
+	withoutFallback := NewRedisServer(nil, "", st, nil, nil, nil, WithRedisLegacyTTLReadFallback(false))
+	t.Cleanup(func() { require.NoError(t, withoutFallback.Close()) })
+	return withFallback, withoutFallback
 }
 
 func TestRedisHasExpiredSkipsLegacyTTLWhenFallbackDisabled(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	key := []byte("ttl:fallback:non-string")
 	legacyMeta := make([]byte, redisSimpleMetaLegacySizeBytes)
 	binary.BigEndian.PutUint64(legacyMeta, 1)
 	require.NoError(t, st.PutAt(ctx, store.HashMetaKey(key), legacyMeta, 1, 0))
 	require.NoError(t, st.PutAt(ctx, redisTTLKey(key), encodeRedisTTL(time.Now().Add(-time.Minute)), 2, 0))
 
-	withFallback := &RedisServer{store: st}
+	withFallback, withoutFallback := legacyTTLReaders(t, st)
 	expired, err := withFallback.hasExpired(ctx, key, 2, true)
 	require.NoError(t, err)
 	require.True(t, expired)
 
-	withoutFallback := &RedisServer{store: st, disableLegacyTTLReadFallback: true}
 	expired, err = withoutFallback.hasExpired(ctx, key, 2, true)
 	require.NoError(t, err)
 	require.False(t, expired)
@@ -1627,75 +1635,90 @@ func TestDeltaCompactorStampsRedisKeyVizLabel(t *testing.T) {
 func TestDeltaCompactor_BackoffAfterTimeout(t *testing.T) {
 	t.Parallel()
 
-	base := store.NewMVCCStore()
-	st := &timeoutScanStore{MVCCStore: base}
-	coord := newLocalAdapterCoordinator(st)
-	c := NewDeltaCompactor(
-		st,
-		coord,
-		WithDeltaCompactorTimeout(time.Millisecond),
-		WithDeltaCompactorTimeoutBackoff(time.Hour),
-	)
+	synctest.Test(t, func(t *testing.T) {
+		// The clock advances only when the scan blocks on its deadline.
+		base := store.NewMVCCStore()
+		st := &timeoutScanStore{MVCCStore: base}
+		coord := newLocalAdapterCoordinator(st)
+		c := NewDeltaCompactor(
+			st,
+			coord,
+			WithDeltaCompactorTimeout(time.Millisecond),
+			WithDeltaCompactorTimeoutBackoff(time.Hour),
+		)
 
-	err := c.SyncOnce(context.Background())
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Equal(t, 1, st.scans, "timeout pass should run one scan before yielding")
+		err := c.SyncOnce(context.Background())
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, 1, st.scans, "timeout pass should run one scan before yielding")
 
-	require.NoError(t, c.SyncOnce(context.Background()))
-	require.Equal(t, 1, st.scans, "backoff pass should not scan again")
+		require.NoError(t, c.SyncOnce(context.Background()))
+		require.Equal(t, 1, st.scans, "backoff pass should not scan again")
+	})
 }
 
 func TestDeltaCompactor_TTLInlineStopsAfterTimeout(t *testing.T) {
 	t.Parallel()
 
-	base := store.NewMVCCStore()
-	st := &timeoutScanStore{MVCCStore: base}
-	coord := &stubAdapterCoordinator{leaderSet: true, leader: false}
-	c := NewDeltaCompactor(
-		st,
-		coord,
-		WithDeltaCompactorTimeout(time.Millisecond),
-		WithDeltaCompactorTimeoutBackoff(0),
-	)
+	synctest.Test(t, func(t *testing.T) {
+		base := store.NewMVCCStore()
+		t.Cleanup(func() { require.NoError(t, base.Close()) })
+		st := &timeoutScanStore{MVCCStore: base}
+		coord := &stubAdapterCoordinator{leaderSet: true, leader: false}
+		c := NewDeltaCompactor(
+			st,
+			coord,
+			WithDeltaCompactorTimeout(time.Millisecond),
+			WithDeltaCompactorTimeoutBackoff(0),
+		)
 
-	err := c.SyncOnce(context.Background())
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Equal(t, 1, st.scans, "timeout pass should stop after the first ttl-inline scan")
-	require.Len(t, st.starts, 1)
-	require.True(t, bytes.HasPrefix(st.starts[0], []byte(redisStrPrefix)))
+		err := c.SyncOnce(t.Context())
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, 1, st.scans, "timeout pass should stop after the first ttl-inline scan")
+		require.Len(t, st.starts, 1)
+		require.Equal(t, []byte(redisStrPrefix), st.starts[0])
+	})
 }
 
 func TestDeltaCompactor_RotatesAllBackgroundWorkAfterTimeout(t *testing.T) {
 	t.Parallel()
 
-	base := store.NewMVCCStore()
-	st := &timeoutScanStore{MVCCStore: base}
-	coord := newLocalAdapterCoordinator(st)
-	c := NewDeltaCompactor(
-		st,
-		coord,
-		WithDeltaCompactorTimeout(10*time.Millisecond),
-		WithDeltaCompactorTimeoutBackoff(0),
-	)
+	synctest.Test(t, func(t *testing.T) {
+		base := store.NewMVCCStore()
+		t.Cleanup(func() { require.NoError(t, base.Close()) })
+		st := &timeoutScanStore{MVCCStore: base}
+		coord := newLocalAdapterCoordinator(st)
+		c := NewDeltaCompactor(
+			st,
+			coord,
+			WithDeltaCompactorTimeout(10*time.Millisecond),
+			WithDeltaCompactorTimeoutBackoff(0),
+		)
 
-	wantPrefixes := []string{
-		store.ListMetaDeltaPrefix,
-		store.LegacyListMetaDeltaPrefix,
-		store.HashMetaDeltaPrefix,
-		store.SetMetaDeltaPrefix,
-		store.ZSetMetaDeltaPrefix,
-	}
-	for _, handler := range c.ttlInlineMigrationHandlers() {
-		wantPrefixes = append(wantPrefixes, string(handler.prefix))
-	}
-	wantPrefixes = append(wantPrefixes, store.ListMetaDeltaPrefix)
-	for _, prefix := range wantPrefixes {
-		err := c.SyncOnce(context.Background())
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.Len(t, st.starts, st.scans)
-		require.True(t, bytes.HasPrefix(st.starts[len(st.starts)-1], []byte(prefix)),
-			"scan should start with %q after timeout rotation; got %q", prefix, st.starts[len(st.starts)-1])
-	}
+		wantPrefixes := []string{
+			store.ListMetaDeltaPrefix,
+			store.LegacyListMetaDeltaPrefix,
+			store.HashMetaDeltaPrefix,
+			store.SetMetaDeltaPrefix,
+			store.ZSetMetaDeltaPrefix,
+			// Keep this list independent of the handlers so a missing migration
+			// plan cannot disappear from both sides of the assertion.
+			redisStrPrefix,
+			redisHLLPrefix,
+			redisTTLPrefix,
+			store.ListMetaPrefix,
+			store.HashMetaPrefix,
+			store.SetMetaPrefix,
+			store.ZSetMetaPrefix,
+			store.StreamMetaPrefix,
+			store.ListMetaDeltaPrefix, // The next pass wraps to the first plan.
+		}
+		for i, prefix := range wantPrefixes {
+			err := c.SyncOnce(t.Context())
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Len(t, st.starts, i+1, "each timeout must advance exactly one scan")
+			require.Equal(t, []byte(prefix), st.starts[i], "wrong scan after %d timeouts", i)
+		}
+	})
 }
 
 func TestDeltaCompactor_ListDeltaFoldedIntoBaseMeta(t *testing.T) {

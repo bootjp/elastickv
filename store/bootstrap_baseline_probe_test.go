@@ -28,6 +28,11 @@ func newBaselineProbeStore(t *testing.T) *pebbleStore {
 
 func baselineProbeRaw(t *testing.T, s *pebbleStore, key, value []byte) {
 	t.Helper()
+	if isPebbleMetaKey(key) {
+		key = s.keys.meta(key)
+	} else if k, ts := decodeKeyView(key); k != nil {
+		key = s.keys.point(k, ts)
+	}
 	require.NoError(t, s.db.Set(key, value, pebble.Sync))
 }
 
@@ -248,7 +253,7 @@ func TestBootstrapBaselineProbeRejectsIncompleteOrUnsupportedImage(t *testing.T)
 		})
 	}
 	s := newBaselineProbeStore(t)
-	require.NoError(t, s.db.Delete(metaAppliedIndexBytes, pebble.Sync))
+	require.NoError(t, s.db.Delete(pebbleMemComparableKeys.meta(metaAppliedIndexBytes), pebble.Sync))
 	_, err := ProbeBootstrapBaseline(t.Context(), s)
 	require.ErrorIs(t, err, ErrBootstrapBaselineInvalid)
 }
@@ -316,7 +321,7 @@ func TestBootstrapBaselineProbeReadOnlyReopenDoesNotMutateDisk(t *testing.T) {
 	want := baselineProbeImage(t, s)
 	require.NoError(t, s.Close())
 	before := baselineProbeFiles(t, dir)
-	db, err := pebble.Open(dir, &pebble.Options{ReadOnly: true})
+	db, err := pebble.Open(dir, &pebble.Options{ReadOnly: true, Comparer: mvccV2Comparer})
 	require.NoError(t, err)
 	readOnly := &pebbleStore{db: db}
 	got, probeErr := ProbeBootstrapBaseline(t.Context(), readOnly)
@@ -346,4 +351,19 @@ func TestBootstrapBaselineProbePropagatesIteratorIOFailures(t *testing.T) {
 		reader := baselineProbeReader{}
 		require.ErrorIs(t, reader.scan(t.Context(), iter), failure)
 	}
+}
+
+func TestBootstrapBaselineProbeAttemptReceipts(t *testing.T) {
+	t.Parallel()
+	s := newBaselineProbeStore(t)
+	key := sha256.Sum256([]byte("table#item"))
+	for i, prefix := range []string{"!txn|meta|attempt|", "!txn|meta|ddb-item|"} {
+		receipt := append([]byte(prefix), key[:]...)
+		require.NoError(t, s.PutAt(t.Context(), receipt, []byte("123456789abcdef0"), 10+uint64(i), 0))
+		got := baselineProbeImage(t, s)
+		require.Equal(t, uint64(i+1), got.MVCCVersions)
+	}
+	require.NoError(t, s.PutAt(t.Context(), []byte("!txn|meta|unknown|item"), []byte("unrecognized"), 13, 0))
+	_, err := ProbeBootstrapBaseline(t.Context(), s)
+	require.ErrorIs(t, err, ErrBootstrapBaselineUnsupported)
 }

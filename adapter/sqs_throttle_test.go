@@ -537,7 +537,7 @@ func TestBucketStore_SweepRaceDoesNotInflateBudget(t *testing.T) {
 	key := bucketKey{queue: "orders", action: bucketActionSend, incarnation: 1}
 	v, ok := store.buckets.Load(key)
 	require.True(t, ok)
-	bucket, _ := v.(*tokenBucket)
+	bucket := v
 	bucket.mu.Lock()
 	bucket.lastRefill = now.Add(-2 * time.Hour)
 	bucket.tokens = capacity
@@ -590,7 +590,7 @@ func TestBucketStore_OrphanedBucketRetriesToLiveEntry(t *testing.T) {
 	key := bucketKey{queue: "orders", action: bucketActionSend, incarnation: 1}
 	v, ok := store.buckets.Load(key)
 	require.True(t, ok)
-	original, _ := v.(*tokenBucket)
+	original := v
 	// Backdate the bucket and advance the clock so sweep evicts it.
 	original.mu.Lock()
 	original.lastRefill = now.Add(-2 * time.Hour)
@@ -613,7 +613,7 @@ func TestBucketStore_OrphanedBucketRetriesToLiveEntry(t *testing.T) {
 	require.True(t, out.allowed)
 	v2, ok := store.buckets.Load(key)
 	require.True(t, ok)
-	live, _ := v2.(*tokenBucket)
+	live := v2
 	require.NotSame(t, original, live, "post-eviction charge must allocate a fresh bucket")
 }
 
@@ -645,7 +645,7 @@ func TestBucketStore_LoadOrInitReconciliationMarksOrphanEvictedUnderMu(t *testin
 	key := bucketKey{queue: "orders", action: bucketActionSend, incarnation: 1}
 	v, ok := store.buckets.Load(key)
 	require.True(t, ok)
-	original, _ := v.(*tokenBucket)
+	original := v
 
 	// Trigger reconciliation with a different config — loadOrInit
 	// must spot the cap/refill mismatch, evict the original bucket,
@@ -656,7 +656,7 @@ func TestBucketStore_LoadOrInitReconciliationMarksOrphanEvictedUnderMu(t *testin
 	// The map should now hold a fresh bucket (different pointer).
 	v2, ok := store.buckets.Load(key)
 	require.True(t, ok)
-	live, _ := v2.(*tokenBucket)
+	live := v2
 	require.NotSame(t, original, live,
 		"reconciliation must replace the stale bucket with a fresh one")
 
@@ -686,7 +686,7 @@ func TestBucketStore_InvalidateMarksOrphanEvicted(t *testing.T) {
 	key := bucketKey{queue: "orders", action: bucketActionSend, incarnation: 1}
 	v, ok := store.buckets.Load(key)
 	require.True(t, ok)
-	original, _ := v.(*tokenBucket)
+	original := v
 
 	store.beginQueueReset("orders", nil)
 	store.invalidateQueueBuckets("orders")
@@ -877,7 +877,7 @@ func TestBucketStore_PurgeQueueDoesNotResetBucket(t *testing.T) {
 
 func countBuckets(b *bucketStore) int {
 	n := 0
-	b.buckets.Range(func(_, _ any) bool {
+	b.buckets.Range(func(_ bucketKey, _ *tokenBucket) bool {
 		n++
 		return true
 	})
@@ -886,7 +886,7 @@ func countBuckets(b *bucketStore) int {
 
 func countQueueEpochs(b *bucketStore) int {
 	n := 0
-	b.queueEpochs.Range(func(_, _ any) bool {
+	b.queueEpochs.Range(func(_ string, _ *bucketQueueEpoch) bool {
 		n++
 		return true
 	})
@@ -1088,4 +1088,42 @@ func TestComputeRetryAfter_FloorsAtOneSecond(t *testing.T) {
 	require.Equal(t, time.Second, computeRetryAfter(1, 0.5, 10))
 	// needed=1, refill=100 → ceil(0.01) = 1
 	require.Equal(t, time.Second, computeRetryAfter(1, 0, 100))
+}
+
+func TestSQSThrottleObserverReplacement(t *testing.T) {
+	t.Parallel()
+	var s SQSServer
+	full := &recordingSQSThrottleObserver{seq: 17}
+	WithSQSThrottleObserver(full)(&s)
+	require.Equal(t, uint64(17), s.throttleGaugeSnapshotCutoff())
+	rejected := chargeOutcome{action: bucketActionSend}
+	s.observeThrottleDecision("q", rejected, false)
+	require.Len(t, full.rejections, 1)
+
+	// Expose only rejection reporting in addition to the required methods.
+	partial := &recordingSQSThrottleObserver{seq: 29}
+	WithSQSThrottleObserver(struct {
+		SQSThrottleObserver
+		sqsThrottleRejectionObserver
+	}{partial, partial})(&s)
+	require.Zero(t, s.throttleGaugeSnapshotCutoff())
+	s.observeThrottleDecision("q", rejected, false)
+	require.Len(t, partial.rejections, 1)
+	s.observeThrottleDelete("q", 17)
+	require.Len(t, partial.syncs, 1)
+	require.Empty(t, full.forgotten)
+
+	base := &recordingSQSThrottleObserver{}
+	WithSQSThrottleObserver(struct{ SQSThrottleObserver }{base})(&s)
+	s.observeThrottleDecision("q", rejected, false)
+	require.Empty(t, base.rejections)
+	require.Len(t, partial.rejections, 1)
+	s.observeThrottleDecision("q", rejected, true)
+	require.Len(t, base.reports, 1)
+	WithSQSThrottleObserver(nil)(&s)
+	s.observeThrottleDecision("q", rejected, true)
+	s.observeThrottleDelete("q", 0)
+	require.Len(t, base.reports, 1)
+	require.Empty(t, base.syncs)
+	require.Zero(t, s.throttleGaugeSnapshotCutoff())
 }

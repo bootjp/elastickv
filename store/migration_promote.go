@@ -150,11 +150,10 @@ func (s *mvccStore) MigrationPromotionState(_ context.Context, jobID uint64) (Pr
 }
 
 func (s *mvccStore) removeVersionLocked(key []byte, commitTS uint64) {
-	existing, ok := s.entryTreeGet(key)
+	versions, ok := s.entryTreeGet(key)
 	if !ok {
 		return
 	}
-	versions, _ := existing.([]VersionedValue)
 	idx := findVersionIndex(versions, commitTS)
 	if idx < 0 {
 		return
@@ -178,14 +177,13 @@ func findVersionIndex(versions []VersionedValue, commitTS uint64) int {
 	return -1
 }
 
+// PromoteVersions is the local storage API. Replicated promotion requires
+// ApplyMVCCPromotionPlan so every replica applies the same exact versions.
 func (s *pebbleStore) PromoteVersions(ctx context.Context, opts PromoteVersionsOptions) (PromoteVersionsResult, error) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
-	if s.usesLogicalMVCCRules() {
-		return PromoteVersionsResult{}, errors.WithStack(ErrLogicalHistoryCommandRequired)
-	}
 	if err := s.checkMigrationNotRetiredLocked(opts.JobID); err != nil {
 		return PromoteVersionsResult{}, err
 	}

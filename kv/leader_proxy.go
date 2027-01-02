@@ -102,6 +102,9 @@ func (p *LeaderProxy) commitVerifiedLocal(ctx context.Context, reqs []*pb.Reques
 }
 
 func (p *LeaderProxy) Abort(ctx context.Context, reqs []*pb.Request) (*TransactionResponse, error) {
+	if hasTxnOwner(reqs) {
+		return abortOwnedPrimary(ctx, p, reqs)
+	}
 	if HasCASMutation(reqs) {
 		return nil, errors.WithStack(ErrInvalidRequest)
 	}
@@ -261,7 +264,7 @@ func (p *LeaderProxy) runForwardCycle(callerCtx context.Context, parentCtx conte
 }
 
 func isTerminalForwardError(err error) bool {
-	return errors.Is(err, ErrTransactionOutcomeUnknown) ||
+	return errors.Is(err, ErrTransactionOutcomeUnknown) || IsOwnerPrepareNotSubmitted(err) ||
 		errors.Is(err, ErrCASMismatch) ||
 		errors.Is(err, ErrVersionCASUnavailable) ||
 		errors.Is(err, store.ErrWriteConflict) ||
@@ -358,6 +361,9 @@ func classifyForwardRPCError(err error, reqs []*pb.Request) error {
 	if !valid {
 		return unknown
 	}
+	if verdict := classifyOwnerPrepareForwardVerdict(reqs, reason, decision); verdict != nil {
+		return verdict
+	}
 	if rawPreSubmissionDecision(reqs, reason, decision) {
 		return &dataRequestNotSubmitted{cause: ErrRouteWriteFenced}
 	}
@@ -367,6 +373,22 @@ func classifyForwardRPCError(err error, reqs []*pb.Request) error {
 		}
 	}
 	return classifyValidatedForwardFailure(phase, reason, decision, ForwardOnePhaseDecisionEligible(reqs))
+}
+
+func classifyOwnerPrepareForwardVerdict(reqs []*pb.Request, reason pb.ForwardFailureReason, decision pb.ForwardDecisionClass) error {
+	owned, primary := ForwardOwnerPrepare(reqs)
+	if !owned {
+		return nil
+	}
+	if reason == pb.ForwardFailureReason_FORWARD_FAILURE_REASON_FENCE &&
+		decision == pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_REJECTED_BEFORE_SUBMISSION {
+		return &ownerPrepareNotSubmitted{cause: ErrTxnOwnerInactive}
+	}
+	if primary && reason == pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CONFLICT &&
+		decision == pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_DEFINITIVELY_ABORTED {
+		return errors.WithStack(&ForwardApplyRejection{cause: store.ErrWriteConflict})
+	}
+	return nil
 }
 
 func classifyValidatedForwardFailure(phase pb.ForwardFailurePhase, reason pb.ForwardFailureReason, decision pb.ForwardDecisionClass, onePhaseEligible bool) error {
@@ -508,7 +530,7 @@ func rawPreSubmissionDecision(reqs []*pb.Request, reason pb.ForwardFailureReason
 // An authenticated, phase-bound pre-submission fence reply is a healthy peer
 // response. Do not open the leader-wide breaker for an unavailable key range.
 func forwardBreakerEvidence(wire, classified error) error {
-	if IsDataRequestNotSubmitted(classified) {
+	if IsDataRequestNotSubmitted(classified) || IsOwnerPrepareNotSubmitted(classified) {
 		return nil
 	}
 	return wire

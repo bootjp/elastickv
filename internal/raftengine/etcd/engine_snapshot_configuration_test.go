@@ -117,3 +117,19 @@ func testLocalSnapshotAfterDeferredConfiguration(t *testing.T, v2, file bool) {
 	require.Equal(t, []uint64{fixture.joining.NodeID}, current.GetMetadata().GetConfState().GetLearners(),
 		"a later checkpoint must contain the membership applied before its FSM prefix, even when the configuration snapshot was deferred")
 }
+
+type pendingProvisionFSM struct{ StateMachine }
+
+func (pendingProvisionFSM) PendingMVCCProvision() bool { return true }
+
+func TestPendingMVCCProvisionDefersSnapshotBeforeStep(t *testing.T) {
+	e := &Engine{fsm: pendingProvisionFSM{}}
+	msg := &raftpb.Message{Type: raftpb.MsgSnap.Enum(), Snapshot: &raftpb.Snapshot{
+		Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(11)},
+	}}
+	err := e.stepAdmittedMessage(msg)
+	require.ErrorIs(t, err, raftengine.ErrNativeAdmissionDenied)
+	require.True(t, ignorableNativeStepError(err))
+	require.False(t, e.snapshotTransition.Load())
+	require.False(t, e.shouldCapturePipelineConfiguration(11, 1))
+}

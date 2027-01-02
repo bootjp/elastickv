@@ -14,38 +14,39 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func requireCurrentCapture(t *testing.T, st MVCCStore, id MigrationCaptureIdentity, want MigrationCaptureEntry) {
+	t.Helper()
+	stored, err := ReadMigrationCaptureEntry(t.Context(), st, id)
+	require.NoError(t, err)
+	require.Equal(t, want, stored)
+	index, present := raftEntryAppliedIndex(t, st)
+	require.True(t, present)
+	require.Equal(t, id.Index, index)
+}
+
 func TestMigrationCaptureSnapshotAndRestore(t *testing.T) {
 	t.Parallel()
-	for _, format := range []string{"native", "sst"} {
-		t.Run(format, func(t *testing.T) {
-			s := openSSTSnapshotTestStore(t, t.TempDir(), WithSSTIngestSnapshots(format == "sst"))
-			id := captureTestIdentity(11)
-			record, err := ApplyMigrationCaptureEntry(t.Context(), s, id, []MigrationCaptureRequest{captureTestRequest("a", "before-snapshot", 100)}, MigrationCaptureLimits{})
-			require.NoError(t, err)
-			snapshot, err := s.Snapshot()
-			require.NoError(t, err)
-			_, err = ApplyMigrationCaptureEntry(t.Context(), s, captureTestIdentity(12), []MigrationCaptureRequest{captureTestRequest("a", "after-snapshot", 101)}, MigrationCaptureLimits{})
-			require.NoError(t, err)
-			var payload bytes.Buffer
-			_, err = snapshot.WriteTo(&payload)
-			require.NoError(t, err)
-			require.NoError(t, snapshot.Close())
-			target := openSSTSnapshotTestStore(t, t.TempDir())
-			require.NoError(t, target.Restore(bytes.NewReader(payload.Bytes())))
-			stored, err := ReadMigrationCaptureEntry(t.Context(), target, id)
-			require.NoError(t, err)
-			require.Equal(t, record, stored)
-			_, err = ReadMigrationCaptureEntry(t.Context(), target, captureTestIdentity(12))
-			require.ErrorIs(t, err, ErrKeyNotFound)
-			value, err := target.GetAt(t.Context(), []byte("a"), 102)
-			require.NoError(t, err)
-			require.Equal(t, []byte("before-snapshot"), value)
-			index, present := raftEntryAppliedIndex(t, target)
-			require.True(t, present)
-			require.Equal(t, uint64(11), index)
-			require.ErrorIs(t, target.RestoreExternal(t.Context(), bytes.NewReader(payload.Bytes())), ErrExternalSnapshotControlState)
-		})
-	}
+	s := openSSTSnapshotTestStore(t, t.TempDir())
+	id := captureTestIdentity(11)
+	record, err := ApplyMigrationCaptureEntry(t.Context(), s, id, []MigrationCaptureRequest{captureTestRequest("a", "before-snapshot", 100)}, MigrationCaptureLimits{})
+	require.NoError(t, err)
+	snapshot, err := s.Snapshot()
+	require.NoError(t, err)
+	_, err = ApplyMigrationCaptureEntry(t.Context(), s, captureTestIdentity(12), []MigrationCaptureRequest{captureTestRequest("a", "after-snapshot", 101)}, MigrationCaptureLimits{})
+	require.NoError(t, err)
+	var payload bytes.Buffer
+	_, err = snapshot.WriteTo(&payload)
+	require.NoError(t, err)
+	require.NoError(t, snapshot.Close())
+	target := openSSTSnapshotTestStore(t, t.TempDir())
+	require.NoError(t, target.Restore(bytes.NewReader(payload.Bytes())))
+	requireCurrentCapture(t, target, id, record)
+	_, err = ReadMigrationCaptureEntry(t.Context(), target, captureTestIdentity(12))
+	require.ErrorIs(t, err, ErrKeyNotFound)
+	value, err := target.GetAt(t.Context(), []byte("a"), 102)
+	require.NoError(t, err)
+	require.Equal(t, []byte("before-snapshot"), value)
+	require.ErrorIs(t, target.RestoreExternal(t.Context(), bytes.NewReader(payload.Bytes())), ErrExternalSnapshotControlState)
 }
 
 func TestMigrationCaptureEncryptionAndKeyRotation(t *testing.T) {
@@ -57,7 +58,7 @@ func TestMigrationCaptureEncryptionAndKeyRotation(t *testing.T) {
 	require.NoError(t, err)
 	physical, err := raftControlKey(migrationCaptureKey(id))
 	require.NoError(t, err)
-	stored, closer, err := pebbleStoreApplied(t, fixture.mvcc).db.Get(physical)
+	stored, closer, err := pebbleStoreApplied(t, fixture.mvcc).db.Get(pebbleMemComparableKeys.meta(physical))
 	require.NoError(t, err)
 	require.NotContains(t, string(stored), secret)
 	require.NoError(t, closer.Close())
@@ -81,15 +82,31 @@ func TestMigrationCaptureEncryptionAndKeyRotation(t *testing.T) {
 	require.NoError(t, fixture.keystore.Set(2, bytes.Repeat([]byte{2}, encryption.KeySize)))
 	fixture.keyID = 2
 	fixture.reopen(t)
-	got, err := ReadMigrationCaptureEntry(t.Context(), fixture.mvcc, id)
+	requireCurrentCapture(t, fixture.mvcc, id, record)
+	laterID := captureTestIdentity(12)
+	later, err := ApplyMigrationCaptureEntry(t.Context(), fixture.mvcc, laterID, []MigrationCaptureRequest{captureTestRequest("b", "new-key", 101)}, MigrationCaptureLimits{})
 	require.NoError(t, err)
-	require.Equal(t, record, got)
-	_, err = ApplyMigrationCaptureEntry(t.Context(), fixture.mvcc, captureTestIdentity(12), []MigrationCaptureRequest{captureTestRequest("b", "new-key", 101)}, MigrationCaptureLimits{})
+	requireCurrentCapture(t, fixture.mvcc, laterID, later)
+	value, err := fixture.mvcc.GetAt(t.Context(), []byte("b"), 101)
 	require.NoError(t, err)
+	require.Equal(t, "new-key", string(value))
+
+	requireRestored := func() {
+		t.Helper()
+		requireCurrentCapture(t, fixture.mvcc, id, record)
+		_, err := ReadMigrationCaptureEntry(t.Context(), fixture.mvcc, laterID)
+		require.ErrorIs(t, err, ErrKeyNotFound)
+		_, err = fixture.mvcc.GetAt(t.Context(), []byte("b"), 101)
+		require.ErrorIs(t, err, ErrKeyNotFound)
+		original, err := fixture.mvcc.GetAt(t.Context(), []byte("a"), 101)
+		require.NoError(t, err)
+		require.Equal(t, secret, string(original))
+	}
 	require.NoError(t, fixture.mvcc.Restore(bytes.NewReader(payload.Bytes())))
-	got, err = ReadMigrationCaptureEntry(t.Context(), fixture.mvcc, id)
-	require.NoError(t, err)
-	require.Equal(t, record, got)
+	requireRestored()
+	fixture.closeIfOpen(t)
+	fixture.reopen(t)
+	requireRestored()
 }
 
 const (

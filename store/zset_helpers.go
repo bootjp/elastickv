@@ -129,21 +129,14 @@ func DecodeSortableFloat64(b [8]byte) float64 {
 func ZSetMetaKey(userKey []byte) []byte {
 	buf := make([]byte, 0, len(ZSetMetaPrefix)+wideColKeyLenSize+len(userKey))
 	buf = append(buf, ZSetMetaPrefix...)
-	var kl [4]byte
-	binary.BigEndian.PutUint32(kl[:], uint32(len(userKey))) //nolint:gosec // len is bounded by max slice size
-	buf = append(buf, kl[:]...)
-	buf = append(buf, userKey...)
-	return buf
+	return appendCollectionKey(buf, userKey)
 }
 
 // ZSetMemberKey builds the per-member key storing the score for a sorted set.
 func ZSetMemberKey(userKey, member []byte) []byte {
 	buf := make([]byte, 0, len(ZSetMemberPrefix)+wideColKeyLenSize+len(userKey)+len(member))
 	buf = append(buf, ZSetMemberPrefix...)
-	var kl [4]byte
-	binary.BigEndian.PutUint32(kl[:], uint32(len(userKey))) //nolint:gosec // len is bounded by max slice size
-	buf = append(buf, kl[:]...)
-	buf = append(buf, userKey...)
+	buf = appendCollectionKey(buf, userKey)
 	buf = append(buf, member...)
 	return buf
 }
@@ -152,11 +145,7 @@ func ZSetMemberKey(userKey, member []byte) []byte {
 func ZSetMemberScanPrefix(userKey []byte) []byte {
 	buf := make([]byte, 0, len(ZSetMemberPrefix)+wideColKeyLenSize+len(userKey))
 	buf = append(buf, ZSetMemberPrefix...)
-	var kl [4]byte
-	binary.BigEndian.PutUint32(kl[:], uint32(len(userKey))) //nolint:gosec // len is bounded by max slice size
-	buf = append(buf, kl[:]...)
-	buf = append(buf, userKey...)
-	return buf
+	return appendCollectionKey(buf, userKey)
 }
 
 // ExtractZSetMemberName extracts the member name from a zset member key.
@@ -174,10 +163,7 @@ func ZSetScoreKey(userKey []byte, score float64, member []byte) []byte {
 	sortable := EncodeSortableFloat64(score)
 	buf := make([]byte, 0, len(ZSetScorePrefix)+wideColKeyLenSize+len(userKey)+zsetScalarSizeBytes+len(member))
 	buf = append(buf, ZSetScorePrefix...)
-	var kl [4]byte
-	binary.BigEndian.PutUint32(kl[:], uint32(len(userKey))) //nolint:gosec // len is bounded by max slice size
-	buf = append(buf, kl[:]...)
-	buf = append(buf, userKey...)
+	buf = appendCollectionKey(buf, userKey)
 	buf = append(buf, sortable[:]...)
 	buf = append(buf, member...)
 	return buf
@@ -187,11 +173,7 @@ func ZSetScoreKey(userKey []byte, score float64, member []byte) []byte {
 func ZSetScoreScanPrefix(userKey []byte) []byte {
 	buf := make([]byte, 0, len(ZSetScorePrefix)+wideColKeyLenSize+len(userKey))
 	buf = append(buf, ZSetScorePrefix...)
-	var kl [4]byte
-	binary.BigEndian.PutUint32(kl[:], uint32(len(userKey))) //nolint:gosec // len is bounded by max slice size
-	buf = append(buf, kl[:]...)
-	buf = append(buf, userKey...)
-	return buf
+	return appendCollectionKey(buf, userKey)
 }
 
 // ZSetScoreRangeScanPrefix returns the prefix for scanning scores in [minScore, maxScore].
@@ -199,10 +181,7 @@ func ZSetScoreRangeScanPrefix(userKey []byte, score float64) []byte {
 	sortable := EncodeSortableFloat64(score)
 	buf := make([]byte, 0, len(ZSetScorePrefix)+wideColKeyLenSize+len(userKey)+zsetScalarSizeBytes)
 	buf = append(buf, ZSetScorePrefix...)
-	var kl [4]byte
-	binary.BigEndian.PutUint32(kl[:], uint32(len(userKey))) //nolint:gosec // len is bounded by max slice size
-	buf = append(buf, kl[:]...)
-	buf = append(buf, userKey...)
+	buf = appendCollectionKey(buf, userKey)
 	buf = append(buf, sortable[:]...)
 	return buf
 }
@@ -228,10 +207,7 @@ func ExtractZSetScoreAndMember(key, userKey []byte) (score float64, member []byt
 func ZSetMetaDeltaKey(userKey []byte, commitTS uint64, seqInTxn uint32) []byte {
 	buf := make([]byte, 0, len(ZSetMetaDeltaPrefix)+wideColKeyLenSize+len(userKey)+deltaKeyTSSize+deltaKeySeqSize)
 	buf = append(buf, ZSetMetaDeltaPrefix...)
-	var kl [4]byte
-	binary.BigEndian.PutUint32(kl[:], uint32(len(userKey))) //nolint:gosec // len is bounded by max slice size
-	buf = append(buf, kl[:]...)
-	buf = append(buf, userKey...)
+	buf = appendCollectionKey(buf, userKey)
 	var ts [8]byte
 	binary.BigEndian.PutUint64(ts[:], commitTS)
 	buf = append(buf, ts[:]...)
@@ -245,11 +221,7 @@ func ZSetMetaDeltaKey(userKey []byte, commitTS uint64, seqInTxn uint32) []byte {
 func ZSetMetaDeltaScanPrefix(userKey []byte) []byte {
 	buf := make([]byte, 0, len(ZSetMetaDeltaPrefix)+wideColKeyLenSize+len(userKey))
 	buf = append(buf, ZSetMetaDeltaPrefix...)
-	var kl [4]byte
-	binary.BigEndian.PutUint32(kl[:], uint32(len(userKey))) //nolint:gosec // len is bounded by max slice size
-	buf = append(buf, kl[:]...)
-	buf = append(buf, userKey...)
-	return buf
+	return appendCollectionKey(buf, userKey)
 }
 
 // IsZSetMetaKey reports whether the key is a sorted set metadata key.

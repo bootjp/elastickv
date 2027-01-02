@@ -47,12 +47,6 @@ func bootstrapNetworkRedisProfile(t *testing.T) ([]*multiEnablementProcess, raft
 	return multiEnablementStart(t, base, identities, true, false), manifest
 }
 
-func bootstrapNetworkRedisClients(t *testing.T, processes []*multiEnablementProcess) map[*multiEnablementProcess]*redis.Client {
-	t.Helper()
-	clients, _ := bootstrapNetworkRedisClientsWithAliases(t, processes, nil)
-	return clients
-}
-
 func bootstrapNetworkRedisClientsWithAliases(t *testing.T, processes []*multiEnablementProcess, aliases map[*multiEnablementProcess]string) (map[*multiEnablementProcess]*redis.Client, map[*multiEnablementProcess]*monitoring.Registry) {
 	t.Helper()
 	leaders := make(map[string]string, len(processes))
@@ -81,14 +75,16 @@ func bootstrapNetworkPrepareRedis(t *testing.T, process *multiEnablementProcess,
 	registry := monitoring.NewRegistry("network-redis", process.runtime.Spec.Address)
 	tracker := kv.NewActiveTimestampTracker()
 	t.Cleanup(tracker.Close)
-	server, compactor, listener, err := prepareRedisServer(process.ctx, &net.ListenConfig{}, "127.0.0.1:0", process.shards,
-		clusterbootstrap.NewStartupGatedCoordinator(process.coordinate, process.gate), leaders, nil, registry, tracker, nil, 0,
-		func(ctx context.Context, _ []byte) error { return process.shard.CheckTxnAttempt(ctx) })
+	coord := clusterbootstrap.NewStartupGatedCoordinator(process.coordinate, process.gate)
+	compactor := newRedisDeltaCompactorIfEnabled(process.ctx, process.shards, coord, registry)
+	server, listener, err := prepareRedisServer(process.ctx, &net.ListenConfig{}, "127.0.0.1:0", process.shards,
+		coord, leaders, nil, registry, tracker, nil, 0,
+		func(ctx context.Context, _ []byte) error { return process.shard.CheckTxnAttempt(ctx) }, compactor)
 	require.NoError(t, err)
 	t.Cleanup(server.Stop)
 	client := redis.NewClient(&redis.Options{Addr: listener.Addr().String(), Protocol: 2, DisableIdentity: true, MaxRetries: -1, ContextTimeoutEnabled: true})
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
-	return func() { runRedisServer(process.ctx, process.eg, server, compactor) }, listener.Addr().String(), client, registry
+	return func() { runRedisServices(process.ctx, process.eg, server, compactor) }, listener.Addr().String(), client, registry
 }
 
 func TestBootstrapNetworkRedisFollowerAfterAcceptedBaseline(t *testing.T) {
@@ -114,7 +110,7 @@ func testBootstrapNetworkRedisAdmission(t *testing.T) {
 		}
 	}
 	require.NotNil(t, follower)
-	clients := bootstrapNetworkRedisClients(t, processes)
+	clients, registries := bootstrapNetworkRedisClientsWithAliases(t, processes, nil)
 	client := clients[follower]
 	ctx, cancel := context.WithTimeout(t.Context(), bootstrapE2EWaitTimeout)
 	defer cancel()
@@ -127,10 +123,23 @@ func testBootstrapNetworkRedisAdmission(t *testing.T) {
 		require.Eventually(t, process.runtime.PublicReady, bootstrapE2EWaitTimeout, 10*time.Millisecond)
 		require.True(t, process.runtime.BootstrapNetwork.DataReady())
 	}
+	// Readiness alone does not establish the leader's replication progress.
+	// Catch up the follower before starting the worker, so only the receipt
+	// activation entry can be missing when the next snapshot is published.
+	followerID := follower.runtime.BootstrapPeerConfig.Local.Member
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		primary := leader.runtime.Engine.Status()
+		replica := follower.runtime.Engine.Status()
+		assert.Equal(c, raftengine.StateLeader, primary.State)
+		assert.Equal(c, primary.Term, replica.Term)
+		assert.GreaterOrEqual(c, primary.PerPeer[followerID].Match, primary.LastLogIndex)
+		assert.GreaterOrEqual(c, replica.AppliedIndex, primary.LastLogIndex)
+		assert.True(c, follower.runtime.PublicReady())
+	}, bootstrapE2EWaitTimeout, 10*time.Millisecond, "follower must acknowledge and apply the leader's log before receipt activation")
 	runner := runtimeServerRunner{ctx: leader.ctx, eg: leader.eg, shardGroups: map[uint64]*kv.ShardGroup{1: leader.shard}, runtimes: []*clusterbootstrap.GroupRuntime{leader.runtime}, coordinate: leader.coordinate}
 	// An owner from before activation cannot survive a revoke/reopen cycle,
 	// even if the gate has reopened by the time SET reaches this receiver.
-	_, witness, err := follower.runtime.BootstrapDomain.Admission.Begin(ctx, raftadmission.Data)
+	witnessCtx, witness, err := follower.runtime.BootstrapDomain.Admission.Begin(ctx, raftadmission.Data)
 	require.NoError(t, err)
 	defer witness.CancelAndJoin()
 	runner.startTxnAttemptActivationWorkers()
@@ -140,7 +149,15 @@ func testBootstrapNetworkRedisAdmission(t *testing.T) {
 	// Real Redis ingress/forwarding retains Data ownership at each receiver.
 	// Redis TCP forwarding is distinct from the pinned gRPC network tests.
 	require.NotEqual(t, raftengine.StateLeader, follower.runtime.Engine.State())
-	require.NoError(t, client.Set(ctx, "network-redis-key", "forwarded-through-TLS", 0).Err())
+	err = client.Set(ctx, "network-redis-key", "forwarded-through-TLS", 0).Err()
+	if err != nil {
+		t.Logf("forwarded SET returned an error, caller context=%v follower admission witness=%v", ctx.Err(),
+			follower.runtime.BootstrapDomain.Admission.ValidateResult(witnessCtx))
+		for _, process := range processes {
+			logRedisAdmissionState(t, process, process == follower, registries[process])
+		}
+	}
+	require.NoError(t, err)
 	require.NoError(t, witness.Finish())
 	value, err := client.Get(ctx, "network-redis-key").Result()
 	require.NoError(t, err)
@@ -166,5 +183,25 @@ func testBootstrapNetworkRedisAdmission(t *testing.T) {
 				assert.EqualValues(c, 1, policy.Generation)
 			}
 		}, bootstrapE2EWaitTimeout, 10*time.Millisecond)
+	}
+}
+
+func logRedisAdmissionState(t *testing.T, process *multiEnablementProcess, ingress bool, registry *monitoring.Registry) {
+	t.Helper()
+	node := process.runtime.Spec.Address
+	status := process.runtime.Engine.Status()
+	t.Logf("node=%s ingress=%t role=%v term=%d applied=%d config=%d snapshot=%d publicReady=%t dataReady=%t gateBlocked=%t",
+		node, ingress, status.State, status.Term, status.AppliedIndex,
+		status.ConfigurationIndex, status.LastSnapshotIndex, process.runtime.PublicReady(),
+		process.runtime.BootstrapNetwork.DataReady(), process.gate.Blocked())
+	families, err := registry.Gatherer().Gather()
+	if err != nil {
+		t.Logf("node=%s Redis admission metrics unavailable, err=%v", node, err)
+		return
+	}
+	for _, family := range families {
+		if family.GetName() == "elastickv_redis_admission_failures_total" {
+			t.Logf("node=%s cumulative Redis admission failures=%s", node, family)
+		}
 	}
 }

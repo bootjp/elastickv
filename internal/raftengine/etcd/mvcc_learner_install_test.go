@@ -57,6 +57,8 @@ func TestMVCCLearnerInstallSurvivesAuthenticatedSnapshotExchange(t *testing.T) {
 	require.Equal(t, uint64(snapshotCrashIndex), proof.Index)
 
 	second := nextLearnerInstallSnapshot(t, e, snapshot, snapshotIndex(snapshot)+1)
+	require.Equal(t, proof, e.durableLearnerInstall())
+	checkLearnerActivationFailure(t, e, second, &learnerActivationCandidate{request: proof.Request}, "participation", "read")
 	require.NoError(t, install(second))
 	require.NotEqual(t, j.current.Binding.Generation, proof.FSMGeneration)
 	again, present, err := e.PendingMVCCLearnerInstall(ctx)
@@ -74,6 +76,7 @@ func TestMVCCLearnerInstallSurvivesAuthenticatedSnapshotExchange(t *testing.T) {
 	require.Equal(t, proof, e.durableLearnerInstall())
 	promoted := nextLearnerInstallSnapshot(t, e, completedLearner, snapshotIndex(completedLearner)+1)
 	promoted.Metadata.ConfState = &raftpb.ConfState{Voters: []uint64{1, 2}}
+	checkLearnerActivationFailure(t, e, promoted, &learnerActivationCandidate{request: proof.Request}, "participation", "read")
 	require.NoError(t, install(promoted))
 	require.Equal(t, proof, e.durableLearnerInstall())
 

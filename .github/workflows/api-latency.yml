@@ -1,0 +1,64 @@
+name: API latency
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Baseline commit SHA
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GOPROXY: https://golang.flatt.tech
+      GOTOOLCHAIN: local
+      GOMAXPROCS: '2'
+      BASE: ${{ inputs.baseline || github.event.pull_request.base.sha || github.event.before }}
+      CANDIDATE: ${{ github.sha }}
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 2
+          persist-credentials: false
+          path: candidate
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: baseline
+          ref: ${{ env.BASE }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: candidate/go.mod
+          cache-dependency-path: candidate/go.sum
+      - name: Run the paired Go comparison
+        run: |
+          set -euo pipefail
+          harness=baseline
+          if [[ ! -f baseline/cmd/perfcheck/main.go ]]; then
+            harness=candidate
+          fi
+          (
+            cd "$harness"
+            go test ./internal/perfcheck/... ./cmd/perfcheck
+            go build -mod=readonly -o "$RUNNER_TEMP/perfcheck" ./cmd/perfcheck
+          )
+          "$RUNNER_TEMP/perfcheck" run --profile standalone \
+            --baseline baseline --candidate candidate --base-sha "$BASE" --candidate-sha "$CANDIDATE" \
+            --scratch "$RUNNER_TEMP/perf-build" --output results
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: api-latency-${{ github.sha }}-${{ github.run_attempt }}
+          path: results/
+          retention-days: 30

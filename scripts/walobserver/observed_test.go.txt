@@ -1,0 +1,177 @@
+package wal
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
+	"go.etcd.io/raft/v3/raftpb"
+	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestElasticKVObservedCut(t *testing.T) {
+	oldSize := SegmentSizeBytes
+	SegmentSizeBytes = 1024 * 1024
+	t.Cleanup(func() { SegmentSizeBytes = oldSize })
+
+	dir := filepath.Join(t.TempDir(), "wal")
+	w, err := Create(zap.NewNop(), dir, []byte("metadata"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	SegmentSizeBytes = 1 // Exercise a cut while a buffered suffix is still pending.
+
+	type emission struct {
+		name        string
+		offset, typ int64
+		frame       []byte
+	}
+	var frames []emission
+	observe := func(name string, offset, typ int64, _, frame []byte) error {
+		frames = append(frames, emission{name, offset, typ, bytes.Clone(frame)})
+		return nil
+	}
+	state := &raftpb.HardState{Term: new(uint64(2)), Vote: new(uint64(1)), Commit: new(uint64(1))}
+	entry := &raftpb.Entry{Index: new(uint64(1)), Term: new(uint64(2)), Data: []byte("entry")}
+	if err := w.SaveObservedFrom(state, []*raftpb.Entry{entry}, nil, 0, observe); err != nil {
+		t.Fatal(err)
+	}
+	expectedTypes := []int64{EntryType, StateType, CrcType, MetadataType, StateType}
+	expectedNames := []string{walName(0, 0), walName(0, 0), walName(1, 2), walName(1, 2), walName(1, 2)}
+	if len(frames) != len(expectedTypes) {
+		t.Fatalf("got %d frames, want %d", len(frames), len(expectedTypes))
+	}
+	for i, frame := range frames {
+		if frame.name != expectedNames[i] || frame.typ != expectedTypes[i] {
+			t.Fatalf("frame %d has name %s and type %d", i, frame.name, frame.typ)
+		}
+		file, err := os.Open(filepath.Join(dir, frame.name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, len(frame.frame))
+		_, err = file.ReadAt(got, frame.offset)
+		_ = file.Close()
+		if err != nil || !bytes.Equal(got, frame.frame) {
+			t.Fatalf("frame %d differs from disk, read error %v", i, err)
+		}
+	}
+
+	SegmentSizeBytes = 1024 * 1024
+	frames = nil
+	if err := w.SaveObservedFrom(state, nil, state, 1, observe); err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) != 1 || frames[0].typ != StateType {
+		t.Fatalf("commit-only write emitted %v", frames)
+	}
+	offset, err := w.tail().Seek(0, io.SeekCurrent)
+	if err != nil || offset != frames[0].offset+int64(len(frames[0].frame)) {
+		t.Fatalf("commit-only write failed to flush: offset %d err %v", offset, err)
+	}
+
+	callbackError := errors.New("observer rejected frame")
+	if err := w.SaveObserved(state, nil, func(string, int64, int64, []byte, []byte) error {
+		return callbackError
+	}); !errors.Is(err, callbackError) {
+		t.Fatalf("callback error: got %v", err)
+	}
+	if w.observation != nil || w.encoder.observation != nil {
+		t.Fatal("callback remained attached after failure")
+	}
+	if err := w.SaveObserved(state, nil, observe); err == nil {
+		t.Fatal("expected rejection of a prior buffered tail")
+	}
+	w.SetUnsafeNoFsync()
+	if err := w.SaveObserved(state, nil, observe); err == nil {
+		t.Fatal("expected rejection of unsafe sync")
+	}
+}
+
+func TestElasticKVObservedReopenedCut(t *testing.T) {
+	oldSize := SegmentSizeBytes
+	SegmentSizeBytes = 1024 * 1024
+	t.Cleanup(func() { SegmentSizeBytes = oldSize })
+
+	dir := filepath.Join(t.TempDir(), "wal")
+	w, err := Create(zap.NewNop(), dir, []byte("metadata"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := &raftpb.HardState{Term: new(uint64(2)), Vote: new(uint64(1)), Commit: new(uint64(5))}
+	if err := w.Save(initial, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap := &walpb.Snapshot{Index: new(uint64(5)), Term: new(uint64(2)), ConfState: &raftpb.ConfState{Voters: []uint64{1}}}
+	if err := w.SaveSnapshot(snap); err != nil {
+		t.Fatal(err)
+	}
+	w, err = w.Reopen(zap.NewNop(), snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, state, entries, err := w.ReadAll()
+	if err != nil || len(entries) != 0 || state.GetCommit() != 5 {
+		t.Fatalf("unexpected replay state %v, entries %v, or error %v", state, entries, err)
+	}
+
+	SegmentSizeBytes = 1
+	var states int
+	if err := w.SaveObservedFrom(state, nil, state, 5, func(name string, _ int64, typ int64, _, _ []byte) error {
+		if typ == CrcType && name != walName(1, 6) {
+			t.Fatalf("unexpected snapshot-only rollover name %q", name)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	entry := &raftpb.Entry{Index: new(uint64(6)), Term: new(uint64(2)), Data: []byte("entry")}
+	if err := w.SaveObservedFrom(nil, []*raftpb.Entry{entry}, state, 5, func(name string, _ int64, typ int64, payload, _ []byte) error {
+		if typ == EntryType {
+			return nil
+		}
+		if name != walName(2, 7) {
+			t.Fatalf("unexpected entries-only rollover name %q", name)
+		}
+		if typ == StateType {
+			states++
+			if !proto.Equal(MustUnmarshalState(payload), initial) {
+				t.Fatalf("observed rollover state differs from predecessor")
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if states != 1 {
+		t.Fatalf("observed %d repeated HardStates, want 1", states)
+	}
+	w, err = w.Reopen(zap.NewNop(), snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	_, state, entries, err = w.ReadAll()
+	if err != nil || len(entries) != 1 || entries[0].GetIndex() != 6 || !proto.Equal(state, initial) {
+		t.Fatalf("unexpected cut replay state %v, entries %v, or error %v", state, entries, err)
+	}
+}
+
+type shortObservedWriter struct{}
+
+func (shortObservedWriter) Write(data []byte) (int, error) {
+	return len(data) - 1, nil
+}
+
+func TestElasticKVObservedShortWrite(t *testing.T) {
+	writer := exactWALWriter{shortObservedWriter{}}
+	if err := write(writer, make([]byte, 8), []byte("record"), 6); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("expected short write to fail, got %v", err)
+	}
+}

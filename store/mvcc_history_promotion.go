@@ -176,7 +176,7 @@ func (s *pebbleStore) ApplyMVCCPromotionPlan(ctx context.Context, opts PromoteVe
 }
 
 func (s *pebbleStore) validateMVCCPromotionAuthority(opts PromoteVersionsOptions, plan MVCCPromotionPlan) error {
-	if !s.usesLogicalMVCCRules() || !validMVCCPromotionPlan(opts, plan) {
+	if !validMVCCPromotionPlan(opts, plan) {
 		return errors.WithStack(ErrStaleMVCCPromotionPlan)
 	}
 	target, err := s.mvccPromotionTarget(opts.JobID)
@@ -298,7 +298,7 @@ func (s *pebbleStore) readMVCCPromotionVersion(iter *pebble.Iterator, ref MVCCPr
 	if !exact || ts != ref.CommitTS {
 		return MVCCVersion{}, errors.New("committed MVCC promotion version is missing")
 	}
-	row, err := s.decodeExportedPebbleVersion(iter, ref.Key, ts, 0)
+	row, err := s.decodeExportedPebbleVersion(iter, ref.Key, ts, 0, nil)
 	if err != nil {
 		return MVCCVersion{}, err
 	}

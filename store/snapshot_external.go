@@ -13,7 +13,6 @@ import (
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2"
-	"github.com/emirpasic/gods/maps/treemap"
 )
 
 // ExternalSnapshotRestorer rebases a snapshot without importing migration
@@ -25,7 +24,7 @@ type ExternalSnapshotRestorer interface {
 var ErrExternalSnapshotMigrationState = errors.New("external snapshot contains migration state")
 
 func (s *mvccStore) RestoreExternal(ctx context.Context, r io.Reader) error {
-	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, func(tree *treemap.Map, meta *mvccSnapshotMigrationMetadata) error {
+	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, func(tree *versionTree, meta *mvccSnapshotMigrationMetadata) error {
 		return validateExternalMVCCTree(ctx, tree, meta)
 	})
 }
@@ -36,7 +35,7 @@ func (s *mvccStore) RestoreExternalCheckedWithCandidateValidation(ctx context.Co
 	if validate == nil {
 		return errors.New("external snapshot candidate validator is required")
 	}
-	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, func(tree *treemap.Map, meta *mvccSnapshotMigrationMetadata) error {
+	return s.restoreSnapshot(&externalSnapshotReader{ctx: ctx, r: r}, func(tree *versionTree, meta *mvccSnapshotMigrationMetadata) error {
 		if err := validateExternalMVCCTree(ctx, tree, meta); err != nil {
 			return err
 		}
@@ -145,19 +144,18 @@ func validateRestoreTempDB(dir string, validate func(string) error) error {
 	return nil
 }
 
-func validateExternalMVCCTree(ctx context.Context, tree *treemap.Map, meta *mvccSnapshotMigrationMetadata) error {
+func validateExternalMVCCTree(ctx context.Context, tree *versionTree, meta *mvccSnapshotMigrationMetadata) error {
 	if err := stripExternalMVCCActivation(meta); err != nil {
 		return err
 	}
 	if len(meta.acks)+len(meta.floors)+len(meta.promotions)+len(meta.readiness)+len(meta.retired)+len(meta.ownership) != 0 || partitionHasEvidence(meta.partitions) {
 		return errors.WithStack(ErrExternalSnapshotMigrationState)
 	}
-	iter := tree.Iterator()
-	for iter.Next() {
+	for key := range tree.forward(nil) {
 		if err := ctx.Err(); err != nil {
 			return errors.WithStack(err)
 		}
-		key, _ := iter.Key().([]byte)
+
 		if err := validateExternalTypedMigrationKey(key); err != nil {
 			return err
 		}
@@ -165,7 +163,7 @@ func validateExternalMVCCTree(ctx context.Context, tree *treemap.Map, meta *mvcc
 	if err := ctx.Err(); err != nil {
 		return errors.WithStack(err)
 	}
-	tree.Remove(MigrationConfigurationIndexKey())
+	tree.Delete(MigrationConfigurationIndexKey())
 	return nil
 }
 
@@ -181,6 +179,7 @@ func stripExternalMVCCActivation(meta *mvccSnapshotMigrationMetadata) error {
 
 func (s *pebbleStore) validateExternalPebbleDB(ctx context.Context, dir string, allowActivation, authenticate, pinnedPayloadDigest bool) (retErr error) {
 	opts, cache := defaultPebbleOptionsWithCache(false)
+	opts.Comparer = mvccV2Comparer
 	db, err := pebble.Open(dir, opts)
 	if err != nil {
 		cache.Unref()
@@ -198,7 +197,7 @@ func (s *pebbleStore) validateExternalPebbleDB(ctx context.Context, dir string, 
 		if err != nil {
 			return err
 		}
-		if err := db.Delete(key, pebble.Sync); err != nil {
+		if err := db.Delete(pebbleMemComparableKeys.meta(key), pebble.Sync); err != nil {
 			return errors.WithStack(err)
 		}
 	}
@@ -227,6 +226,7 @@ func (s *pebbleStore) validateExternalPebbleRows(ctx context.Context, db *pebble
 }
 
 func (s *pebbleStore) validateExternalPebbleSnapshotRow(key, value, activationKey []byte, allowActivation, authenticate, pinnedPayloadDigest bool) error {
+	key = pebbleMemComparableKeys.rawMetadata(key)
 	if bytes.Equal(key, mvccRebasedLogicalRulesKey) {
 		if !validMVCCRebasedLogicalRulesValue(value) {
 			return errors.New("invalid rebased MVCC logical-rules marker")
@@ -249,7 +249,7 @@ func (s *pebbleStore) validateExternalPebbleRow(key, value []byte, authenticate,
 	if isPebbleMetaKey(key) {
 		return nil
 	}
-	userKey, _ := decodeKeyView(key)
+	userKey, _ := pebbleMemComparableKeys.decode(key)
 	if userKey == nil {
 		return errors.New("invalid external snapshot MVCC key")
 	}
@@ -273,17 +273,31 @@ func (s *pebbleStore) authenticateExternalSnapshotValue(key, value []byte, pinne
 	// decoding. Only a payload pinned to an operator-supplied digest may use
 	// the catalog exception; all other ambiguous values fail closed.
 	if row.EncState == encStateCleartext {
-		if _, err := encryption.DecodeEnvelope(row.Value); err == nil &&
-			(!pinnedPayloadDigest || !isKnownPlaintextCatalogRecord(key, row.Value)) {
+		pinnedCatalog := pinnedPayloadDigest && isKnownPlaintextCatalogRecord(key, row.Value)
+		if _, err := encryption.DecodeEnvelope(row.Value); err == nil && !pinnedCatalog {
 			return errors.Wrap(ErrEncryptedReadIntegrity, "external snapshot contains cleartext-labelled envelope")
+		}
+		if !pinnedCatalog && s.externalSnapshotRequiresStorageEncryption() && (!row.Tombstone || len(row.Value) != 0) {
+			return errors.New("cleartext row in a storage-encrypted external restore")
 		}
 	}
 	_, _, err = s.decryptAuthenticatedForKey(key, row, row.Value)
 	return err
 }
 
+func (s *pebbleStore) externalSnapshotRequiresStorageEncryption() bool {
+	if s.storageEnvelopeActive != nil {
+		return s.storageEnvelopeActive()
+	}
+	if s.cipher == nil || s.activeStorageKeyID == nil {
+		return false
+	}
+	_, active := s.activeStorageKeyID()
+	return active
+}
+
 func isKnownPlaintextCatalogRecord(rawKey, value []byte) bool {
-	key, _ := decodeKeyView(rawKey)
+	key, _ := pebbleMemComparableKeys.decode(rawKey)
 	return isKnownCatalogDelta(key, value) || isKnownCatalogRoute(key, value)
 }
 
@@ -321,46 +335,12 @@ func isKnownCatalogRoute(key, value []byte) bool {
 }
 
 func validateExternalMigrationRow(key, value []byte) error {
-	switch {
-	case IsMigrationOwnershipPartitionMetadataKey(key):
-		return validateExternalPartitionRow(value)
-	case bytes.Equal(key, migrationOwnershipMetaKeyBytes):
-		states, err := decodeMigrationOwnership(value)
-		if err != nil {
-			return err
-		}
-		return externalMigrationCollection(len(states), true)
-	case bytes.Equal(key, migrationRetiredMetaKeyBytes):
-		states, ok := decodeMigrationRetiredJobs(value)
-		return externalMigrationCollection(len(states), ok)
-	case bytes.Equal(key, migrationAckMetaKeyBytes):
-		states, ok := decodeMigrationImportAcks(value)
-		return externalMigrationCollection(len(states), ok)
-	case bytes.Equal(key, migrationHLCFloorMetaKeyBytes):
-		states, ok := decodeMigrationHLCFloors(value)
-		return externalMigrationCollection(len(states), ok)
-	case bytes.Equal(key, migrationPromoteMetaKeyBytes):
-		states, ok := decodeMigrationPromotionStates(value)
-		return externalMigrationCollection(len(states), ok)
-	case isTargetReadinessRecordKey(key):
-		_, ok := decodeTargetStagedReadinessState(value)
-		return externalMigrationCollection(1, ok)
-	default:
+	if !isMigrationMetadataKey(key) {
 		return validateExternalTypedMigrationKey(key)
 	}
-}
-
-func validateExternalPartitionRow(value []byte) error {
-	state, err := decodeMigrationOwnershipPartitions(value)
+	size, err := snapshotMigrationMetadataSize(key, value)
 	if err != nil {
 		return err
-	}
-	return externalMigrationCollection(len(state.Partitions)+len(state.Receipts), true)
-}
-
-func externalMigrationCollection(size int, valid bool) error {
-	if !valid {
-		return errors.New("corrupt external snapshot migration metadata")
 	}
 	if size != 0 {
 		return errors.WithStack(ErrExternalSnapshotMigrationState)

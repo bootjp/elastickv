@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -304,7 +305,7 @@ func TestApplyMutationsRaftAt_EqualVersionWithoutRaftIndexIsNotReplay(t *testing
 	require.NoError(t, ps.ApplyMutations(ctx, muts, nil, commitTS, commitTS))
 	var staleAppliedIndex [8]byte
 	binary.LittleEndian.PutUint64(staleAppliedIndex[:], entryIdx-1)
-	require.NoError(t, ps.db.Set(metaAppliedIndexBytes, staleAppliedIndex[:], pebble.Sync))
+	require.NoError(t, ps.db.Set(pebbleMemComparableKeys.meta(metaAppliedIndexBytes), staleAppliedIndex[:], pebble.Sync))
 
 	require.ErrorIs(t, ps.ApplyMutationsRaftAt(ctx, muts, nil, startTS, commitTS, entryIdx), ErrWriteConflict)
 
@@ -336,7 +337,7 @@ func TestApplyMutationsRaftAt_AlreadyLandedRequiresEveryMutationKey(t *testing.T
 
 	var staleAppliedIndex [8]byte
 	binary.LittleEndian.PutUint64(staleAppliedIndex[:], entryIdx-1)
-	require.NoError(t, ps.db.Set(metaAppliedIndexBytes, staleAppliedIndex[:], pebble.Sync))
+	require.NoError(t, ps.db.Set(pebbleMemComparableKeys.meta(metaAppliedIndexBytes), staleAppliedIndex[:], pebble.Sync))
 
 	err := ps.ApplyMutationsRaftAt(ctx, []*KVPairMutation{
 		{Op: OpTypePut, Key: []byte("a"), Value: []byte("new-a")},
@@ -558,10 +559,41 @@ func TestLastAppliedIndex_CorruptValue(t *testing.T) {
 
 	// Write a too-short payload directly under the meta key to simulate
 	// a partial write. Use s.db.Set so we bypass setPebbleUint64InBatch.
-	require.NoError(t, ps.db.Set(metaAppliedIndexBytes, []byte{0x01, 0x02}, pebble.Sync))
+	require.NoError(t, ps.db.Set(pebbleMemComparableKeys.meta(metaAppliedIndexBytes), []byte{0x01, 0x02}, pebble.Sync))
 
 	got, present, err := ps.LastAppliedIndex()
 	require.NoError(t, err, "corrupt value must NOT propagate as an error")
 	require.False(t, present, "truncated meta key must collapse to missing")
 	require.Equal(t, uint64(0), got)
+}
+
+func TestProbePebbleAppliedIndex(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "fsm.db")
+	_, err := ProbePebbleAppliedIndex(dir)
+	require.Error(t, err)
+	require.NoDirExists(t, dir)
+
+	st, err := NewPebbleStore(dir)
+	require.NoError(t, err)
+	require.NoError(t, st.Close())
+	have, err := ProbePebbleAppliedIndex(dir)
+	require.NoError(t, err)
+	require.Zero(t, have)
+
+	st, err = NewPebbleStore(dir)
+	require.NoError(t, err)
+	require.NoError(t, pebbleStoreApplied(t, st).SetDurableAppliedIndex(73))
+	require.NoError(t, st.Close())
+	have, err = ProbePebbleAppliedIndex(dir)
+	require.NoError(t, err)
+	require.EqualValues(t, 73, have)
+
+	backup := dir + "-restore-backup-pending-test"
+	require.NoError(t, os.Mkdir(backup, 0o700))
+	have, err = ProbePebbleAppliedIndex(dir)
+	require.NoError(t, err)
+	require.Zero(t, have, "the live database can still be replaced on open")
+	require.DirExists(t, backup)
+	require.DirExists(t, dir)
 }

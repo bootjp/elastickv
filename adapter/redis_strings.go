@@ -368,9 +368,7 @@ func (r *RedisServer) get(conn redcon.Conn, cmd redcon.Command) {
 	// Use the snapshot variant: LeaseReadForKeyThrough above already
 	// established the ReadIndex fence, so a per-call VerifyLeaderForKey
 	// would duplicate the quorum work.
-	v, _, err := r.readRedisStringWith(ctx, key, readTS, func(key []byte, ts uint64) ([]byte, error) {
-		return r.doGetAtContext(ctx, key, ts, false)
-	})
+	v, _, err := r.readRedisStringAtSnapshot(key, readTS, ctx)
 	if err == nil {
 		conn.WriteBulk(v)
 		return
@@ -405,100 +403,97 @@ func (r *RedisServer) get(conn redcon.Conn, cmd redcon.Command) {
 	conn.WriteError(wrongTypeMessage)
 }
 
-// leaderEmbeddedTTLExpired looks at !redis|str|<key> on the leader and, if the
-// payload is in new format, returns the embedded-TTL expiry verdict. The bool
-// indicates whether the caller should use this verdict (true) or fall through
-// to the legacy !redis|ttl| index (false).
-func (r *RedisServer) leaderEmbeddedTTLExpired(key []byte, requestContexts ...context.Context) (bool, bool) {
-	raw, err := r.tryLeaderGetAtContext(r.redisContext(requestContexts...),
-		redisStrKey(key), 0)
-	if err != nil || !isNewRedisStrFormat(raw) {
-		return false, false
+// leaderRawExists is the compatibility path for a leader without a Redis
+// endpoint. Only a proven miss may advance to the next encoding. A failed
+// RPC (including on the last key) must fail the whole EXISTS command.
+func (r *RedisServer) leaderRawExists(ctx context.Context, key []byte) (bool, error) {
+	get := func(physical []byte) ([]byte, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, errors.WithStack(err)
+		}
+		return r.tryLeaderGetAtContext(ctx, physical, 0)
 	}
-	_, expireAt, decErr := decodeRedisStr(raw)
-	if decErr != nil {
-		// Malformed new-format payload: treat as expired rather than silently alive.
-		return true, true
+	raw, err := get(redisStrKey(key))
+	if err == nil {
+		_, _, err = decodePrefixedStringWith(ctx, key, raw, get)
+		if errors.Is(err, store.ErrKeyNotFound) {
+			return false, nil
+		}
+		return err == nil, err
 	}
-	if expireAt == nil {
-		return false, true
+	if !errors.Is(err, store.ErrKeyNotFound) {
+		return false, err
 	}
-	return !expireAt.After(time.Now()), true
-}
 
-// isLeaderKeyExpired checks whether the key has an expired TTL on the leader.
-func (r *RedisServer) isLeaderKeyExpired(key []byte, requestContexts ...context.Context) bool {
-	// For string keys with new encoding: check embedded TTL.
-	if expired, ok := r.leaderEmbeddedTTLExpired(key, r.redisContext(requestContexts...)); ok {
-		return expired
-	}
-	raw, err := r.tryLeaderGetAtContext(r.redisContext(requestContexts...),
-		redisTTLKey(key), 0)
-	if err != nil {
-		return false
-	}
-	ttl, err := decodeRedisTTL(raw)
-	if err != nil {
-		return false
-	}
-	return !ttl.After(time.Now())
-}
-
-// tryLeaderNonStringExists checks whether the key exists as a non-string type
-// (hash, set, zset, stream, HLL, or list) on the leader. Returns false if the
-// key has an expired TTL.
-func (r *RedisServer) tryLeaderNonStringExists(key []byte, requestContexts ...context.Context) bool {
-	// Check TTL first: if expired, the key is logically gone.
-	if raw, err := r.tryLeaderGetAtContext(r.redisContext(requestContexts...),
-		redisTTLKey(key), 0); err == nil {
-		if ttl, decErr := decodeRedisTTL(raw); decErr == nil && !ttl.After(time.Now()) {
-			return false
+	if redisLegacyBareReadFenceAllowed(key) {
+		if _, err := get(key); err == nil {
+			return r.leaderLegacyKeyLive(ctx, key, get)
+		} else if !errors.Is(err, store.ErrKeyNotFound) {
+			return false, err
 		}
 	}
-	for _, internalKey := range [][]byte{
-		redisHashKey(key),
-		redisSetKey(key),
-		redisHLLKey(key),
-		redisZSetKey(key),
-		redisStreamKey(key),
+	return r.leaderRawCollectionExists(ctx, key, get)
+}
+
+func (r *RedisServer) leaderLegacyKeyLive(ctx context.Context, key []byte, get redisLookup) (bool, error) {
+	if r.disableLegacyTTLReadFallback {
+		return true, nil
+	}
+	ttl, err := readLegacyTTLWith(key, get)
+	if err != nil {
+		return false, err
+	}
+	return ttl == nil || ttl.After(redisExpiryInstant(ctx)), nil
+}
+
+// Use the same inline TTL decoders as local reads. An explicit no-expiry
+// flag in the current encoding overrides a stale legacy index.
+func (r *RedisServer) leaderRawCollectionExists(ctx context.Context, key []byte, get redisLookup) (bool, error) {
+	for _, probe := range []struct {
+		physical  []byte
+		inlineTTL func([]byte) (*time.Time, bool, error)
+	}{
+		{redisHLLKey(key), hllInlineTTL},
+		{redisHashKey(key), nil},
+		{redisSetKey(key), nil},
+		{redisZSetKey(key), nil},
+		{store.StreamMetaKey(key), decodeStreamInlineTTL},
+		{redisStreamKey(key), nil},
+		{store.ListMetaKey(key), decodeListInlineTTL},
 	} {
-		if _, err := r.tryLeaderGetAtContext(r.redisContext(requestContexts...),
-			internalKey, 0); err == nil {
-			return true
+		raw, err := get(probe.physical)
+		if errors.Is(err, store.ErrKeyNotFound) {
+			continue
 		}
+		if err != nil {
+			return false, err
+		}
+		if probe.inlineTTL != nil {
+			ttl, inline, err := probe.inlineTTL(raw)
+			if err != nil {
+				return false, err
+			}
+			if inline {
+				return ttl == nil || ttl.After(redisExpiryInstant(ctx)), nil
+			}
+		}
+		return r.leaderLegacyKeyLive(ctx, key, get)
 	}
-	if _, err := r.tryLeaderGetAtContext(r.redisContext(requestContexts...),
-		listMetaKey(key), 0); err == nil {
-		return true
-	}
-	return false
+	return false, errors.WithStack(ctx.Err())
 }
 
-// tryLeaderLogicalExists checks whether the key exists as any type on the leader.
-func (r *RedisServer) tryLeaderLogicalExists(key []byte, requestContexts ...context.Context) bool {
-	// Prefer asking the leader's Redis command path directly: it evaluates
-	// existence with ttlAt() semantics (including the in-memory TTL buffer).
-	// If this path is unavailable we fall back to raw-KV probing, which is
-	// best-effort and may lag unflushed buffer-only TTL updates.
+// leaderLogicalExists uses the leader's Redis path to include buffered
+// TTL changes. Never turn a failed command (including a lease refusal)
+// into a successful raw-KV lookup.
+func (r *RedisServer) leaderLogicalExists(ctx context.Context, key []byte) (bool, error) {
 	if cli, err := r.leaderClientForRedisUserKey(key); err == nil {
-		ctx, cancel := context.WithTimeout(r.redisContext(requestContexts...),
-			redisDispatchTimeout)
-		defer cancel()
-		if count, existsErr := cli.Exists(ctx, string(key)).Result(); existsErr == nil {
-			return count > 0
-		}
+		count, err := cli.Exists(ctx, string(key)).Result()
+		return count > 0, errors.WithStack(err)
 	}
 
-	// Fallback to raw KV probing if Redis command proxying is unavailable.
-	if r.isLeaderKeyExpired(key, r.redisContext(requestContexts...)) {
-		return false
-	}
-	// String type (raw user key).
-	if _, err := r.tryLeaderGetAtContext(r.redisContext(requestContexts...),
-		key, 0); err == nil {
-		return true
-	}
-	return r.tryLeaderNonStringExists(key, r.redisContext(requestContexts...))
+	// A deployment without a Redis address for the leader can only
+	// probe the raw keys. This may lag unflushed buffer-only TTL updates.
+	return r.leaderRawExists(ctx, key)
 }
 
 func (r *RedisServer) del(conn redcon.Conn, cmd redcon.Command) {
@@ -581,21 +576,13 @@ func (r *RedisServer) exists(conn redcon.Conn, cmd redcon.Command) {
 		return
 	}
 
-	readTS, err := r.snapshotReadTS(r.handlerContext(conn))
+	ctx, cancel := context.WithTimeout(r.handlerContext(conn), redisDispatchTimeout)
+	defer cancel()
+	readTS, err := r.leasedSnapshotReadTS(ctx, cmd.Args[1:]...)
 	if err != nil {
 		writeRedisError(conn, err)
 		return
 	}
-	// Derive ctx from the server's base context so work in this handler
-	// that honors context deadlines is bounded and cancels on shutdown.
-	// Local Pebble reads (store.GetAt / ExistsAt / ScanAt) currently
-	// ignore the context parameter, so cancellation does not interrupt
-	// an in-flight local probe. The negative-result follower fallback
-	// currently calls tryLeaderLogicalExists(), which manages its own
-	// timeout/context rather than using this ctx.
-	ctx, cancel := context.WithTimeout(r.handlerContext(conn),
-		redisDispatchTimeout)
-	defer cancel()
 	count := 0
 	for _, key := range cmd.Args[1:] {
 		ok, err := r.existsAtFast(ctx, key, readTS)
@@ -603,13 +590,16 @@ func (r *RedisServer) exists(conn redcon.Conn, cmd redcon.Command) {
 			writeRedisError(conn, err)
 			return
 		}
+		if !ok && !r.coordinator.IsLeaderForKey(redisUserRouteKey(key)) {
+			// Local MVCC may be stale on a follower.
+			ok, err = r.leaderLogicalExists(ctx, key)
+			if err != nil {
+				writeRedisError(conn, err)
+				return
+			}
+		}
 		if ok {
 			count++
-		} else if !r.coordinator.IsLeaderForKey(redisUserRouteKey(key)) {
-			// Local MVCC may be stale on a follower; proxy to the leader.
-			if r.tryLeaderLogicalExists(key, r.handlerContext(conn)) {
-				count++
-			}
 		}
 	}
 	conn.WriteInt(count)
@@ -626,7 +616,7 @@ func (r *RedisServer) exists(conn redcon.Conn, cmd redcon.Command) {
 // positive reads on followers by design -- the pre-optimisation flow
 // (logicalExistsAt → keyTypeAt → local store.ExistsAt) never proxied
 // to the leader for the probe itself; proxying is reserved for the
-// negative-result fallback (tryLeaderLogicalExists in the caller).
+// negative-result fallback (leaderLogicalExists in the caller).
 // Routing through readRedisStringAt here would instead issue a Raft
 // round-trip per key on every follower, regressing EXISTS latency on
 // workloads that were previously all-local.

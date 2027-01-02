@@ -16,6 +16,7 @@ import (
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	"github.com/bootjp/elastickv/internal/encryption"
 	"github.com/bootjp/elastickv/internal/encryption/kek"
+	"github.com/bootjp/elastickv/internal/memcomparable"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/kv"
@@ -203,7 +204,7 @@ func TestBootstrapOfflineEncryptionTamperedExpiredValueFailsReadOnly(t *testing.
 		}
 		defer it.Close()
 		for it.First(); it.Valid(); it.Next() {
-			if bytes.HasPrefix(it.Key(), []byte("expired-encrypted")) {
+			if bytes.HasPrefix(it.Key(), memcomparable.AppendSegment([]byte{1}, []byte("expired-encrypted"))) {
 				value := bytes.Clone(it.Value())
 				value[len(value)-1] ^= 1
 				return db.Set(it.Key(), value, pebble.Sync)
@@ -231,7 +232,8 @@ func TestBootstrapOfflineEncryptionNativeSnapshotValidation(t *testing.T) {
 	stream.Write(enc.Checkpoint.State[:])
 	p, err := clusterbootstrap.BootstrapOfflineDataStoreProbe(t.Context(), root, enc)
 	require.NoError(t, err)
-	stream.WriteString("EKVPBBL1")
+	stream.WriteString("EKVPBBL2")
+	startBody := stream.Len()
 	stream.Write(binary.LittleEndian.AppendUint64(nil, p.Watermark))
 	require.NoError(t, clusterbootstrap.BootstrapOfflineWithData(t.Context(), root, true, func(db *pebble.DB) error {
 		it, err := db.NewIter(nil)
@@ -247,6 +249,9 @@ func TestBootstrapOfflineEncryptionNativeSnapshotValidation(t *testing.T) {
 		}
 		return it.Error()
 	}))
+	stream.Write(make([]byte, 8))
+	sum := sha256.Sum256(stream.Bytes()[startBody:])
+	stream.Write(sum[:])
 	before := offlineDataFiles(t, root)
 	require.NoError(t, enc.NativeCrypto().ValidateSnapshot(t.Context(), 10, bytes.NewReader(stream.Bytes())))
 	bad := bytes.Clone(stream.Bytes())
@@ -268,6 +273,8 @@ func TestBootstrapOfflineEncryptionNativeSnapshotValidation(t *testing.T) {
 		occurrences++
 		start = at + len(rawCheckpoint)
 	}
+	sum = sha256.Sum256(consistentTamper[startBody : len(consistentTamper)-sha256.Size])
+	copy(consistentTamper[len(consistentTamper)-sha256.Size:], sum[:])
 	require.Equal(t, 2, occurrences, "fixture includes the carried and raw checkpoints")
 	require.ErrorContains(t, enc.NativeCrypto().ValidateSnapshot(t.Context(), 10, bytes.NewReader(consistentTamper)), "same-index")
 	require.Error(t, enc.NativeCrypto().ValidateSnapshot(t.Context(), 8, bytes.NewReader(stream.Bytes())))

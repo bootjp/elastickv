@@ -16,25 +16,32 @@ import (
 	etcdraftengine "github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/kv"
 	"github.com/bootjp/elastickv/kv/migrationwire"
+	"github.com/bootjp/elastickv/monitoring"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
 	"golang.org/x/sync/errgroup"
 )
 
-func newRaftFactory(engineType noderuntime.RaftEngineType, coldStartObs raftengine.ColdStartObserver) (raftengine.Factory, error) {
+func newRaftFactory(engineType noderuntime.RaftEngineType, registry *monitoring.Registry) (raftengine.Factory, error) {
 	switch engineType {
 	case noderuntime.RaftEngineEtcd:
+		roster, err := etcdraftengine.LoadQuorumWriteRoster(os.Getenv("ELASTICKV_MVCC_QUORUM_WRITE_ROSTER"))
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
 		return etcdraftengine.NewFactory(etcdraftengine.FactoryConfig{
 			// startRaftServers registers Internal and Raft together.
 			SharedGRPCListener: true,
 
 			AsyncMVCCStorage:  os.Getenv("ELASTICKV_MVCC_ASYNC_STORAGE") == "1",
+			QuorumWriteRoster: roster,
 			TickInterval:      etcdTickInterval,
 			HeartbeatTick:     durationToTicks(heartbeatTimeout, etcdTickInterval, etcdHeartbeatMinTicks),
 			ElectionTick:      durationToTicks(electionTimeout, etcdTickInterval, etcdElectionMinTicks),
 			MaxSizePerMsg:     etcdMaxSizePerMsg,
 			MaxInflightMsg:    etcdMaxInflightMsg,
-			ColdStartObserver: coldStartObs,
+			ColdStartObserver: registry.ColdStartObserver(),
+			PhaseObservers:    registry.RaftPhases(),
 		}), nil
 	default:
 		return nil, errors.Wrapf(noderuntime.ErrUnsupportedRaftEngine, "%q", engineType)
@@ -339,6 +346,9 @@ func (b shardGroupBuilder) prepareDataGroupMVCC(dir string, group uint64, spec *
 	if err != nil {
 		return result, errors.Wrapf(err, "load MVCC recovery provision for group %d", group)
 	}
+	if err = b.enableDataGroupConvertedWAL(result.provision, spec); err != nil {
+		return result, err
+	}
 	if err = result.prepareProtectedRecovery(auth); err != nil {
 		return result, err
 	}
@@ -346,6 +356,14 @@ func (b shardGroupBuilder) prepareDataGroupMVCC(dir string, group uint64, spec *
 		result.factory = native.WithMVCCRecovery(result.provision)
 	}
 	return result, nil
+}
+
+func (b shardGroupBuilder) enableDataGroupConvertedWAL(provision *etcdraftengine.MVCCRecovery, spec *clusterbootstrap.GroupBootstrapSpec) error {
+	if provision == nil {
+		return nil
+	}
+	unsupported := spec != nil || b.sidecarPath != "" || b.encWiring.Cipher != nil
+	return errors.WithStack(provision.EnableConvertedWAL(walV2VerifyEverySave(), unsupported))
 }
 
 func (r *dataGroupMVCCStartup) prepareProtectedRecovery(auth *etcdraftengine.MVCCPeerAuthentication) error {
@@ -391,6 +409,13 @@ func (b shardGroupBuilder) openDataGroupFSMStore(dir string, group uint64, recov
 	if err := noderuntime.PrepareFreshRaftEngineMarkerFence(dir); err != nil {
 		return nil, errors.Wrapf(err, "failed to fence fresh raft dir for group %d", group)
 	}
+	itemReceiptOption, err := dynamoReceiptOptionForGroup(os.Getenv(dynamoReceiptEnv), os.Getenv(dynamoReceiptGroupsEnv), group)
+	if err != nil {
+		return nil, err
+	}
+	if err := recovery.prepareGroupFormats(dir, itemReceiptOption, os.Getenv(txnOwnersEnv)); err != nil {
+		return nil, errors.Wrapf(err, "prepare transaction formats for group %d", group)
+	}
 	openStore := store.NewPebbleStore
 	if recovery.provision != nil {
 		openStore = store.OpenRecoveredRaftPebbleStore
@@ -402,7 +427,10 @@ func (b shardGroupBuilder) openDataGroupFSMStore(dir string, group uint64, recov
 		}
 	}
 	options := b.dataGroupPebbleOptions()
-	if recovery.protected != nil {
+	// Only a provisioned WAL has signed MVCC evidence to carry across
+	// snapshots. Before provisioning the protected bootstrap policy still
+	// authenticates the group, and an activated restart requires its WAL.
+	if recovery.protected != nil && recovery.provision != nil {
 		options = append(options, recovery.protected.option)
 	}
 	if b.mvccReseal != nil {

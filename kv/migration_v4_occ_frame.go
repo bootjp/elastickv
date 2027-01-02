@@ -14,6 +14,15 @@ import (
 type generationDataFrameKey struct{}
 
 func marshalAdmittedRaftCommand(ctx context.Context, reqs []*pb.Request, cas bool) ([]byte, error) {
+	if hasTxnOwner(reqs) || hasDynamoItemAttempt(reqs) {
+		if cas || len(reqs) != 1 || ctx.Value(generationDataFrameKey{}) == true {
+			return nil, ErrInvalidRequest
+		}
+		if HasTxnOwnerMeta(reqs[0]) {
+			return marshalTxnOwnerFrame(reqs[0])
+		}
+		return marshalDynamoItemFrame(reqs[0])
+	}
 	if ctx.Value(generationDataFrameKey{}) != true {
 		return marshalClassifiedRaftCommand(reqs, cas)
 	}
@@ -35,7 +44,7 @@ func marshalGenerationOnePhase(req *pb.Request) ([]byte, error) {
 }
 
 func validGenerationOnePhase(req *pb.Request) bool {
-	if !req.GetIsTxn() || req.GetPhase() != pb.Phase_NONE || requestUsesCAS(req) {
+	if HasTxnOwnerMeta(req) || HasDynamoItemMeta(req) || !req.GetIsTxn() || req.GetPhase() != pb.Phase_NONE || requestUsesCAS(req) {
 		return false
 	}
 	meta, muts, err := extractTxnMeta(req.GetMutations())
@@ -63,7 +72,7 @@ func (f *kvFSM) applyGenerationOnePhaseFrame(ctx context.Context, payload []byte
 	if err != nil {
 		return haltErr(err)
 	}
-	st, ok := f.store.(store.RaftControlMetadataStore)
+	st, ok := f.raftControlMetadata()
 	if !ok {
 		return haltErr(errAppliedGenerationUnavailable)
 	}
@@ -90,7 +99,7 @@ func (f *kvFSM) validateGenerationOnePhaseProposal(ctx context.Context, group ui
 }
 
 func (f *kvFSM) verifyGenerationProposalPolicy(ctx context.Context, group uint64, native *raftengine.NativeConfiguration) error {
-	st, ok := f.store.(store.RaftControlMetadataStore)
+	st, ok := f.raftControlMetadata()
 	if !ok || native == nil || group == 0 {
 		return ErrRouteCutoverPending
 	}

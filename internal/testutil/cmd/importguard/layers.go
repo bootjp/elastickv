@@ -77,7 +77,9 @@ var layerRules = []layerRule{
 	{Dir: "internal/pathsafety", Deny: []string{anyModulePackage}, Why: "utility leaf"},
 	{Dir: "internal/monoclock", Deny: []string{anyModulePackage}, Why: "utility leaf"},
 	{Dir: "internal/memwatch", Deny: []string{anyModulePackage}, Why: "utility leaf"},
+	{Dir: "internal/txnrecord", Deny: []string{anyModulePackage}, Why: "transaction record parsing is shared by the FSM, storage GC and offline backup readers"},
 	{Dir: "internal/rawtrace", Deny: []string{anyModulePackage}, Why: "diagnostic fingerprinting is a standard-library-only leaf shared across layers"},
+	{Dir: "internal/perfcheck", Deny: []string{anyModulePackage}, Why: "CI benchmarks exercise the server through its public protocols and process interface"},
 	{Dir: "internal/encryption/kek", Deny: []string{anyModulePackage}, Why: "KEK providers are leaves"},
 	{Dir: "internal/encryption/fsmwire", Deny: []string{anyModulePackage}, Why: "wire codec leaf"},
 	{Dir: "internal/raftbootstrap", Deny: []string{anyModulePackage}, Why: "bootstrap protocol types are shared leaves"},
@@ -147,7 +149,7 @@ var importAllowlists = []layerRule{
 	{Dir: "internal/memcomparable", Only: []string{}, Why: "ordered byte segments are shared by storage and protocol encoders"},
 	// Data plane, bottom up.
 	{Dir: "internal/encryption", Only: []string{}, Why: "encryption is a library over its own KEK and wire subpackages"},
-	{Dir: "store", Only: []string{"internal/atomicdir", "internal/encryption", "internal/memcomparable", "internal/raftbootstrap", "internal/s3keys"}, Why: "MVCC storage is the bottom of the data plane"},
+	{Dir: "store", Only: []string{"internal/atomicdir", "internal/encryption", "internal/memcomparable", "internal/raftbootstrap", "internal/s3keys", "internal/txnrecord"}, Why: "MVCC storage is the bottom of the data plane"},
 	{Dir: "distribution", Exact: true, Only: []string{"internal/fskeys", "internal/s3keys", "proto", "store"}, Why: "the route catalog sits on storage, below the coordinator"},
 	{Dir: "internal/raftengine", Exact: true, Only: []string{"internal/monoclock", "internal/raftbootstrap"}, Why: "the engine-neutral interface shares protected policy records without depending on a backend or state machine"},
 	{
@@ -162,7 +164,7 @@ var importAllowlists = []layerRule{
 		Dir: "kv",
 		Only: []string{
 			"distribution", "internal", "internal/encryption", "internal/fskeys", "internal/monoclock",
-			"internal/raftbootstrap", "internal/raftengine", "internal/rawtrace", "internal/s3keys", "keyviz", "proto", "store",
+			"internal/raftbootstrap", "internal/raftengine", "internal/rawtrace", "internal/s3keys", "internal/txnrecord", "keyviz", "proto", "store",
 		},
 		Why: "the coordinator drives storage, routing and replication, and nothing above them",
 	},
@@ -181,7 +183,7 @@ var importAllowlists = []layerRule{
 
 	// Between the data plane and the binaries.
 	{Dir: "internal", Exact: true, Only: []string{"proto"}, Why: "shared helpers (token files, gRPC options) are imported by every layer, so they stay a leaf over proto"},
-	{Dir: "internal/backup", Only: []string{"internal/memcomparable", "internal/pathsafety", "internal/s3keys", "proto"}, Why: "the backup format is a codec that adapters and offline tools share"},
+	{Dir: "internal/backup", Only: []string{"internal/memcomparable", "internal/pathsafety", "internal/s3keys", "internal/txnrecord", "proto"}, Why: "the backup format is a codec that adapters and offline tools share"},
 	{Dir: "internal/peersession", Only: []string{"internal", "internal/raftbootstrap", "proto"}, Why: "peer-session authentication sits below the Raft transport that uses it"},
 	{Dir: "internal/raftmembership", Only: []string{}, Why: "membership checks are independent of the engine and admin transport"},
 	{Dir: "internal/raftadmin", Only: []string{"internal/raftengine", "internal/raftmembership", "proto"}, Why: "the Raft admin service works through the engine-neutral interface"},
@@ -233,6 +235,7 @@ var coverageExempt = []string{".", "cmd", "third_party"}
 
 // restrictedPackages may only be imported at the binary wiring edge.
 var restrictedPackages = []restrictedPackage{
+	{Pkg: "internal/perfcheck", AllowedFrom: []string{"cmd/perfcheck"}, Why: "CI benchmark orchestration belongs to the performance command"},
 	{
 		Pkg:         "internal/raftengine/etcd",
 		AllowedFrom: []string{"internal/server", "cmd", "internal/raftengine", "internal/snapshotoffload", "internal/encryptionwiring", "internal/clusterbootstrap"},

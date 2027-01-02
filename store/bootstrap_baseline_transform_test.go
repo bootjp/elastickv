@@ -67,7 +67,7 @@ func TestBootstrapBaselinePreparedTransformRejectsAllOtherDeltas(t *testing.T) {
 		mutate func(*testing.T, *pebbleStore, *pebbleStore)
 	}{
 		{"missing addition", func(t *testing.T, _ *pebbleStore, target *pebbleStore) {
-			require.NoError(t, target.db.Delete([]byte(key), pebble.Sync))
+			require.NoError(t, target.db.Delete(target.keys.meta([]byte(key)), pebble.Sync))
 		}},
 		{"wrong prepared bytes", func(t *testing.T, _ *pebbleStore, target *pebbleStore) {
 			baselineProbeRaw(t, target, []byte(key), []byte("different bytes"))
@@ -85,13 +85,13 @@ func TestBootstrapBaselinePreparedTransformRejectsAllOtherDeltas(t *testing.T) {
 			baselineProbeRaw(t, target, encodeKey([]byte("new"), 5), encodeValue([]byte("unapproved"), false, 0, encStateCleartext))
 		}},
 		{"deleted old MVCC history", func(t *testing.T, _ *pebbleStore, target *pebbleStore) {
-			require.NoError(t, target.db.Delete(encodeKey([]byte("key"), 1), pebble.Sync))
+			require.NoError(t, target.db.Delete(target.keys.point([]byte("key"), 1), pebble.Sync))
 		}},
 		{"replaced old MVCC history", func(t *testing.T, _ *pebbleStore, target *pebbleStore) {
 			baselineProbeRaw(t, target, encodeKey([]byte("key"), 1), encodeValue([]byte("changed old value"), false, 0, encStateCleartext))
 		}},
 		{"deleted tombstone", func(t *testing.T, _ *pebbleStore, target *pebbleStore) {
-			require.NoError(t, target.db.Delete(encodeKey([]byte("gone"), 2), pebble.Sync))
+			require.NoError(t, target.db.Delete(target.keys.point([]byte("gone"), 2), pebble.Sync))
 		}},
 		{"replaced expired history", func(t *testing.T, _ *pebbleStore, target *pebbleStore) {
 			baselineProbeRaw(t, target, encodeKey([]byte("expired"), 3), encodeValue([]byte("expired"), false, 2, encStateCleartext))
@@ -106,7 +106,7 @@ func TestBootstrapBaselinePreparedTransformRejectsAllOtherDeltas(t *testing.T) {
 			baselineProbeRaw(t, target, encodeKey(MigrationConfigurationIndexKey(), 1), encodeValue(binary.BigEndian.AppendUint64(nil, 10), false, 0, encStateCleartext))
 		}},
 		{"deleted control record", func(t *testing.T, _ *pebbleStore, target *pebbleStore) {
-			require.NoError(t, target.db.Delete([]byte(RaftControlMetadataPrefix+"A/before"), pebble.Sync))
+			require.NoError(t, target.db.Delete(target.keys.meta([]byte(RaftControlMetadataPrefix+"A/before")), pebble.Sync))
 		}},
 		{"checkpoint change", func(t *testing.T, _ *pebbleStore, target *pebbleStore) {
 			require.NoError(t, target.SaveEncryptionSnapshotCheckpoint(encryption.SnapshotCheckpoint{Index: 3, State: [32]byte{2}}))
@@ -207,9 +207,9 @@ func TestBootstrapBaselinePreparedTransformReadOnlyImagesDoNotMutateDisk(t *test
 		require.NoError(t, s.Close())
 	}
 	sourceBefore, targetBefore := baselineProbeFiles(t, dirs[0]), baselineProbeFiles(t, dirs[1])
-	sourceDB, err := pebble.Open(dirs[0], &pebble.Options{ReadOnly: true})
+	sourceDB, err := pebble.Open(dirs[0], &pebble.Options{ReadOnly: true, Comparer: mvccV2Comparer})
 	require.NoError(t, err)
-	targetDB, err := pebble.Open(dirs[1], &pebble.Options{ReadOnly: true})
+	targetDB, err := pebble.Open(dirs[1], &pebble.Options{ReadOnly: true, Comparer: mvccV2Comparer})
 	require.NoError(t, err)
 	source, target := sourceDB.NewSnapshot(), targetDB.NewSnapshot()
 	verifyErr := VerifyBootstrapBaselinePreparedTransform(t.Context(), source, target, map[string][]byte{key: value})

@@ -29,46 +29,38 @@ func withReadSnapshot[T any](r *ReadRequest, ctx context.Context, snapshot ReadS
 // GetVersion reads the visible record behind the request's point-read snapshot.
 func (r *ReadRequest) GetVersion(ctx context.Context, snapshot ReadSnapshot, key []byte) (store.VersionedValue, error) {
 	return withReadSnapshot(r, ctx, snapshot, func() error { return r.validateKeyScope(snapshot, key) }, func(timestamp uint64) (store.VersionedValue, error) {
-		shards, ok := r.st.(*ShardStore)
-		if !ok {
+		if !r.sharded {
 			return store.VersionedValue{}, store.ErrNotSupported
 		}
-		return shards.GetVersionAt(ctx, key, timestamp)
+		return r.shards.GetVersionAt(ctx, key, timestamp)
 	})
 }
 
 // GetVersionWithFence preserves the explicit group and route fence on RawGet.
 func (r *ReadRequest) GetVersionWithFence(ctx context.Context, snapshot ReadSnapshot, key []byte, groupID uint64, readRouteVersion uint64) (store.VersionedValue, error) {
 	return withReadSnapshot(r, ctx, snapshot, func() error { return r.validateGroupScope(snapshot, groupID, key) }, func(timestamp uint64) (store.VersionedValue, error) {
-		reader, ok := r.st.(*ShardStore)
-		if !ok {
+		if !r.sharded {
 			return store.VersionedValue{}, store.ErrNotSupported
 		}
-		return reader.GetVersionAtWithReadFence(ctx, key, timestamp, groupID, readRouteVersion)
+		return r.shards.GetVersionAtWithReadFence(ctx, key, timestamp, groupID, readRouteVersion)
 	})
 }
 
 func (r *ReadRequest) Exists(ctx context.Context, snapshot ReadSnapshot, key []byte) (bool, error) {
 	return withReadSnapshot(r, ctx, snapshot, func() error { return r.validateKeyScope(snapshot, key) }, func(timestamp uint64) (bool, error) {
-		reader, ok := r.st.(interface {
-			ExistsAt(context.Context, []byte, uint64) (bool, error)
-		})
-		if !ok {
+		if r.st == nil {
 			return false, errors.New("snapshot store does not support ExistsAt")
 		}
-		return reader.ExistsAt(ctx, key, timestamp)
+		return r.st.ExistsAt(ctx, key, timestamp)
 	})
 }
 
 func (r *ReadRequest) ScanKeys(ctx context.Context, snapshot ReadSnapshot, start []byte, end []byte, limit int) ([][]byte, error) {
 	return withReadSnapshot(r, ctx, snapshot, func() error { return r.validateRangeScope(snapshot, start, end, 0) }, func(timestamp uint64) ([][]byte, error) {
-		reader, ok := r.st.(interface {
-			ScanKeysAt(context.Context, []byte, []byte, int, uint64) ([][]byte, error)
-		})
-		if !ok {
+		if r.st == nil {
 			return nil, errors.New("snapshot store does not support ScanKeysAt")
 		}
-		return reader.ScanKeysAt(ctx, start, end, limit, timestamp)
+		return r.st.ScanKeysAt(ctx, start, end, limit, timestamp)
 	})
 }
 
@@ -90,13 +82,10 @@ func (r *ReadRequest) ScanKeysPage(ctx context.Context, snapshot ReadSnapshot, s
 
 func (r *ReadRequest) ReverseScan(ctx context.Context, snapshot ReadSnapshot, start []byte, end []byte, limit int) ([]*store.KVPair, error) {
 	return withReadSnapshot(r, ctx, snapshot, func() error { return r.validateRangeScope(snapshot, start, end, 0) }, func(timestamp uint64) ([]*store.KVPair, error) {
-		reader, ok := r.st.(interface {
-			ReverseScanAt(context.Context, []byte, []byte, int, uint64) ([]*store.KVPair, error)
-		})
-		if !ok {
+		if r.st == nil {
 			return nil, errors.New("snapshot store does not support ReverseScanAt")
 		}
-		return reader.ReverseScanAt(ctx, start, end, limit, timestamp)
+		return r.st.ReverseScanAt(ctx, start, end, limit, timestamp)
 	})
 }
 
@@ -225,22 +214,12 @@ type physicalReadPage struct {
 // visit budget. Direction and both budgets are preserved at the store seam.
 func (r *ReadRequest) ScanPhysical(ctx context.Context, snapshot ReadSnapshot, start, end []byte, visibleLimit, physicalLimit int, reverse bool) ([]*store.KVPair, bool, error) {
 	page, err := withReadSnapshot(r, ctx, snapshot, func() error { return r.validateRangeScope(snapshot, start, end, 0) }, func(ts uint64) (physicalReadPage, error) {
-		reader, ok := r.st.(interface {
-			ScanAtPhysicalLimit(context.Context, []byte, []byte, int, int, uint64) ([]*store.KVPair, bool, error)
-			ReverseScanAtPhysicalLimit(context.Context, []byte, []byte, int, int, uint64) ([]*store.KVPair, bool, error)
-		})
+		reader, ok := store.AsPhysicalLimitScanner(r.st)
 		if !ok {
 			return physicalReadPage{}, errors.New("snapshot store does not support physical-limit scans")
 		}
-		var rows []*store.KVPair
-		var limited bool
-		var readErr error
-		if reverse {
-			rows, limited, readErr = reader.ReverseScanAtPhysicalLimit(ctx, start, end, visibleLimit, physicalLimit, ts)
-		} else {
-			rows, limited, readErr = reader.ScanAtPhysicalLimit(ctx, start, end, visibleLimit, physicalLimit, ts)
-		}
-		return physicalReadPage{rows: rows, limited: limited}, errors.WithStack(readErr)
+		rows, limited, readErr := scanPhysicalLimitLocal(ctx, reader, start, end, visibleLimit, physicalLimit, ts, reverse)
+		return physicalReadPage{rows: rows, limited: limited}, readErr
 	})
 	return page.rows, page.limited, err
 }

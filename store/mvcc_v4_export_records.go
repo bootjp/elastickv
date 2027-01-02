@@ -52,7 +52,7 @@ func StageV4SourceExportRecord(ctx context.Context, st RaftControlMetadataStore,
 }
 
 func stageV4SourceExportRecord(ctx context.Context, st RaftControlMetadataStore, job, bracket, sequence uint64, raw []byte) error {
-	if v4IndexedScope(ctx, st) == nil || !validV4SourceExportRecord(job, bracket, raw) {
+	if !v4IndexedScope(ctx, st).active() || !validV4SourceExportRecord(job, bracket, raw) {
 		return ErrRaftControlScopeRequired
 	}
 	key := v4SourceExportKey(job, bracket, sequence)

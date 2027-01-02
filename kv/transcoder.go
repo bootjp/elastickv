@@ -85,6 +85,8 @@ type OperationGroup[T OP] struct {
 	// and its retries. It never enters the raw timestamp-binding path used by
 	// OperationID.
 	TxnAttemptID []byte
+	// DynamoItemReceipt pins the receipt format for a single-item attempt.
+	DynamoItemReceipt bool
 	// PrimaryKey optionally selects a written key as the transaction's
 	// primary. Empty preserves the lexicographically smallest-key default.
 	// Callers that use it must keep the same key across every attempt.
@@ -123,4 +125,7 @@ type OperationGroup[T OP] struct {
 	// between BeginTxn and Commit is caught before it can produce a
 	// G1c anomaly across a cross-group MoveRange / SplitRange.
 	ObservedRouteVersion uint64
+	// timedGroupID prevents a timed one-phase dispatch from becoming a
+	// different participant or a multi-group operation during routing.
+	timedGroupID uint64
 }

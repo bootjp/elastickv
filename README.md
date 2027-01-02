@@ -62,6 +62,36 @@ For a replicated deployment, choose [Kubernetes](docs/kubernetes.md) or [multipl
 
 See [Compatibility CI](docs/operations/compatibility-ci.md) for schema and upgrade checks.
 
+## Storage-only nodes
+
+Use `--storageOnly` on the production binary to serve RawKV and
+TransactionalKV over the existing gRPC port without opening Redis,
+DynamoDB, S3 or SQS listeners. For a fresh local KV node, run
+
+```bash
+./elastickv --storageOnly --raftId n1 --address 127.0.0.1:50051 \
+  --raftDataDir .cache/storage-only --raftBootstrap \
+  --healthAddress 127.0.0.1:8081 --metricsAddress=
+```
+
+Check `/readyz` as in the quick start. Omit `--raftBootstrap` on restart.
+The node port also carries internal RPCs. Keep it on a trusted network.
+Health, metrics, profiling and admin endpoints retain their existing settings.
+
+Omit the four protocol addresses, their Raft proxy maps,
+`--sqsPublicEndpoint` and `--filesystemMount`. Nonempty values conflict
+with this mode, including explicitly supplied default addresses.
+Keep any required `--sqsFifoPartitionMap` and S3 blob peer settings.
+Run [Redis compute](docs/redis_compute.md) on a separate host for RESP2
+`GET` over mutual TLS. To enable single-key `SET`, `SETNX`, `SETEX`, `DEL`,
+`GETDEL` and `INCR`, grant a dedicated writer identity
+`--computeRedisWrites` on storage and set `--enableWrites` on compute.
+Review the expiry restrictions and unknown write outcomes before enabling
+this mode. Other commands and clients that rely on leader forwarding
+still require combined nodes.
+To switch back, drain traffic and restart without `--storageOnly` using
+the original listener settings and the same node ID and data directory.
+
 ## Architecture
 
 Elastickv presents several APIs over a shared sharded KV engine.
@@ -98,6 +128,26 @@ Protocol adapters translate requests into KV operations; compatibility is limite
 The optional FUSE mount also uses this KV engine.
 See the [architecture overview](docs/architecture_overview.md) for component details, cluster topology, and timestamp handling.
 
+### Cross-shard transaction owners
+
+By default, coordinators only reserve a transaction identity locally.
+`ELASTICKV_2PC_OWNERS=1` also records the winning attempt on the
+primary and checks it when preparing, committing or resolving locks.
+New attempts must use a fresh snapshot after a conflict. Retrying an
+individual phase preserves its owner.
+
+Enabling this format is **irreversible** and requires a coordinated
+maintenance window. Upgrade every voter and learner with the setting
+off, stop incoming writes, drain all outstanding transactions and
+back up the cluster. Wait for V4 support on every data group. Stop all
+members, enable the setting consistently and restart them. Keep the
+DynamoDB receipt setting consistent too. Confirm every group can certify
+its active membership and verify a cross-shard transaction before
+reopening writes. Do not change membership or migrate ranges during
+the transition. A partially enrolled cluster can reject requests or
+lose quorum. Clearing the variable does not downgrade a directory.
+See the [protocol and upgrade constraints](docs/design/2026_12_27_proposed_txn_prepare_owner.md).
+
 ## Implemented Features
 - **Raft-based Data Replication**: KV state replication is implemented on Raft, with leader-based commit and follower forwarding paths.
 - **Shard routing.** The coordinator routes requests across Raft groups using versioned snapshots of the durable route catalog. A watcher refreshes the routes after catalog changes.
@@ -126,6 +176,41 @@ The local quick start runs a single node to make the first read and write easy t
 The deployment guides cover private networking, persistent storage, cluster bootstrap, and verification.
 Use the [monitoring guide](monitoring/README.md) for operational visibility and the [backup and restore runbook](docs/operations/backup_restore.md) to protect stored data.
 Protocol and POSIX compatibility follow the documented operation scope.
+
+### Mutual TLS between ordinary Raft nodes
+
+Group gRPC listeners and node-to-node dials share the TLS configuration.
+Start with server TLS on every node. Use a dedicated CA that issues client
+certificates only to trusted nodes. Give each node a distinct certificate
+valid for both server and client authentication. Include its advertised
+DNS name or IP in the certificate SANs. The following extra server flags
+enable the first rollout stage.
+
+```sh
+--grpcTLSCAFile=/etc/elastickv/peers/ca.pem \
+--grpcTLSCertFile=/etc/elastickv/peers/node-chain.pem \
+--grpcTLSKeyFile=/etc/elastickv/peers/node.key \
+--grpcTLSPeerAuth=optional
+```
+
+Roll one node at a time from `off` to `optional`. In this stage nodes present
+their certificate when asked and validate presented certificates. Older
+TLS nodes can still connect. Verify replication and forwarding on every
+voter and learner before rolling to `required`. That stage requires a
+verified certificate for peer RPCs including Raft, internal forwarding
+and S3 blob transfers. Public and operator RPCs still use their existing
+checks. Keep all application tokens in place.
+
+The default `off` preserves the configured transport, including plaintext
+when no TLS files are supplied. Introducing TLS to a plaintext fleet
+requires a coordinated restart. To roll back enforcement, restore
+`optional` everywhere before switching any member to `off`.
+
+Ordinary dials verify the target host by default. Only set
+`--grpcTLSServerName` if all peers use the same verified service name.
+This mode authenticates CA membership. Protected bootstrap
+(`--raftBootstrapPeerConfigDir`) uses its own pinned credentials and
+rejects these new options. See the [rollout and rotation procedure](docs/design/2026_12_27_proposed_grpc_peer_mtls.md#rollout-rollback-and-failure-behavior).
 
 ## Example Usage
 
@@ -529,6 +614,28 @@ lookup and compaction proofs. The toolchain version is pinned in
 [`lean/lean-toolchain`](lean/lean-toolchain). To benchmark historical and latest
 reads on a single key with 4,096 versions, run
 `go test ./store -run '^$' -bench BenchmarkMemoryMVCCHistory -benchmem`.
+
+### Commit messages and DCO sign-off
+
+**Sign off every commit you contribute.** Read the
+[Developer Certificate of Origin](DCO) first. Each commit needs a
+`Signed-off-by` trailer matching the author's name and email. A GPG or SSH
+signature alone does not satisfy this requirement.
+
+We recommend [Commit With Why](https://github.com/bootjp/commit-with-why)
+to record why the change matters. Use a short imperative subject such as
+`store: prevent expired keys from reappearing after restart`.
+
+Stage only the intended changes and follow the
+[commit and verification steps](CONTRIBUTING.md#commits). They cover
+`--provider=codex` and `--provider=claude` with `--signoff`, plus the
+native Git fallback. Inspect the diff and matching staged documents
+before approving a provider request. Even a preview can send entire files.
+
+Save HEAD and the staged tree before committing. Cancellation can return
+success, and hooks can change the contents or message. Verify that HEAD
+advanced and check the new commit against the saved tree, approved subject
+and required sign-off.
 
 ### Linux load ramp and Split checks
 

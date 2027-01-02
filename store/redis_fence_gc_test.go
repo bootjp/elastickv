@@ -13,59 +13,51 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestRedisFenceGCPlansNULHeavyKeysInBothFormats(t *testing.T) {
-	for _, format := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
-		t.Run(format.comparer().Name, func(t *testing.T) {
-			st := openTestMemComparableStore(t, format)
-			stageRedisFenceGCForTest(t, st, 1, RedisFenceGCBatch{})
-			prefix := []byte("!redis|txn-wide-hash|")
-			keyA := append(append(bytes.Clone(prefix), bytes.Repeat([]byte{0}, 40<<10)...), 'a')
-			keyB := append(append(bytes.Clone(prefix), bytes.Repeat([]byte{0}, 40<<10)...), 'b')
-			for _, key := range [][]byte{keyA, keyB} {
-				require.NoError(t, st.PutAt(t.Context(), key, []byte(RedisFenceValue), 2, 0))
-			}
-			st.SetMinRetainedTS(3)
-			first, err := st.PlanRedisFenceGC(t.Context(), nil, false)
-			require.NoError(t, err)
-			if len(first.Candidates) != 2 {
-				t.Fatalf("got %d candidates, want two", len(first.Candidates))
-			}
-			require.True(t, bytes.Equal(keyA, first.Candidates[0].Key))
-			require.True(t, bytes.Equal(keyB, first.Candidates[1].Key))
-			require.NoError(t, validateRedisFenceGCBatch(RedisFenceGCBatch{Candidates: first.Candidates, NextCursor: first.Cursor}))
-			require.Empty(t, first.Cursor)
-		})
+func TestRedisFenceGCPlansNULHeavyKeys(t *testing.T) {
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	stageRedisFenceGCForTest(t, st, 1, RedisFenceGCBatch{})
+	prefix := []byte("!redis|txn-wide-hash|")
+	keyA := append(append(bytes.Clone(prefix), bytes.Repeat([]byte{0}, 40<<10)...), 'a')
+	keyB := append(append(bytes.Clone(prefix), bytes.Repeat([]byte{0}, 40<<10)...), 'b')
+	for _, key := range [][]byte{keyA, keyB} {
+		require.NoError(t, st.PutAt(t.Context(), key, []byte(RedisFenceValue), 2, 0))
 	}
+	st.SetMinRetainedTS(3)
+	first, err := st.PlanRedisFenceGC(t.Context(), nil, false)
+	require.NoError(t, err)
+	if len(first.Candidates) != 2 {
+		t.Fatalf("got %d candidates, want two", len(first.Candidates))
+	}
+	require.True(t, bytes.Equal(keyA, first.Candidates[0].Key))
+	require.True(t, bytes.Equal(keyB, first.Candidates[1].Key))
+	require.NoError(t, validateRedisFenceGCBatch(RedisFenceGCBatch{Candidates: first.Candidates, NextCursor: first.Cursor}))
+	require.Empty(t, first.Cursor)
 }
 
 func TestRedisFenceGCCursorDoesNotSkipNULHeavySiblingAtScanLimit(t *testing.T) {
-	for _, format := range []pebbleKeyFormat{pebbleLegacyKeys, pebbleMemComparableKeys} {
-		t.Run(format.comparer().Name, func(t *testing.T) {
-			st := openTestMemComparableStore(t, format)
-			stageRedisFenceGCForTest(t, st, 1, RedisFenceGCBatch{})
-			prefix := []byte("!redis|txn-wide-hash|")
-			for i := range redisFenceGCScanLimit {
-				key := fmt.Appendf(bytes.Clone(prefix), "a%04d", i)
-				require.NoError(t, st.PutAt(t.Context(), key, []byte("not a fence"), 2, 0))
-			}
-			shared := append(append(bytes.Clone(prefix), 'z'), bytes.Repeat([]byte{0}, 40<<10)...)
-			oversized := append(bytes.Clone(shared), bytes.Repeat([]byte{'a'}, 26<<10)...)
-			eligible := append(bytes.Clone(shared), 'b')
-			require.NoError(t, st.PutAt(t.Context(), oversized, []byte("not a fence"), 2, 0))
-			require.NoError(t, st.PutAt(t.Context(), eligible, []byte(RedisFenceValue), 2, 0))
-			st.SetMinRetainedTS(3)
-			page, err := st.PlanRedisFenceGC(t.Context(), nil, false)
-			require.NoError(t, err)
-			require.NotEmpty(t, page.Cursor)
-			next, err := st.PlanRedisFenceGC(t.Context(), page.Cursor, false)
-			require.NoError(t, err)
-			if len(next.Candidates) != 1 {
-				t.Fatalf("got %d candidates, want one", len(next.Candidates))
-			}
-			require.Equal(t, uint64(2), next.Candidates[0].CommitTS)
-			require.True(t, bytes.Equal(eligible, next.Candidates[0].Key))
-		})
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
+	stageRedisFenceGCForTest(t, st, 1, RedisFenceGCBatch{})
+	prefix := []byte("!redis|txn-wide-hash|")
+	for i := range redisFenceGCScanLimit {
+		key := fmt.Appendf(bytes.Clone(prefix), "a%04d", i)
+		require.NoError(t, st.PutAt(t.Context(), key, []byte("not a fence"), 2, 0))
 	}
+	shared := append(append(bytes.Clone(prefix), 'z'), bytes.Repeat([]byte{0}, 40<<10)...)
+	oversized := append(bytes.Clone(shared), bytes.Repeat([]byte{'a'}, 26<<10)...)
+	eligible := append(bytes.Clone(shared), 'b')
+	require.NoError(t, st.PutAt(t.Context(), oversized, []byte("not a fence"), 2, 0))
+	require.NoError(t, st.PutAt(t.Context(), eligible, []byte(RedisFenceValue), 2, 0))
+	st.SetMinRetainedTS(3)
+	page, err := st.PlanRedisFenceGC(t.Context(), nil, false)
+	require.NoError(t, err)
+	require.NotEmpty(t, page.Cursor)
+	next, err := st.PlanRedisFenceGC(t.Context(), page.Cursor, false)
+	require.NoError(t, err)
+	if len(next.Candidates) != 1 {
+		t.Fatalf("got %d candidates, want one", len(next.Candidates))
+	}
+	require.Equal(t, uint64(2), next.Candidates[0].CommitTS)
+	require.True(t, bytes.Equal(eligible, next.Candidates[0].Key))
 }
 
 func TestRedisFenceGCAdvancesAcrossLargeKeys(t *testing.T) {
@@ -111,7 +103,7 @@ func TestRedisFenceGCAdvancesAcrossLargeKeys(t *testing.T) {
 }
 
 func TestRedisFenceGCLegacyMaximumPreviouslySupportedKey(t *testing.T) {
-	st := openTestMemComparableStore(t, pebbleLegacyKeys)
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	stageRedisFenceGCForTest(t, st, 1, RedisFenceGCBatch{})
 	key := append([]byte("!redis|txn-wide-hash|"), bytes.Repeat([]byte{'a'}, 65528-len("!redis|txn-wide-hash|"))...)
 	require.NoError(t, st.PutAt(t.Context(), key, []byte(RedisFenceValue), 2, 0))
@@ -123,7 +115,7 @@ func TestRedisFenceGCLegacyMaximumPreviouslySupportedKey(t *testing.T) {
 }
 
 func TestRedisFenceGCLegacyLargeCandidatesKeepBatchWithinLimit(t *testing.T) {
-	st := openTestMemComparableStore(t, pebbleLegacyKeys)
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	stageRedisFenceGCForTest(t, st, 1, RedisFenceGCBatch{})
 	prefix := []byte("!redis|txn-wide-hash|")
 	for i := range 3 {
@@ -145,7 +137,7 @@ func TestRedisFenceGCLegacyLargeCandidatesKeepBatchWithinLimit(t *testing.T) {
 }
 
 func TestRedisFenceGCSingletonCandidateUsesWholeBatch(t *testing.T) {
-	st := openTestMemComparableStore(t, pebbleLegacyKeys)
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	stageRedisFenceGCForTest(t, st, 1, RedisFenceGCBatch{})
 	prefix := []byte("!redis|txn-wide-hash|")
 	key := append(bytes.Clone(prefix), bytes.Repeat([]byte{'a'}, MaxRedisFenceGCBatchBytes-len(prefix))...)
@@ -158,7 +150,7 @@ func TestRedisFenceGCSingletonCandidateUsesWholeBatch(t *testing.T) {
 }
 
 func TestRedisFenceGCLargeOlderVersionDoesNotPinSweep(t *testing.T) {
-	st := openTestMemComparableStore(t, pebbleLegacyKeys)
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	progress := stageRedisFenceGCForTest(t, st, 1, RedisFenceGCBatch{})
 	prefix := []byte("!redis|txn-wide-hash|")
 	old := append(bytes.Clone(prefix), bytes.Repeat([]byte{'a'}, MaxRedisFenceGCBatchBytes-len(prefix))...)
@@ -182,7 +174,7 @@ func TestRedisFenceGCLargeOlderVersionDoesNotPinSweep(t *testing.T) {
 }
 
 func TestRedisFenceGCLargeCandidateRewriteDoesNotPinLaterKey(t *testing.T) {
-	st := openTestMemComparableStore(t, pebbleLegacyKeys)
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	progress := stageRedisFenceGCForTest(t, st, 1, RedisFenceGCBatch{})
 	prefix := []byte("!redis|txn-wide-hash|")
 	large := append(bytes.Clone(prefix), bytes.Repeat([]byte{'a'}, MaxRedisFenceGCBatchBytes-len(prefix))...)
@@ -211,7 +203,7 @@ func TestRedisFenceGCLargeCandidateRewriteDoesNotPinLaterKey(t *testing.T) {
 }
 
 func TestRedisFenceGCMultipleLargeRewritesDoNotPinLaterKey(t *testing.T) {
-	st := openTestMemComparableStore(t, pebbleLegacyKeys)
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	progress := stageRedisFenceGCForTest(t, st, 1, RedisFenceGCBatch{})
 	prefix := []byte("!redis|txn-wide-hash|")
 	makeLarge := func(suffix byte) []byte {
@@ -242,7 +234,7 @@ func TestRedisFenceGCMultipleLargeRewritesDoNotPinLaterKey(t *testing.T) {
 }
 
 func TestRedisFenceGCFilteredLargeCandidateDoesNotPinOwnedKey(t *testing.T) {
-	st := openTestMemComparableStore(t, pebbleLegacyKeys)
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	progress := stageRedisFenceGCForTest(t, st, 1, RedisFenceGCBatch{})
 	prefix := []byte("!redis|txn-wide-hash|")
 	makeLarge := func(suffix byte) []byte {
@@ -280,7 +272,7 @@ func TestRedisFenceGCFilteredLargeCandidateDoesNotPinOwnedKey(t *testing.T) {
 }
 
 func TestRedisFenceGCScanTimeBudgetLeavesWorkerTime(t *testing.T) {
-	st := openTestMemComparableStore(t, pebbleLegacyKeys)
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	stageRedisFenceGCForTest(t, st, 1, RedisFenceGCBatch{})
 	prefix := []byte("!redis|txn-wide-hash|")
 	require.NoError(t, st.PutAt(t.Context(), append(bytes.Clone(prefix), 'a'), []byte("not a fence"), 2, 0))
@@ -320,7 +312,7 @@ func TestRedisFenceGCConsumesKeyBeyondScanByteBudget(t *testing.T) {
 }
 
 func TestRedisFenceGCYieldsBeforeWorkerDeadline(t *testing.T) {
-	st := openTestMemComparableStore(t, pebbleLegacyKeys)
+	st := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	stageRedisFenceGCForTest(t, st, 1, RedisFenceGCBatch{})
 	prefix := []byte("!redis|txn-wide-hash|")
 	require.NoError(t, st.PutAt(t.Context(), append(bytes.Clone(prefix), 'a'), []byte("not a fence"), 2, 0))

@@ -12,11 +12,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestKVFSMSnapshotRoundTripsSSTIngestPayload(t *testing.T) {
+func TestKVFSMSnapshotRoundTripsV2Payload(t *testing.T) {
 	t.Parallel()
 	srcStore, err := store3.NewPebbleStore(
 		filepath.Join(t.TempDir(), "src"),
-		store3.WithSSTIngestSnapshots(true),
 	)
 	require.NoError(t, err)
 	defer srcStore.Close()

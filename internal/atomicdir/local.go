@@ -66,13 +66,3 @@ func RemoveAll(path string) error {
 	defer root.Close()
 	return errors.WithStack(root.RemoveAll(filepath.Base(path)))
 }
-
-// Mkdir creates a direct child within its parent.
-func Mkdir(path string, mode os.FileMode) error {
-	root, err := os.OpenRoot(filepath.Dir(path))
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	defer root.Close()
-	return errors.WithStack(root.Mkdir(filepath.Base(path), mode))
-}

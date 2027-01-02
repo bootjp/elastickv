@@ -30,17 +30,23 @@ const (
 )
 
 type baselineWALImage struct {
+	scanContext    context.Context
+	inventory      *inventoryReplay
+	lastCRC        uint32
 	metadataSeen   bool
 	metadata       []byte
 	hardState      *raftpb.HardState
 	entries        map[uint64]*raftpb.Entry
+	entryIndexes   []uint64 // sorted indexes of surviving entries
 	entryDigests   map[uint64]raftbootstrap.Digest
 	entrySequence  hash.Hash
 	segmentPaths   []string
+	segmentEnds    []int64 // Logical ends in segmentPaths order for witnessed images.
 	segmentWitness hash.Hash
 	lastSegment    string
 	lastRecordEnd  int64
 	keepPayloads   bool
+	decodeEntry    func([]byte) (*raftpb.Entry, error)
 	inspectEntry   func(*raftpb.Entry) error
 	recordSink     func(*walpb.Record) error
 	genesisAllowed bool
@@ -66,7 +72,7 @@ func readBaselineWAL(dir string) (*baselineWALImage, error) {
 }
 
 func newBaselineWALImage() *baselineWALImage {
-	return &baselineWALImage{hardState: &raftpb.HardState{}, entries: make(map[uint64]*raftpb.Entry), entryDigests: make(map[uint64]raftbootstrap.Digest), entrySequence: sha256.New()}
+	return &baselineWALImage{scanContext: context.Background(), hardState: &raftpb.HardState{}, entries: make(map[uint64]*raftpb.Entry), entryDigests: make(map[uint64]raftbootstrap.Digest), entrySequence: sha256.New()}
 }
 
 func readBaselineWALPayloads(dir string, keep bool) (*baselineWALImage, error) {
@@ -74,31 +80,42 @@ func readBaselineWALPayloads(dir string, keep bool) (*baselineWALImage, error) {
 }
 
 func readBaselineWALInspected(dir string, keep bool, inspect func(*raftpb.Entry) error) (*baselineWALImage, error) {
-	names, err := baselineWALNames(dir)
-	if err != nil {
-		return nil, err
-	}
 	image := newBaselineWALImage()
 	image.keepPayloads = keep
 	image.inspectEntry = inspect
-	image.genesisAllowed = names[0] == genesisWALSegment
-	var crc uint32
-	for _, name := range names {
-		path := filepath.Join(dir, name)
-		image.segmentPaths = append(image.segmentPaths, path)
-		crc, err = readBaselineSegment(path, image, crc)
-		if err != nil {
-			return nil, errors.Wrapf(err, "read offline WAL %s", name)
-		}
+	if err := readBaselineSegments(dir, image); err != nil {
+		return nil, err
 	}
-	if !image.metadataSeen {
-		return nil, errors.Wrap(ErrOfflineBaseline, "missing WAL metadata record")
-	}
+	var err error
 	image.fileDigest, err = baselineTreeDigest(context.Background(), dir, "")
 	if err != nil {
 		return nil, err
 	}
 	return image, nil
+}
+
+func readBaselineSegments(dir string, image *baselineWALImage) error {
+	names, err := scanWALSegmentNames(dir, image.inventory != nil)
+	if err != nil {
+		return err
+	}
+	image.genesisAllowed = names[0] == genesisWALSegment
+	var crc uint32
+	for _, name := range names {
+		path := filepath.Join(dir, name)
+		image.segmentPaths = append(image.segmentPaths, path)
+		if r := image.inventory; r != nil {
+			r.starts = append(r.starts, inventoryStart{len(r.indexes), len(image.snapshots)})
+		}
+		crc, err = readBaselineSegment(path, image, crc)
+		if err != nil {
+			return errors.Wrapf(err, "read offline WAL %s", name)
+		}
+	}
+	if !image.metadataSeen {
+		return errors.Wrap(ErrOfflineBaseline, "missing WAL metadata record")
+	}
+	return nil
 }
 
 func baselineWALNames(dir string) ([]string, error) {
@@ -117,8 +134,8 @@ func scanWALSegmentNames(dir string, preallocating bool) ([]string, error) {
 	var previous uint64
 	for _, file := range files {
 		name := file.Name()
-		if preallocating && isWALScratchSegment(name) {
-			continue // etcd's scratch segment has not joined the WAL.
+		if preallocating && isRegularWALScratchSegment(file) {
+			continue // etcd's regular scratch file has not joined the WAL.
 		}
 		seq, err := verifyWALSegmentName(dir, name)
 		if err != nil {
@@ -136,8 +153,9 @@ func scanWALSegmentNames(dir string, preallocating bool) ([]string, error) {
 	return names, nil
 }
 
-func isWALScratchSegment(name string) bool {
-	return name == "0.tmp" || name == "1.tmp"
+func isRegularWALScratchSegment(file os.DirEntry) bool {
+	name := file.Name()
+	return file.Type().IsRegular() && (name == "0.tmp" || name == "1.tmp")
 }
 
 func verifyWALSegmentName(dir, name string) (uint64, error) {
@@ -160,7 +178,11 @@ func readObservedBaselineSegment(path string, image *baselineWALImage, priorCRC 
 		return 0, errors.WithStack(err)
 	}
 	defer f.Close()
-	d := wal.NewDecoder(fileutil.NewFileReader(f))
+	reader := fileutil.NewFileReader(f)
+	d := wal.NewDecoder(baselineContextFileReader{
+		FileReader:    reader,
+		contextReader: migrationContextReader{ctx: image.scanContext, r: reader},
+	})
 	first := true
 	for {
 		record := &walpb.Record{}
@@ -183,18 +205,28 @@ func readObservedBaselineSegment(path string, image *baselineWALImage, priorCRC 
 	}
 }
 
+type baselineContextFileReader struct {
+	fileutil.FileReader
+	contextReader migrationContextReader
+}
+
+func (r baselineContextFileReader) Read(p []byte) (int, error) {
+	return r.contextReader.Read(p)
+}
+
 func (w *baselineWALImage) finishSegment(file *os.File, end int64, empty bool) error {
 	if empty {
 		return errors.Wrap(ErrOfflineBaseline, "empty WAL segment")
 	}
-	if err := baselineZeroTail(file, end); err != nil {
+	if err := baselineZeroTail(w.scanContext, file, end); err != nil {
 		return err
 	}
 	if w.segmentWitness == nil {
 		return nil
 	}
+	w.segmentEnds = append(w.segmentEnds, end)
 	w.lastSegment, w.lastRecordEnd = filepath.Base(file.Name()), end
-	return hashSynchronizedWALSegment(w.segmentWitness, file, end)
+	return hashSynchronizedWALSegmentContext(w.scanContext, w.segmentWitness, file, end)
 }
 
 func consumeBaselineSegmentRecord(image *baselineWALImage, d wal.Decoder, record *walpb.Record, first bool, priorCRC uint32) error {
@@ -215,12 +247,20 @@ func consumeBaselineSegmentRecord(image *baselineWALImage, d wal.Decoder, record
 	return nil
 }
 
-func baselineZeroTail(f *os.File, offset int64) error {
+func baselineZeroTail(ctx context.Context, f *os.File, offset int64) error {
 	info, err := f.Stat()
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	r := io.NewSectionReader(f, offset, info.Size()-offset)
+	// Match the native decoder even when resuming at a cached record end.
+	// EOF is valid. Otherwise the first zero frame length must be complete.
+	// Any further zero padding need not be a multiple of the header size.
+	const frameLengthBytes = 8
+	remaining := info.Size() - offset
+	if remaining < 0 || (remaining > 0 && remaining < frameLengthBytes) {
+		return errors.WithStack(io.ErrUnexpectedEOF)
+	}
+	r := migrationContextReader{ctx: ctx, r: io.NewSectionReader(f, offset, remaining)}
 	buffer := make([]byte, baselineCopyBufferBytes)
 	zero := make([]byte, len(buffer))
 	for {
@@ -265,6 +305,9 @@ func (w *baselineWALImage) consumeValue(record *walpb.Record) error {
 			return errors.WithStack(err)
 		}
 		w.observeGenesis(snapshot)
+		if w.inventory != nil {
+			w.inventory.recordSnapshot(snapshot, w.hardState.GetCommit())
+		}
 		w.snapshots = append(w.snapshots, snapshot)
 	default:
 		return errors.Wrap(ErrOfflineBaseline, "unknown WAL record")
@@ -300,15 +343,30 @@ func (w *baselineWALImage) consumeState(data []byte) error {
 	if state.GetTerm() == w.hardState.GetTerm() && w.hardState.GetVote() != 0 && state.GetVote() != w.hardState.GetVote() {
 		return errors.Wrap(ErrOfflineBaseline, "conflicting vote in one term")
 	}
+	if w.inventory != nil {
+		w.inventory.stateSegment = len(w.segmentPaths) - 1
+	}
 	w.hardState = state
 	return nil
 }
 
+func unmarshalBaselineWALEntry(data []byte) (*raftpb.Entry, error) {
+	entry := new(raftpb.Entry)
+	if err := proto.Unmarshal(data, entry); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return entry, nil
+}
+
 func (w *baselineWALImage) consumeEntry(data []byte) error {
 	w.entryCount++
-	entry := &raftpb.Entry{}
-	if err := proto.Unmarshal(data, entry); err != nil {
-		return errors.WithStack(err)
+	decode := w.decodeEntry
+	if decode == nil {
+		decode = unmarshalBaselineWALEntry
+	}
+	entry, err := decode(data)
+	if err != nil {
+		return err
 	}
 	if entry.GetIndex() == 0 || entry.GetTerm() == 0 {
 		return errors.Wrap(ErrOfflineBaseline, "invalid retained entry")
@@ -328,16 +386,20 @@ func (w *baselineWALImage) consumeEntry(data []byte) error {
 		entry.Data = nil
 	}
 	w.entries[entry.GetIndex()] = entry
+	w.entryIndexes = append(w.entryIndexes, entry.GetIndex())
 	return nil
 }
 
 func (w *baselineWALImage) truncateEntriesFrom(firstIndex uint64) {
-	for index := range w.entries {
-		if index >= firstIndex {
-			delete(w.entries, index)
-			delete(w.entryDigests, index)
-		}
+	if len(w.entryIndexes) == 0 || firstIndex > w.entryIndexes[len(w.entryIndexes)-1] {
+		return
 	}
+	start, _ := slices.BinarySearch(w.entryIndexes, firstIndex)
+	for _, index := range w.entryIndexes[start:] {
+		delete(w.entries, index)
+		delete(w.entryDigests, index)
+	}
+	w.entryIndexes = w.entryIndexes[:start]
 }
 
 func (w *baselineWALImage) witnessBaselineEntry(entry *raftpb.Entry, kind byte) {

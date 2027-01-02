@@ -430,13 +430,13 @@ func (lr *LockResolver) resolveExpiredLock(ctx context.Context, g *ShardGroup, u
 
 	switch status {
 	case txnStatusCommitted:
-		return applyTxnResolution(ctx, g, pb.Phase_COMMIT, lock.StartTS, commitTS, lock.PrimaryKey, [][]byte{userKey})
+		return applyTxnResolution(ctx, g, pb.Phase_COMMIT, lock.decisionSlot(), commitTS, [][]byte{userKey})
 	case txnStatusRolledBack:
 		abortTS := abortTSFrom(lock.StartTS, commitTS)
 		if abortTS <= lock.StartTS {
 			return nil // cannot represent abort timestamp, skip
 		}
-		return applyTxnResolution(ctx, g, pb.Phase_ABORT, lock.StartTS, abortTS, lock.PrimaryKey, [][]byte{userKey})
+		return applyTxnResolution(ctx, g, pb.Phase_ABORT, lock.decisionSlot(), abortTS, [][]byte{userKey})
 	case txnStatusPending:
 		// Lock is expired but primary is still pending. The background path
 		// skips abort when the primary shard is not locally ready, so retry
@@ -448,16 +448,19 @@ func (lr *LockResolver) resolveExpiredLock(ctx context.Context, g *ShardGroup, u
 }
 
 func (lr *LockResolver) backgroundPrimaryTxnStatus(ctx context.Context, lock txnLock) (txnStatus, uint64, error) {
-	status, commitTS, done, err := lr.store.primaryTxnRecordedStatus(ctx, lock.PrimaryKey, lock.StartTS)
+	status, commitTS, done, err := lr.store.primaryTxnRecordedStatus(ctx, lock.decisionSlot())
 	if err != nil || done {
 		return status, commitTS, err
 	}
 
-	primaryLock, locked, err := lr.store.primaryTxnLock(ctx, lock.PrimaryKey, lock.StartTS)
+	primaryLock, locked, err := lr.store.primaryTxnLock(ctx, lock.decisionSlot())
 	if err != nil {
 		return txnStatusPending, 0, err
 	}
 	if !locked {
+		if lock.Owner != (txnOwner{}) {
+			return txnStatusPending, 0, nil
+		}
 		return txnStatusRolledBack, 0, nil
 	}
 	if !txnLockExpired(primaryLock) {
@@ -466,16 +469,16 @@ func (lr *LockResolver) backgroundPrimaryTxnStatus(ctx context.Context, lock txn
 	if !lr.primaryGroupReadyForBackgroundAbort(lock.PrimaryKey) {
 		return txnStatusPending, 0, nil
 	}
-	return lr.expiredPrimaryTxnStatus(ctx, lock.PrimaryKey, lock.StartTS)
+	return lr.expiredPrimaryTxnStatus(ctx, lock.decisionSlot())
 }
 
-func (lr *LockResolver) expiredPrimaryTxnStatus(ctx context.Context, primaryKey []byte, startTS uint64) (txnStatus, uint64, error) {
+func (lr *LockResolver) expiredPrimaryTxnStatus(ctx context.Context, slot txnDecisionSlot) (txnStatus, uint64, error) {
 	if lr.operationAdmission == nil {
-		return lr.store.expiredPrimaryTxnStatus(ctx, primaryKey, startTS)
+		return lr.store.expiredPrimaryTxnStatus(ctx, slot)
 	}
 	// The foreground helper deliberately hides failed best-effort aborts.
 	// An admitted attempt must report its original proposal/finish outcome.
-	aborted, err := lr.store.tryAbortExpiredPrimary(ctx, primaryKey, startTS)
+	aborted, err := lr.store.tryAbortExpiredPrimary(ctx, slot)
 	if err != nil {
 		return txnStatusPending, 0, err
 	}

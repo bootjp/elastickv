@@ -12,6 +12,7 @@ import (
 
 type s3BlobGCService struct {
 	mu             sync.Mutex
+	recoveryDone   <-chan struct{}
 	cancel         context.CancelFunc
 	wg             sync.WaitGroup
 	started        bool
@@ -55,6 +56,7 @@ func (s *S3Server) StartBlobGC(ctx context.Context) error {
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	s.blobGC.cancel = cancel
+	s.blobGC.recoveryDone = runCtx.Done()
 	s.blobGC.started = true
 	s.blobGC.workersHealthy = true
 	s.blobGC.generation++
@@ -73,6 +75,20 @@ func (s *S3Server) StartBlobGC(ctx context.Context) error {
 		}
 	})
 	return nil
+}
+
+// Bucket recovery runs in legacy mode too. Blob offload readiness is
+// therefore not a signal that the periodic marker scanner is running.
+func (s *S3Server) bucketRecoveryActive() bool {
+	s.blobGC.mu.Lock()
+	done := s.blobGC.recoveryDone
+	s.blobGC.mu.Unlock()
+	select {
+	case <-done:
+		return false
+	default:
+		return done != nil
+	}
 }
 
 func (s *S3Server) prepareBlobGCWorkers() ([]*s3keys.ChunkBlobSweeper, []*s3keys.ChunkBlobOrphanScanner, error) {
@@ -99,9 +115,9 @@ func (s *S3Server) buildBlobGCWorkers(locals []store.ChunkBlobLocalStore, nowTS 
 	sweepers := make([]*s3keys.ChunkBlobSweeper, 0, len(locals))
 	orphans := make([]*s3keys.ChunkBlobOrphanScanner, 0, len(locals))
 	for _, local := range locals {
-		sweeper, sweepErr := s3keys.NewChunkBlobSweeper(s3keys.ChunkBlobSweeperOptions{
-			Store: s, Local: local, NowTS: nowTS,
-		})
+		opts := s3keys.ChunkBlobSweeperOptions{Store: s, Local: local, NowTS: nowTS}
+		opts.SkipWriterPinExpiry = len(sweepers) != 0
+		sweeper, sweepErr := s3keys.NewChunkBlobSweeper(opts)
 		if sweepErr != nil {
 			return nil, nil, errors.WithStack(sweepErr)
 		}
@@ -172,6 +188,7 @@ func (s *S3Server) stopBlobGC() {
 	s.blobGC.mu.Lock()
 	cancel := s.blobGC.cancel
 	s.blobGC.cancel = nil
+	s.blobGC.recoveryDone = nil
 	s.blobGC.started = false
 	s.blobGC.workersHealthy = false
 	s.blobGC.generation++

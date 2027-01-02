@@ -12,7 +12,7 @@ import (
 
 func TestRaftControlProjectionSnapshotWatermark(t *testing.T) {
 	t.Parallel()
-	for _, format := range []string{"memory", "native-row", "native-sst"} {
+	for _, format := range []string{"memory", "native-row"} {
 		for _, blob := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/blob=%t", format, blob), func(t *testing.T) {
 				source := projectionSnapshotSource(t, format, blob)
@@ -56,7 +56,7 @@ func projectionSnapshotSource(t *testing.T, format string, blob bool) MVCCStore 
 		source = NewMVCCStore()
 		t.Cleanup(func() { require.NoError(t, source.Close()) })
 	} else {
-		source = openSSTSnapshotTestStore(t, t.TempDir(), WithSSTIngestSnapshots(format == "native-sst"))
+		source = openSSTSnapshotTestStore(t, t.TempDir())
 	}
 	api := raftMetadata(t, source)
 	require.NoError(t, raftEntryApplier(t, source).ApplyRaftEntry(t.Context(), 9, func(ctx context.Context) error {
@@ -82,10 +82,8 @@ func projectionSnapshotSource(t *testing.T, format string, blob bool) MVCCStore 
 func assertProjectionSnapshotFormat(t *testing.T, format string, payload []byte) {
 	t.Helper()
 	switch format {
-	case "native-sst":
-		require.True(t, bytes.HasPrefix(payload, pebbleSSTIngestSnapshotMagic[:]), "actual SST required; row fallback cannot pass")
 	case "native-row":
-		require.True(t, bytes.HasPrefix(payload, pebbleSnapshotMagic[:]), "actual native row stream required")
+		require.True(t, bytes.HasPrefix(payload, pebbleSnapshotV2Magic[:]), "actual native row stream required")
 	case "memory":
 		require.True(t, bytes.HasPrefix(payload, mvccSnapshotMagic[:]), "actual memory stream required")
 	default:

@@ -94,12 +94,21 @@ func TestDynamoDB_EnsureLegacyTableMigration_MigratesLegacyGeneration(t *testing
 	writer := newDynamoFixtureWriter(t, st)
 	writer.writeSchema(legacySchema)
 	for _, seq := range []string{"10", "2", "100"} {
-		writer.writeItem(legacySchema, map[string]attributeValue{
+		item := map[string]attributeValue{
 			"pk":     newStringAttributeValue("tenant"),
 			"sk":     newNumberAttributeValue(seq),
 			"status": newStringAttributeValue("open"),
 			"value":  newStringAttributeValue(fmt.Sprintf("v-%s", seq)),
-		})
+		}
+		writer.writeItem(legacySchema, item)
+		if seq == "2" {
+			legacyKey, err := legacySchema.itemKeyFromAttributes(item)
+			require.NoError(t, err)
+			item["sk"] = newNumberAttributeValue("2.0")
+			body, err := encodeStoredDynamoItem(item)
+			require.NoError(t, err)
+			writer.put(legacyKey, body)
+		}
 	}
 
 	ctx := context.Background()
@@ -122,7 +131,17 @@ func TestDynamoDB_EnsureLegacyTableMigration_MigratesLegacyGeneration(t *testing
 	})
 	require.NoError(t, err)
 	require.Len(t, out.items, 1)
-	require.Equal(t, newNumberAttributeValue("2"), out.items[0]["sk"])
+	require.Equal(t, newNumberAttributeValue("2.0"), out.items[0]["sk"])
+	for _, spelling := range []string{"2", "2.0"} {
+		key, err := schema.itemKeyFromAttributes(map[string]attributeValue{
+			"pk": newStringAttributeValue("tenant"), "sk": newNumberAttributeValue(spelling),
+		})
+		require.NoError(t, err)
+		item, found, err := server.readItemAtKeyAt(ctx, key, ^uint64(0))
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, newNumberAttributeValue("2.0"), item["sk"])
+	}
 
 	reverseOut, err := server.queryItems(ctx, queryInput{
 		TableName:              legacySchema.TableName,
@@ -149,6 +168,40 @@ func TestDynamoDB_EnsureLegacyTableMigration_MigratesLegacyGeneration(t *testing
 		}
 		return len(oldItems) == 0 && len(oldGSI) == 0
 	}, time.Second, 10*time.Millisecond)
+}
+
+func TestDynamoDBMigrationBindsSourceToTargetItem(t *testing.T) {
+	t.Parallel()
+	legacy, _, _ := newLegacyMigrationTestServer(t, false, "N")
+	target := &dynamoTableSchema{
+		TableName: legacy.TableName, Generation: 2, KeyEncodingVersion: dynamoOrderedKeyEncodingV2,
+		AttributeDefinitions: legacy.AttributeDefinitions, PrimaryKey: legacy.PrimaryKey,
+	}
+	item := map[string]attributeValue{"pk": newStringAttributeValue("tenant"), "sk": newNumberAttributeValue("2")}
+	sourceKey, err := legacy.itemKeyFromAttributes(item)
+	require.NoError(t, err)
+	item["sk"] = newNumberAttributeValue("2.0")
+	targetKey, err := target.itemKeyFromAttributes(item)
+	require.NoError(t, err)
+	source := &dynamoItemLocation{schema: legacy, key: sourceKey, item: item}
+	req, _, err := buildItemWriteRequestWithSource(target, targetKey, item, source)
+	require.NoError(t, err)
+	require.Len(t, req.Elems, 2)
+	require.Equal(t, sourceKey, req.Elems[1].Key)
+
+	other := map[string]attributeValue{"pk": newStringAttributeValue("tenant"), "sk": newNumberAttributeValue("3")}
+	wrongTarget, err := target.itemKeyFromAttributes(other)
+	require.NoError(t, err)
+	req, _, err = buildItemWriteRequestWithSource(target, wrongTarget, item, source)
+	require.ErrorContains(t, err, "migration locations must refer to the same item")
+	require.Nil(t, req)
+
+	source.key, err = legacy.itemKeyFromAttributes(other)
+	require.NoError(t, err)
+	source.item = other
+	req, _, err = buildItemWriteRequestWithSource(target, targetKey, item, source)
+	require.ErrorContains(t, err, "migration locations must refer to the same item")
+	require.Nil(t, req)
 }
 
 func TestDynamoDB_EnsureLegacyTableMigration_PrefersExistingTargetItems(t *testing.T) {

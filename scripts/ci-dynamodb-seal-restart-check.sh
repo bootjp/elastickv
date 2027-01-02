@@ -1,9 +1,33 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-phase=${1:?usage: ci-dynamodb-seal-restart-check.sh capture|verify}
+phase=${1:?usage: ci-dynamodb-seal-restart-check.sh start|capture|verify}
 mode=${2:-off}
-before=/tmp/elastickv-ci/dynamodb-seal-before.jsonl
+directory=${3:-/tmp/elastickv-ci}
+admin=${4:-/tmp/elastickv-raftadmin-bin}
+prefix="$directory/dynamodb-seal"
+before="$prefix-before.jsonl"
+commits="$prefix-start-indexes.txt"
+snapshots="$prefix-snapshot-indexes.txt"
+
+if [[ $mode != on && $mode != off ]]; then
+  echo "invalid encryption mode" >&2
+  exit 2
+fi
+
+# All three CI members are in one group. Bound indexes to positive decimal
+# values in the local fixture before using Bash integer arithmetic.
+read_index() {
+  local status index
+  # capture calls read_index in a command substitution where errexit may be off.
+  status=$("$admin" "127.0.0.1:5005${1}" status) || return 1
+  index=$(awk -v key="$2:" '$1 == key { print $2 }' <<< "$status") || return 1
+  if [[ ! $index =~ ^[1-9][0-9]{0,17}$ ]]; then
+    echo "missing or invalid $2 for node $1" >&2
+    return 1
+  fi
+  printf '%s\n' "$index"
+}
 
 read_items() {
   local node=$1 response request cursor=null next page
@@ -16,11 +40,14 @@ read_items() {
       -H 'Content-Type: application/x-amz-json-1.0' \
       --data "$request" \
       "http://127.0.0.1:6380${node}/")
-    jq -e '(.Items | type == "array") and
-      ((.LastEvaluatedKey == null) or (.LastEvaluatedKey | type == "object"))' \
+    jq -es 'length == 1 and (.[0] |
+      (.Items | type == "array") and
+      (.LastEvaluatedKey == null or
+        (.LastEvaluatedKey | (keys == ["pk"]) and (.pk | keys == ["S"]) and
+          (.pk.S | type == "string" and test("^[0-9]+$")))))' \
       <<< "$response" >/dev/null
     jq -cS '.Items[]' <<< "$response"
-    next=$(jq -c '.LastEvaluatedKey // null' <<< "$response")
+    next=$(jq -cS '.LastEvaluatedKey // null' <<< "$response")
     if [[ $next == null ]]; then
       break
     fi
@@ -36,14 +63,41 @@ read_items() {
   done | LC_ALL=C sort
 }
 
+scan_members() {
+  local stage=$1 node file
+  for node in 1 2 3; do
+    file="$prefix-$stage-n$node.jsonl"
+    read_items "$node" > "$file"
+    if [[ $stage == before && $node == 1 ]]; then
+      jq -es 'any(.[]; has("val"))' "$file" >/dev/null
+      cp "$file" "$before"
+    elif ! cmp -s "$before" "$file"; then
+      echo "DynamoDB seal scan mismatch $stage restart through node $node" >&2
+      return 1
+    fi
+  done
+}
+
 case $phase in
+  start)
+    for node in 1 2 3; do
+      read_index "$node" commit_index
+    done > "$commits"
+    ;;
   capture)
-    snapshots=/tmp/elastickv-ci/dynamodb-seal-snapshot-indexes.txt
+    # Keep the text indexes in endpoint order. A partial start is invalid.
+    initial=0
+    count=0
+    while IFS= read -r index; do
+      [[ $index =~ ^[1-9][0-9]{0,17}$ ]] || exit 1
+      if (( index > initial )); then initial=$index; fi
+      count=$((count + 1))
+    done < "$commits"
+    [[ $count == 3 ]] || exit 1
     : > "$snapshots"
     for node in 1 2 3; do
-      status=$(/tmp/elastickv-raftadmin-bin "127.0.0.1:5005${node}" status)
-      snapshot=$(awk '$1 == "last_snapshot_index:" { print $2 }' <<< "$status")
-      sidecar="/tmp/elastickv-ci/n${node}/keys.json"
+      snapshot=$(read_index "$node" last_snapshot_index)
+      sidecar="$directory/n${node}/keys.json"
       floor=0
       if [[ $mode == on && ! -f $sidecar ]]; then
         echo "node $node is missing its encrypted sidecar" >&2
@@ -52,30 +106,18 @@ case $phase in
       if [[ -e $sidecar ]]; then
         floor=$(jq -er '.raft_applied_index' "$sidecar")
       fi
-      if [[ ! $snapshot =~ ^[0-9]+$ || ! $floor =~ ^[0-9]+$ ]] || \
-        (( snapshot <= floor )) || [[ $mode == on && $floor == 0 ]]; then
-        echo "node $node has no snapshot beyond its sidecar: snapshot=${snapshot:-missing} sidecar=$floor" >&2
+      if [[ ! $floor =~ ^(0|[1-9][0-9]{0,17})$ ]] || \
+        (( snapshot <= floor || snapshot <= initial )) || [[ $mode == on && $floor == 0 ]]; then
+        echo "node $node snapshot=$snapshot must exceed initial commit=$initial and sidecar=$floor" >&2
         exit 1
       fi
-      echo "node $node snapshot index: $snapshot; sidecar index: $floor" | tee -a "$snapshots"
+      echo "node $node snapshot index: $snapshot; sidecar index: $floor; initial commit: $initial" | tee -a "$snapshots"
     done
-    read_items 1 > "$before"
-    if ! jq -es 'any(.[]; has("val"))' "$before" >/dev/null; then
-      echo "DynamoDB seal workload left no items to verify" >&2
-      exit 1
-    fi
+    scan_members before
     ;;
   verify)
-    for node in 1 2 3; do
-      after="/tmp/elastickv-ci/dynamodb-seal-after-n${node}.jsonl"
-      read_items "$node" > "$after"
-      if ! cmp -s "$before" "$after"; then
-        echo "DynamoDB seal data changed after restart on node $node" >&2
-        diff -u "$before" "$after" || true
-        exit 1
-      fi
-    done
-    echo "DynamoDB seal items survived snapshot restart on all nodes"
+    scan_members after
+    echo "DynamoDB seal scans agree across restart through all three endpoints"
     ;;
   *) echo "invalid phase: $phase" >&2; exit 2 ;;
 esac

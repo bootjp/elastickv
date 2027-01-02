@@ -15,6 +15,7 @@ import (
 )
 
 type removalNotification struct {
+	protocol groupProtocol
 	peer     Peer
 	messages []raftpb.Message
 }
@@ -102,6 +103,7 @@ func recordCommittedRemovals(entry *raftpb.Entry, removed map[uint64]uint64) err
 }
 
 func (e *Engine) startRemovalNotification(notification removalNotification) {
+	notification.protocol = e.protocol
 	ctx := e.dispatchCtx
 	if ctx == nil {
 		ctx = context.Background()
@@ -134,7 +136,7 @@ func dispatchRemovalNotification(ctx context.Context, notification removalNotifi
 	}()
 	client := pb.NewEtcdRaftClient(conn)
 	for _, msg := range notification.messages {
-		raw, err := proto.Marshal(&msg)
+		raw, err := marshalRaftMessage(notification.protocol, &msg)
 		if err != nil {
 			return errors.WithStack(err)
 		}

@@ -75,6 +75,11 @@ func validForwardDecision(phase pb.ForwardFailurePhase, reason pb.ForwardFailure
 	if phase == pb.ForwardFailurePhase_FORWARD_FAILURE_PHASE_ONE_PHASE_APPLY {
 		return validOnePhaseForwardDecision(reason, decision)
 	}
+	if phase == pb.ForwardFailurePhase_FORWARD_FAILURE_PHASE_PREPARE &&
+		((reason == pb.ForwardFailureReason_FORWARD_FAILURE_REASON_FENCE && decision == pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_REJECTED_BEFORE_SUBMISSION) ||
+			(reason == pb.ForwardFailureReason_FORWARD_FAILURE_REASON_CONFLICT && decision == pb.ForwardDecisionClass_FORWARD_DECISION_CLASS_DEFINITIVELY_ABORTED)) {
+		return true
+	}
 	return validMultiPhaseForwardDecision(reason, decision)
 }
 

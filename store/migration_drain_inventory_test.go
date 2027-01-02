@@ -9,9 +9,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newDrainInventoryFixture(t *testing.T, format pebbleKeyFormat, opts ...PebbleStoreOption) (*pebbleStore, MigrationDrainInventory) {
+func newDrainInventoryFixture(t *testing.T) (*pebbleStore, MigrationDrainInventory) {
 	t.Helper()
-	s := openTestMemComparableStore(t, format, opts...)
+	s := openTestMemComparableStore(t, pebbleMemComparableKeys)
 	activation := MVCCActivation{Group: 7, Lineage: [16]byte{1}, Term: 2, ConfigurationIndex: 1, Index: 2, EntryDigest: [32]byte{1}}
 	require.NoError(t, s.ApplyRaftEntry(t.Context(), activation.Index, func(ctx context.Context) error {
 		return s.StageMVCCActivation(ctx, activation)
@@ -62,7 +62,7 @@ func TestRouteScopedMigrationDrainOutcomes(t *testing.T) {
 		}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, inventory := newDrainInventoryFixture(t, pebbleLegacyKeys)
+			s, inventory := newDrainInventoryFixture(t)
 			job := completeDrainJob(7)
 			tc.edit(&job)
 			inventory.Jobs = append(inventory.Jobs, completeDrainJob(1), job)
@@ -73,7 +73,7 @@ func TestRouteScopedMigrationDrainOutcomes(t *testing.T) {
 }
 
 func TestRouteScopedMigrationDrainLocalSource(t *testing.T) {
-	s, inventory := newDrainInventoryFixture(t, pebbleMemComparableKeys)
+	s, inventory := newDrainInventoryFixture(t)
 	session := startOnlineCaptureTest(t, s)
 	_, found, err := s.MigrationPromotionState(t.Context(), session.Identity.JobID)
 	require.NoError(t, err)
@@ -94,7 +94,7 @@ func TestRouteScopedMigrationDrainLocalSource(t *testing.T) {
 }
 
 func TestRouteScopedMigrationDrainOnlineTarget(t *testing.T) {
-	s, inventory := newDrainInventoryFixture(t, pebbleLegacyKeys)
+	s, inventory := newDrainInventoryFixture(t)
 	source := OnlineMigrationSession{
 		Version: OnlineMigrationVersion, Identity: captureTestIdentity(8),
 		StartIndex: 8, LastIndex: 8, ConfigurationIndex: 3, RouteStart: []byte("m"), RouteEnd: []byte("z"),
@@ -112,7 +112,7 @@ func TestRouteScopedMigrationDrainOnlineTarget(t *testing.T) {
 }
 
 func TestRouteScopedMigrationDrainLocalImport(t *testing.T) {
-	s, inventory := newDrainInventoryFixture(t, pebbleLegacyKeys)
+	s, inventory := newDrainInventoryFixture(t)
 	_, err := s.ImportVersionsRaft(t.Context(), ImportVersionsOptions{
 		JobID: 7, AppliedIndex: 10, BracketID: 1, BatchSeq: 1, Cursor: []byte("c1"),
 		Versions: []MVCCVersion{{Key: []byte("stage|k"), CommitTS: 100, Value: []byte("v")}},
@@ -145,19 +145,15 @@ func TestRouteScopedMigrationDrainLocalImport(t *testing.T) {
 
 func TestRouteScopedMigrationDrainSurvivesSnapshot(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		format pebbleKeyFormat
-		sst    bool
+		name string
+		jobs []MigrationDrainJob
 	}{
-		{"native with explicit zero jobs", pebbleLegacyKeys, false},
-		{"sst with a completed job", pebbleLegacyKeys, true},
-		{"memcomparable with a completed job", pebbleMemComparableKeys, false},
+		{"explicit zero jobs", []MigrationDrainJob{}},
+		{"completed job", []MigrationDrainJob{completeDrainJob(7)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			source, inventory := newDrainInventoryFixture(t, tc.format, WithSSTIngestSnapshots(tc.sst))
-			if tc.sst || tc.format == pebbleMemComparableKeys {
-				inventory.Jobs = []MigrationDrainJob{completeDrainJob(7)}
-			}
+			source, inventory := newDrainInventoryFixture(t)
+			inventory.Jobs = tc.jobs
 			require.NoError(t, publishDrainInventory(t, source, inventory))
 			require.NoError(t, checkDrainInventory(t, source, 21))
 			snap, err := source.Snapshot()
@@ -166,8 +162,11 @@ func TestRouteScopedMigrationDrainSurvivesSnapshot(t *testing.T) {
 			_, err = snap.WriteTo(&image)
 			require.NoError(t, err)
 			require.NoError(t, snap.Close())
-			target := openTestMemComparableStore(t, tc.format)
+			target := openTestMemComparableStore(t, pebbleMemComparableKeys)
 			require.NoError(t, target.Restore(bytes.NewReader(image.Bytes())))
+			restored, err := target.ReadMigrationDrainInventory(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, inventory, restored)
 			require.NoError(t, checkDrainInventory(t, target, 21))
 			require.ErrorIs(t, checkDrainInventory(t, target, 20), ErrMigrationDrainEvidenceUnavailable)
 			require.NoError(t, target.SetDurableAppliedIndex(21))
@@ -191,7 +190,7 @@ func TestRouteScopedMigrationDrainRejectsInvalidPublication(t *testing.T) {
 		{"wrong group", func(i *MigrationDrainInventory) { i.Group++ }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, inventory := newDrainInventoryFixture(t, pebbleLegacyKeys)
+			s, inventory := newDrainInventoryFixture(t)
 			inventory.Jobs = []MigrationDrainJob{completeDrainJob(7)}
 			tc.edit(&inventory)
 			require.ErrorIs(t, publishDrainInventory(t, s, inventory), ErrMigrationDrainEvidenceUnavailable)
@@ -203,7 +202,7 @@ func TestRouteScopedMigrationDrainRejectsInvalidPublication(t *testing.T) {
 func TestRouteScopedMigrationDrainMissingOrCorruptInventory(t *testing.T) {
 	for _, tc := range []string{"missing", "bad value", "bad checksum", "unknown version"} {
 		t.Run(tc, func(t *testing.T) {
-			s, inventory := newDrainInventoryFixture(t, pebbleLegacyKeys)
+			s, inventory := newDrainInventoryFixture(t)
 			require.NoError(t, publishDrainInventory(t, s, inventory))
 			key := s.keys.meta([]byte(RaftControlMetadataPrefix + migrationDrainInventoryKey))
 			raw, err := encodeMigrationDrainInventory(inventory)
@@ -226,7 +225,7 @@ func TestRouteScopedMigrationDrainMissingOrCorruptInventory(t *testing.T) {
 }
 
 func TestRouteScopedMigrationDrainScope(t *testing.T) {
-	s, inventory := newDrainInventoryFixture(t, pebbleLegacyKeys)
+	s, inventory := newDrainInventoryFixture(t)
 	require.ErrorIs(t, s.StageMigrationDrainInventory(t.Context(), inventory), ErrRaftControlScopeRequired)
 	require.ErrorIs(t, s.ApplyRaftControlMetadata(t.Context(), func(ctx context.Context) error {
 		return s.StageMigrationDrainInventory(ctx, inventory)
@@ -282,7 +281,7 @@ func TestMigrationDrainPublicationRejectsNoOpData(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, inventory := newDrainInventoryFixture(t, pebbleLegacyKeys)
+			s, inventory := newDrainInventoryFixture(t)
 			for _, order := range []string{"data first", "inventory first"} {
 				t.Run(order, func(t *testing.T) {
 					err := s.ApplyRaftEntry(t.Context(), inventory.Index, func(ctx context.Context) error {
@@ -305,7 +304,7 @@ func TestMigrationDrainPublicationRejectsNoOpData(t *testing.T) {
 }
 
 func TestMigrationDrainPublicationAllowsReads(t *testing.T) {
-	s, inventory := newDrainInventoryFixture(t, pebbleLegacyKeys)
+	s, inventory := newDrainInventoryFixture(t)
 	require.NoError(t, s.ApplyRaftEntry(t.Context(), inventory.Index, func(ctx context.Context) error {
 		_, err := s.GetAt(ctx, []byte("missing"), 100)
 		require.ErrorIs(t, err, ErrKeyNotFound)
@@ -319,7 +318,7 @@ func TestMigrationDrainPublicationAllowsReads(t *testing.T) {
 }
 
 func TestRouteScopedMigrationDrainRetainsOpenPlans(t *testing.T) {
-	s, inventory := newDrainInventoryFixture(t, pebbleLegacyKeys)
+	s, inventory := newDrainInventoryFixture(t)
 	job := completeDrainJob(7)
 	job.Source = MigrationDrainPending
 	inventory.Jobs = []MigrationDrainJob{job}

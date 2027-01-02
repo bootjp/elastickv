@@ -76,7 +76,7 @@ func newFIFOAttemptFixture(t *testing.T, partitions uint32) *fifoAttemptFixture 
 	return &fifoAttemptFixture{fifoProgressFixture: f, coord: coord, scanned: scanned}
 }
 
-func (f *fifoAttemptFixture) scan(t *testing.T, visibility int64) ([]map[string]any, error) {
+func (f *fifoAttemptFixture) scan(t *testing.T, visibility int64) ([]*sqsReceivedMessage, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

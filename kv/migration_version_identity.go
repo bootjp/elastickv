@@ -68,7 +68,7 @@ func (f *kvFSM) persistMigrationVersionIdentity(ctx context.Context) error {
 	if !ok || f.pendingApplyIdx == 0 {
 		return errors.WithStack(store.ErrRaftControlScopeRequired)
 	}
-	metadata, ok := f.store.(store.RaftControlMetadataStore)
+	metadata, ok := f.raftControlMetadata()
 	if !ok {
 		return errors.WithStack(store.ErrNotSupported)
 	}
@@ -178,7 +178,7 @@ func CheckMutableOwnership(ctx context.Context, st store.MVCCStore) error {
 }
 
 func (f *kvFSM) checkCASMembership(ctx context.Context, id raftbootstrap.Identity) error {
-	metadata, ok := f.store.(store.RaftControlMetadataStore)
+	metadata, ok := f.raftControlMetadata()
 	if !ok || f.pendingApplyIdx == 0 {
 		return ErrVersionCASUnavailable
 	}

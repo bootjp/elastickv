@@ -21,6 +21,7 @@ const (
 )
 
 type pipelineConfigurationEnvironment struct {
+	groupID             uint64
 	fsm                 StateMachine
 	dataDir, fsmSnapDir string
 	maxWALFiles         int
@@ -344,7 +345,7 @@ func (e *Engine) finishPipelineConfigurationPlan(plan *pipelineConfigurationPlan
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	plan.skipPersistence = e.currentConfigIndex() >= plan.index || e.stageStartupReplayPeers(plan.configApplyPlan)
+	plan.skipPersistence = e.currentConfigIndex() >= plan.index
 	plan.capture = e.shouldCapturePipelineConfiguration(plan.index, snapshotIndex)
 	if plan.capture {
 		captured, err := e.newPipelineSnapshotPlan(nil)
@@ -367,7 +368,7 @@ func (e *Engine) finishPipelineConfigurationPlan(plan *pipelineConfigurationPlan
 }
 
 func (e *Engine) shouldCapturePipelineConfiguration(index, snapshotIndex uint64) bool {
-	return index >= e.applied && index > snapshotIndex && e.startupReplayCleanup == nil
+	return index >= e.applied && index > snapshotIndex && !e.pendingMVCCProvision()
 }
 
 func (e *Engine) queuePipelineConfigurationDisk(request pipelineConfigurationRequest) error {
@@ -396,8 +397,7 @@ func (e *Engine) queuePipelineConfigurationDisk(request pipelineConfigurationReq
 		}
 		return nil, err
 	}}
-	p.diskIssued++
-	task.diskSequence = p.diskIssued
+	p.issueDiskTask(task)
 	p.diskDeferred = append(p.diskDeferred, task)
 	p.diskOutstanding++
 	return nil

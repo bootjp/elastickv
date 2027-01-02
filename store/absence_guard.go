@@ -27,12 +27,12 @@ func (s *pebbleStore) checkAbsenceGuardsWith(ctx context.Context, r pebble.Reade
 		return errors.WithStack(err)
 	}
 	defer iter.Close()
-	var seekKey, upperBound []byte
+
 	for _, mutation := range mutations {
 		if !mutation.RequireAbsent {
 			continue
 		}
-		_, exists, err := s.latestCommitTSWithIter(ctx, iter, mutation.Key, &seekKey, &upperBound, false, 0)
+		_, exists, err := s.latestCommitTSWithIter(ctx, iter, mutation.Key)
 		if err != nil {
 			return err
 		}

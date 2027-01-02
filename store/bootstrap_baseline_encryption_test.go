@@ -31,7 +31,7 @@ func encryptedBaselineStore(t *testing.T, node, epoch uint16) (*pebbleStore, *Of
 	require.NoError(t, s.PutAt(t.Context(), MigrationConfigurationIndexKey(), binary.BigEndian.AppendUint64(nil, 8), 23, 0))
 	require.NoError(t, s.SetDurableAppliedIndex(100))
 	control := []byte(RaftControlMetadataPrefix + "R/test")
-	body, state, err := s.encryptForKey(control, []byte("replicated control"), 0, false)
+	body, state, err := s.encryptForKey(s.keys.meta(control), []byte("replicated control"), 0, false)
 	require.NoError(t, err)
 	baselineProbeRaw(t, s, control, encodeValue(body, false, 0, state))
 	for _, id := range []uint64{1, 2} {
@@ -49,6 +49,20 @@ func encryptedBaselineProof(t *testing.T, s *pebbleStore, d *OfflineBaselineDeco
 	p, err := ProbeBootstrapBaselineSnapshotWithDecoder(t.Context(), snapshot, d)
 	require.NoError(t, err)
 	return p
+}
+
+func TestEncryptedBaselineRejectsTruncatedWriterRegistryRow(t *testing.T) {
+	t.Parallel()
+	s, decoder := encryptedBaselineStore(t, 1, 3)
+	// A nonlocal registry key is classified after removing its storage tag.
+	row := encryption.EncodeRegistryValue(encryption.RegistryValue{
+		FullNodeID: 2, FirstSeenLocalEpoch: 1, LastSeenLocalEpoch: 1,
+	})
+	baselineProbeRaw(t, s, encryption.RegistryKey(7, 2), row[:len(row)-1])
+	snapshot := s.db.NewSnapshot()
+	t.Cleanup(func() { require.NoError(t, snapshot.Close()) })
+	_, err := ProbeBootstrapBaselineSnapshotWithDecoder(t.Context(), snapshot, decoder)
+	require.ErrorIs(t, err, encryption.ErrRegistryValueMalformed)
 }
 
 func TestEncryptedBaselineLogicalEqualityIncludesAllReplicatedRows(t *testing.T) {
@@ -90,7 +104,7 @@ func TestEncryptedBaselineWrongCipherMissingKeyTamperAndLocks(t *testing.T) {
 				require.NoError(t, err)
 			}
 			if name == "tamper" || name == "rebadged" {
-				key := encodeKey([]byte("expired"), 21)
+				key := pebbleMemComparableKeys.point([]byte("expired"), 21)
 				raw, close, err := s.db.Get(key)
 				require.NoError(t, err)
 				copyRaw := bytes.Clone(raw)
@@ -100,7 +114,7 @@ func TestEncryptedBaselineWrongCipherMissingKeyTamperAndLocks(t *testing.T) {
 				} else {
 					copyRaw[0] = 0
 				}
-				baselineProbeRaw(t, s, key, copyRaw)
+				require.NoError(t, s.db.Set(key, copyRaw, pebble.Sync))
 			}
 			if name == "pending lock" {
 				require.NoError(t, s.PutAt(t.Context(), []byte("!txn|lock|x"), []byte("pending"), 24, 1))
@@ -117,15 +131,15 @@ func TestEncryptedBaselineAuthenticatesRedisIndexCandidates(t *testing.T) {
 	t.Parallel()
 	s, d := encryptedBaselineStore(t, 1, 3)
 	before := encryptedBaselineProof(t, s, d)
-	key := encodeKey(RedisKeyIndexKey([]byte("candidate")), redisIndexCandidateTS)
+	key := pebbleMemComparableKeys.point(RedisKeyIndexKey([]byte("candidate")), redisIndexCandidateTS)
 	body, state, err := s.encryptForKey(key, nil, 0, false)
 	require.NoError(t, err)
 	require.Equal(t, encStateEncrypted, state)
-	baselineProbeRaw(t, s, key, encodeValue(body, false, 0, state))
+	require.NoError(t, s.db.Set(key, encodeValue(body, false, 0, state), pebble.Sync))
 	require.Equal(t, before, encryptedBaselineProof(t, s, d))
 
 	body[len(body)-1] ^= 1
-	baselineProbeRaw(t, s, key, encodeValue(body, false, 0, state))
+	require.NoError(t, s.db.Set(key, encodeValue(body, false, 0, state), pebble.Sync))
 	snapshot := s.db.NewSnapshot()
 	defer snapshot.Close()
 	_, err = ProbeBootstrapBaselineSnapshotWithDecoder(t.Context(), snapshot, d)
@@ -135,12 +149,11 @@ func TestEncryptedBaselineAuthenticatesRedisIndexCandidates(t *testing.T) {
 func TestEncryptedBaselineSnapshotStreamAndExactTransform(t *testing.T) {
 	t.Parallel()
 	s, d := encryptedBaselineStore(t, 1, 3)
-	snapshot := s.db.NewSnapshot()
-	defer snapshot.Close()
-	watermark, err := readPebbleSnapshotLastCommitTS(snapshot)
+	streamSnapshot, err := s.Snapshot()
 	require.NoError(t, err)
+	defer func() { require.NoError(t, streamSnapshot.Close()) }()
 	var stream bytes.Buffer
-	_, err = pebbleLegacyKeys.newSnapshot(snapshot, watermark).WriteTo(&stream)
+	_, err = streamSnapshot.WriteTo(&stream)
 	require.NoError(t, err)
 	proof, err := ProbeBootstrapBaselineStreamWithDecoder(t.Context(), bytes.NewReader(stream.Bytes()), d)
 	require.NoError(t, err)
@@ -151,6 +164,9 @@ func TestEncryptedBaselineSnapshotStreamAndExactTransform(t *testing.T) {
 	}
 	// Copy physical rows, then add exactly the trusted physical plain J value.
 	target := newBaselineProbeStore(t)
+	native, ok := streamSnapshot.(*pebbleSnapshot)
+	require.True(t, ok)
+	snapshot := native.snapshot
 	it, err := snapshot.NewIter(nil)
 	require.NoError(t, err)
 	for it.First(); it.Valid(); it.Next() {

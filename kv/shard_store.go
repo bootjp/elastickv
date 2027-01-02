@@ -16,7 +16,6 @@ import (
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/fskeys"
 	"github.com/bootjp/elastickv/internal/raftengine"
-	"github.com/bootjp/elastickv/internal/s3keys"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/cockroachdb/errors"
@@ -483,12 +482,13 @@ func (s *ShardStore) routeHasVersionAtOrBeforeRemote(ctx context.Context, route 
 	}
 	rpcCtx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
 	defer cancel()
-	resp, err := pb.NewRawKVClient(conn).RawLatestCommitTS(rpcCtx, &pb.RawLatestCommitTSRequest{
+	req := &pb.RawLatestCommitTSRequest{
 		Key:                key,
 		ReadRouteVersion:   readRouteVersion,
 		GroupId:            route.GroupID,
 		VersionVisibleAtTs: ts,
-	})
+	}
+	resp, err := callRawRead(rpcCtx, req, pb.NewRawKVClient(conn).RawLatestCommitTS)
 	if err != nil {
 		return false, false, errors.WithStack(err)
 	}
@@ -567,37 +567,24 @@ func (s *ShardStore) routeMissStopsPointFallback(ctx context.Context, routes []d
 	return s.routeHasLatestVersionVisibleAt(ctx, route, key, ts, readRouteVersion)
 }
 
-const pointReadRouteCandidateCapacity = 2
-
 func (s *ShardStore) pointReadRoutesWithVersion(key []byte) ([]distribution.Route, uint64) {
-	if routes, version, ok := s.s3BucketAuxiliaryPointReadRoutesWithVersion(key); ok {
-		return routes, version
+	primary, fallback := projectPointRead(key)
+	if fallback == nil {
+		return s.singlePointReadRouteWithVersion(primary.Start)
 	}
-	primaryKey := routeKey(key)
-	legacyKey := legacyPointRouteKey(key)
-	if legacyKey == nil || bytes.Equal(legacyKey, primaryKey) {
-		return s.singlePointReadRouteWithVersion(primaryKey)
-	}
-	return s.primaryAndLegacyPointReadRoutesWithVersion(primaryKey, legacyKey)
-}
-
-func (s *ShardStore) s3BucketAuxiliaryPointReadRoutesWithVersion(key []byte) ([]distribution.Route, uint64, bool) {
-	start, end, auxiliary := s3BucketAuxiliaryRouteRange(key)
-	if !auxiliary {
-		return nil, 0, false
-	}
-	catalogRoutes, version := s.engine.GetIntersectingRoutesWithVersion(nil, nil)
-	routes := make([]distribution.Route, 0, pointReadRouteCandidateCapacity)
-	if route, ok := s3BucketAuxiliaryOwnerRouteFromRange(start, end, catalogRoutes); ok {
-		routes = append(routes, route)
-	}
-	normalizedKey := routeKey(key)
-	for _, route := range catalogRoutes {
-		if routeContainsKey(route, normalizedKey) {
-			routes = append(routes, route)
+	resolved, version := s.engine.ResolveRoutesWithVersion(primary, distribution.RouteQuery{Start: fallback, Exact: true})
+	routes := resolved[0]
+	if len(routes) == 0 {
+		if primary.Exact {
+			return nil, version
 		}
+		return resolved[1], version
 	}
-	return appendDistinctRoutesByGroup(nil, routes), version, true
+	routes = routes[:1]
+	if len(resolved[1]) > 0 && resolved[1][0].GroupID != routes[0].GroupID {
+		routes = append(routes, resolved[1][0])
+	}
+	return routes, version
 }
 
 func (s *ShardStore) singlePointReadRouteWithVersion(key []byte) ([]distribution.Route, uint64) {
@@ -606,22 +593,6 @@ func (s *ShardStore) singlePointReadRouteWithVersion(key []byte) ([]distribution
 		return nil, version
 	}
 	return []distribution.Route{primary}, version
-}
-
-func (s *ShardStore) primaryAndLegacyPointReadRoutesWithVersion(primaryKey []byte, legacyKey []byte) ([]distribution.Route, uint64) {
-	resolved, version := s.engine.ResolveRoutesWithVersion(
-		distribution.RouteQuery{Start: primaryKey, Exact: true},
-		distribution.RouteQuery{Start: legacyKey, Exact: true},
-	)
-	if len(resolved[0]) == 0 {
-		return nil, version
-	}
-	primary := resolved[0][0]
-	routes := []distribution.Route{primary}
-	if len(resolved[1]) == 0 || resolved[1][0].GroupID == primary.GroupID {
-		return routes, version
-	}
-	return append(routes, resolved[1][0]), version
 }
 
 func isLinearizableRaftLeader(ctx context.Context, engine raftengine.LeaderView) bool {
@@ -847,34 +818,6 @@ func targetReadinessAppliesToRoute(route distribution.Route, routeStart []byte, 
 	return true
 }
 
-func readinessRouteRange(start []byte, end []byte) ([]byte, []byte) {
-	if routeStart, routeEnd, ok := s3BucketAuxiliaryRouteRange(start); ok && (end == nil || bytes.Equal(end, nextScanCursor(start))) {
-		return routeStart, routeEnd
-	}
-	routeStart := routeKey(start)
-	if end == nil {
-		return routeStart, nil
-	}
-	routeEnd := routeKey(end)
-	if bytes.Compare(routeEnd, routeStart) <= 0 {
-		routeEnd = nextScanCursor(routeStart)
-	}
-	return routeStart, routeEnd
-}
-
-func readinessRouteRangeForScan(start []byte, end []byte) ([]byte, []byte) {
-	if routeStart, routeEnd, ok := s3keys.ManifestScanRouteBounds(start, end); ok {
-		return routeStart, routeEnd
-	}
-	if s3BucketAuxiliaryScanBounds(start, end) {
-		return s3BucketAuxiliaryScanRouteRange(start, end)
-	}
-	if routeStart, routeEnd, ok := fskeys.ChunkScanRouteBounds(start, end); ok {
-		return routeStart, routeEnd
-	}
-	return readinessRouteRange(start, end)
-}
-
 func verifyRouteWriteFloor(route distribution.Route, commitTS uint64) error {
 	if route.MinWriteTSExclusive == 0 || commitTS == 0 || commitTS > route.MinWriteTSExclusive {
 		return nil
@@ -901,7 +844,7 @@ func (s *ShardStore) routeForExplicitGroupKey(groupID uint64, key []byte) (distr
 	if err != nil {
 		return distribution.Route{}, 0, err
 	}
-	if route, ok := s.s3BucketAuxiliaryOwnerRouteForKey(key); ok {
+	if route, ok := resolveIntervalOwner(s.engine, key); ok {
 		resolved, err := explicitGroupOwnerRoute(route, groupID, key, false)
 		return resolved, 0, err
 	}
@@ -925,38 +868,6 @@ func explicitGroupOwnerRoute(route distribution.Route, groupID uint64, key []byt
 			"group_id=%d catalog_group_id=%d key=%q", groupID, route.GroupID, key)
 	}
 	return distribution.Route{GroupID: groupID}, nil
-}
-
-// explicitGroupResolverOwnedKey reports whether key belongs to a keyspace whose
-// owning group is chosen by a resolver rather than by the byte-range catalog --
-// SQS HT-FIFO's (queue, partition) resolver being the one such keyspace today.
-// Only those keys may be served from a group the catalog does not name.
-//
-// Everything else must fail closed on a mismatch. Once a migration's promotion
-// clears StagedVisibilityActive, the source's former range belongs to the
-// target, and a coordinator that has not yet applied that catalog version keeps
-// forwarding the source group. Falling back to the requested group then serves
-// the source's own MVCC -- the value from before the cutover -- for as long as
-// source cleanup takes. The staged-visibility rejection above stops covering
-// that window the moment the flag is cleared, which is exactly when the
-// pre-cutover data is still sitting there.
-// fsChunkAllPrefix is the raw filesystem chunk keyspace prefix, hoisted so the
-// explicit-group gate does not allocate it per read.
-var fsChunkAllPrefix = fskeys.ChunkAllPrefix()
-
-func explicitGroupResolverOwnedKey(key []byte) bool {
-	if fskeys.IsOperationProofKey(key) {
-		return true
-	}
-	if sqsRouteKey(key) != nil {
-		return true
-	}
-	// Filesystem chunks are placed per group by the filesystem's own home-slot
-	// placement, not by the byte-range catalog: ListFilePlacementStats scans the
-	// whole chunk keyspace once per FilesystemGroupIDs entry
-	// (internal/filesystem/placement.go scanPlacementChunks), so most of those
-	// groups are not the catalog owner of the range and never will be.
-	return bytes.HasPrefix(key, fsChunkAllPrefix)
 }
 
 func (s *ShardStore) getAtWithStagedVisibility(ctx context.Context, g *ShardGroup, route distribution.Route, key []byte, ts uint64) ([]byte, error) {
@@ -1207,9 +1118,10 @@ func (s *ShardStore) proxyCommittedVersionAt(ctx context.Context, group *ShardGr
 	}
 	rpcCtx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
 	defer cancel()
-	resp, err := pb.NewRawKVClient(conn).RawLatestCommitTS(rpcCtx, &pb.RawLatestCommitTSRequest{
+	req := &pb.RawLatestCommitTSRequest{
 		Key: key, GroupId: groupID, ReadRouteVersion: routeVersion, ExactVersionAtTs: commitTS,
-	})
+	}
+	resp, err := callRawRead(rpcCtx, req, pb.NewRawKVClient(conn).RawLatestCommitTS)
 	if err != nil {
 		return false, errors.Wrap(err, "probe exact committed version")
 	}
@@ -1640,10 +1552,10 @@ func (s *ShardStore) scanExplicitGroupAtWithReadFence(ctx context.Context, group
 }
 
 func (s *ShardStore) s3BucketAuxiliaryOwnerFilterRoutes(start []byte, end []byte, routes []distribution.Route, dedupeByKey bool) []distribution.Route {
-	if !dedupeByKey {
+	if !dedupeByKey || s == nil || s.engine == nil || !s3BucketAuxiliaryScanBounds(start, end) {
 		return routes
 	}
-	if candidates, _, ok := s.routesForS3BucketAuxiliaryScan(start, end); ok && len(candidates) > 0 {
+	if candidates, _ := s.resolveScanProjection(auxiliaryScanProjection(start, end)); len(candidates) > 0 {
 		return candidates
 	}
 	return routes
@@ -1812,7 +1724,7 @@ func (s *ShardStore) AllowExactScanFallbackAfterPhysicalLimit(ctx context.Contex
 	if g == nil {
 		return false
 	}
-	if _, ok := g.Store.(physicalLimitedStore); !ok {
+	if _, ok := store.AsPhysicalLimitScanner(g.Store); !ok {
 		return false
 	}
 	engine := engineForGroup(g)
@@ -1850,117 +1762,41 @@ func (s *ShardStore) promotedBroadScanRoutes(start, end []byte) ([]distribution.
 	return routes, version
 }
 
-func (s *ShardStore) routesForScanWithVersion(start []byte, end []byte) ([]distribution.Route, bool, uint64) {
+func (s *ShardStore) routesForScanWithVersion(start, end []byte) ([]distribution.Route, bool, uint64) {
 	if routes, version := s.promotedBroadScanRoutes(start, end); routes != nil {
 		return routes, false, version
 	}
-	if routeStart, routeEnd, ok := s3keys.ManifestScanRouteBounds(start, end); ok {
-		routes, version := s.engine.GetIntersectingRoutesWithVersion(routeStart, routeEnd)
-		return routes, false, version
+	plan := projectScan(start, end)
+	if plan.queries == nil {
+		routes, version := s.engine.GetIntersectingRoutesWithVersion(start, end)
+		return routes, len(start) > 0, version
 	}
-	if routeStart, routeEnd, ok := s3keys.MigrationIntentScanRouteBounds(start, end); ok {
-		routes, version := s.engine.GetIntersectingRoutesWithVersion(routeStart, routeEnd)
-		return routes, false, version
-	}
-	if routes, version, ok := s.routesForFilesystemUsageScanWithVersion(start, end); ok {
-		return routes, false, version
-	}
-	if routes, version, ok := s.routesForS3BucketAuxiliaryScan(start, end); ok {
-		return routes, false, version
-	}
-	if routes, version, ok := s.routesForRedisWideColumnScanWithVersion(start, end); ok {
-		return routes, false, version
-	}
-	if routes, version, ok := s.routesForFilesystemChunkScanWithVersion(start, end); ok {
-		return routes, false, version
-	}
-	if selected, ok := s.routesForInternalScanWithVersion(start, end); ok {
-		return selected.routes, false, selected.version
-	}
-	routes, version := s.engine.GetIntersectingRoutesWithVersion(start, end)
-	// If the scan can include internal list keys (which use a fixed prefix),
-	// avoid clamping to shard range bounds because those keys may be ordered
-	// before the shard range start in raw keyspace.
-	if len(start) == 0 {
-		return routes, false, version
-	}
-
-	return routes, true, version
+	routes, version := s.resolveScanProjection(plan)
+	return routes, false, version
 }
 
-type internalScanRouteSelection struct {
-	routes  []distribution.Route
-	version uint64
-}
-
-func (s *ShardStore) routesForInternalScanWithVersion(start []byte, end []byte) (internalScanRouteSelection, bool) {
-	if routeKey := dynamoScanRouteKey(start, end); routeKey != nil {
-		route, version, ok := s.engine.GetRouteWithVersion(routeKey)
-		if !ok {
-			return internalScanRouteSelection{routes: []distribution.Route{}, version: version}, true
+func (s *ShardStore) resolveScanProjection(plan scanProjection) ([]distribution.Route, uint64) {
+	// Preserve the catalog's nil result for direct interval lookups.
+	if plan.merge == directInterval {
+		q := plan.queries[0]
+		return s.engine.GetIntersectingRoutesWithVersion(q.Start, q.End)
+	}
+	resolved, version := s.engine.ResolveRoutesWithVersion(plan.queries...)
+	routes := []distribution.Route{}
+	for i, batch := range resolved {
+		switch {
+		case i > 0 && plan.merge == distinctFallbackGroups:
+			routes = appendDistinctRoutesByGroup(routes, batch)
+		case i == 0 && batch != nil:
+			routes = batch
+		default:
+			routes = append(routes, batch...)
 		}
-		return internalScanRouteSelection{routes: []distribution.Route{route}, version: version}, true
 	}
-	if isLegacyListDeltaScan(start) {
-		return s.legacyListDeltaRoutesWithVersion(start, end), true
+	if plan.merge == distinctPhysicalRoutes {
+		routes = dedupeRepeatedRawScanRoutes(routes, true)
 	}
-	if routeStart, routeEnd, exact, ok := redisWideColumnScanRouteRange(start, end); ok {
-		if !exact {
-			routes, version := s.engine.GetIntersectingRoutesWithVersion(routeStart, routeEnd)
-			return internalScanRouteSelection{routes: routes, version: version}, true
-		}
-		route, version, ok := s.engine.GetRouteWithVersion(routeStart)
-		if !ok {
-			return internalScanRouteSelection{routes: []distribution.Route{}, version: version}, true
-		}
-		return internalScanRouteSelection{routes: []distribution.Route{route}, version: version}, true
-	}
-	// Remaining internal collection scans route by their logical user key.
-	if userKey := internalCollectionScanUserKey(start, end); userKey != nil {
-		route, version, ok := s.engine.GetRouteWithVersion(userKey)
-		if !ok {
-			return internalScanRouteSelection{routes: []distribution.Route{}, version: version}, true
-		}
-		return internalScanRouteSelection{routes: []distribution.Route{route}, version: version}, true
-	}
-	return internalScanRouteSelection{}, false
-}
-
-func internalCollectionScanUserKey(start, end []byte) []byte {
-	if key, exact, ok := listAuxiliaryScanRouteRange(start, end); ok && exact {
-		return key
-	}
-	return scanRouteUserKey(start)
-}
-
-func (s *ShardStore) legacyListDeltaRoutesWithVersion(start, end []byte) internalScanRouteSelection {
-	routes, version := s.engine.GetIntersectingRoutesWithVersion(nil, nil)
-	user, scan := legacyDeltaGenerationScan(start, end)
-	if (scan && user != nil) || !isBroadLegacyListDeltaScan(start) {
-		routes = routesForLegacyListDeltaScan(routes, start, end)
-	}
-	return internalScanRouteSelection{routes: routes, version: version}
-}
-
-func (s *ShardStore) routesForRedisWideColumnScanWithVersion(start []byte, end []byte) ([]distribution.Route, uint64, bool) {
-	routeStart, routeEnd, exact, ok := redisWideColumnScanRouteRange(start, end)
-	if !ok {
-		return nil, 0, false
-	}
-	queries := []distribution.RouteQuery{{Start: routeStart, End: routeEnd, Exact: exact}}
-	legacyStart, legacyEnd, hasLegacy := redisWideColumnLegacyScanRouteRange(start, end)
-	if hasLegacy {
-		queries = append(queries, distribution.RouteQuery{Start: legacyStart, End: legacyEnd})
-	}
-	resolved, version := s.engine.ResolveRoutesWithVersion(queries...)
-	routes := resolved[0]
-	if routes == nil {
-		routes = []distribution.Route{}
-	}
-	if hasLegacy {
-		routes = appendDistinctRoutesByGroup(routes, resolved[1])
-	}
-	return routes, version, true
+	return routes, version
 }
 
 func appendDistinctRoutesByGroup(routes []distribution.Route, candidates []distribution.Route) []distribution.Route {
@@ -1976,46 +1812,6 @@ func appendDistinctRoutesByGroup(routes []distribution.Route, candidates []distr
 		routes = append(routes, route)
 	}
 	return routes
-}
-
-func (s *ShardStore) routesForS3BucketAuxiliaryScan(start []byte, end []byte) ([]distribution.Route, uint64, bool) {
-	if s == nil || s.engine == nil || !s3BucketAuxiliaryScanBounds(start, end) {
-		return nil, 0, false
-	}
-	catalogRoutes, version := s.engine.GetIntersectingRoutesWithVersion(nil, nil)
-	routes := make([]distribution.Route, 0)
-	for _, route := range catalogRoutes {
-		if migrationRouteRangesIntersect(route.Start, route.End, start, end) {
-			routes = append(routes, route)
-		}
-	}
-	routeStart, routeEnd := s3BucketAuxiliaryScanRouteRange(start, end)
-	for _, route := range catalogRoutes {
-		if migrationRouteRangesIntersect(route.Start, route.End, routeStart, routeEnd) {
-			routes = append(routes, route)
-		}
-	}
-	return routes, version, true
-}
-
-func s3BucketAuxiliaryScanBounds(start []byte, end []byte) bool {
-	if !bytes.HasPrefix(start, []byte(s3keys.BucketMetaPrefix)) &&
-		!bytes.HasPrefix(start, []byte(s3keys.BucketGenerationPrefix)) &&
-		!bytes.HasPrefix(start, []byte(s3keys.BucketCleanupPrefix)) {
-		return false
-	}
-	if end == nil {
-		return true
-	}
-	return bytes.Compare(start, end) < 0
-}
-
-func s3BucketAuxiliaryScanRouteRange(start []byte, end []byte) ([]byte, []byte) {
-	if routeStart, routeEnd, ok := s3BucketAuxiliaryRouteRange(start); ok && end != nil && bytes.Compare(end, prefixScanEnd(start)) <= 0 {
-		return routeStart, routeEnd
-	}
-	routeStart := []byte(s3keys.RoutePrefix)
-	return routeStart, prefixScanEnd(routeStart)
 }
 
 type repeatedRawScanRouteKey struct {
@@ -2175,34 +1971,6 @@ func explicitGroupScanRouteBounds(start []byte, end []byte) ([]byte, []byte, boo
 	return routeStart, routeEnd, routeMapped
 }
 
-const legacyListDeltaRouteCandidateCapacity = 2
-
-func routesForLegacyListDeltaScan(catalogRoutes []distribution.Route, start []byte, end []byte) []distribution.Route {
-	logicalUserKey := legacyDeltaGenerationScanKey(start)
-	routes := make([]distribution.Route, 0, legacyListDeltaRouteCandidateCapacity)
-	if logicalUserKey != nil {
-		for _, route := range catalogRoutes {
-			if routeContainsKey(route, logicalUserKey) {
-				routes = append(routes, route)
-				break
-			}
-		}
-	}
-	storedStart := store.ExtractListUserKey(start)
-	if storedStart != nil {
-		var storedEnd []byte
-		if len(end) > 0 {
-			storedEnd = store.ExtractListUserKey(end)
-		}
-		for _, route := range catalogRoutes {
-			if migrationRouteRangesIntersect(route.Start, route.End, storedStart, storedEnd) {
-				routes = append(routes, route)
-			}
-		}
-	}
-	return dedupeRepeatedRawScanRoutes(routes, true)
-}
-
 func isBroadLegacyListDeltaScan(start []byte) bool {
 	prefix := []byte(store.LegacyListMetaDeltaPrefix)
 	if !bytes.HasPrefix(start, prefix) {
@@ -2220,7 +1988,7 @@ func isBroadLegacyListDeltaScan(start []byte) bool {
 // zero GroupID falls back to routing by the raw "!lst|meta|d|..." key rather
 // than the logical list key, so after a split the delete lands on the wrong
 // shard and the stale delta survives. Route *selection* still distinguishes the
-// two shapes -- see routesForInternalScanWithVersion, where an exact scan is
+// two shapes -- see projectLegacyDeltaScan, where an exact scan is
 // deliberately narrowed to the logical key's routes.
 func isLegacyListDeltaScan(start []byte) bool {
 	return bytes.HasPrefix(start, []byte(store.LegacyListMetaDeltaPrefix))
@@ -2359,86 +2127,6 @@ func (s *ShardStore) scanRouteAtWithMigrationOwnerFilters(ctx context.Context, p
 	}
 	opts.dedupeByKey = plan.dedupeByKey
 	return s.scanRouteAtDirectionWithS3AuxiliaryOwnerFilter(ctx, plan.routes, route, !opts.clampToRoutes, opts)
-}
-
-func (s *ShardStore) routesForFilesystemUsageScanWithVersion(start []byte, end []byte) ([]distribution.Route, uint64, bool) {
-	if !filesystemUsageScanOverlap(start, end) {
-		return nil, 0, false
-	}
-	// Keep every captured range so backup materialization remains pinned to the
-	// catalog snapshot. Unclamped scan dispatch de-duplicates these by group.
-	routes, version := s.engine.GetIntersectingRoutesWithVersion(nil, nil)
-	return routes, version, true
-}
-
-func (s *ShardStore) routesForFilesystemChunkScanWithVersion(start []byte, end []byte) ([]distribution.Route, uint64, bool) {
-	allRoutes, version := s.engine.GetIntersectingRoutesWithVersion(nil, nil)
-	if routeStart, routeEnd, ok := fskeys.ChunkScanRouteBounds(start, end); ok {
-		return intersectingRoutes(allRoutes, routeStart, routeEnd), version, true
-	}
-	chunkStart, chunkEnd, ok := filesystemChunkScanOverlap(start, end)
-	if !ok {
-		return nil, version, false
-	}
-	routeStart, routeEnd, ok := fskeys.ChunkScanRouteBounds(chunkStart, chunkEnd)
-	if !ok {
-		return nil, version, false
-	}
-	// Raw scans can continue from the chunk keyspace into later filesystem
-	// families, so include both raw and virtual chunk route groups rather than
-	// narrowing the scan to chunks only.
-	routes := intersectingRoutes(allRoutes, start, end)
-	routes = append(routes, intersectingRoutes(allRoutes, routeStart, routeEnd)...)
-	return routes, version, true
-}
-
-func intersectingRoutes(routes []distribution.Route, start []byte, end []byte) []distribution.Route {
-	result := make([]distribution.Route, 0, len(routes))
-	for _, route := range routes {
-		if route.End != nil && bytes.Compare(route.End, start) <= 0 {
-			continue
-		}
-		if end != nil && bytes.Compare(route.Start, end) >= 0 {
-			continue
-		}
-		result = append(result, route)
-	}
-	return result
-}
-
-func filesystemUsageScanOverlap(start []byte, end []byte) bool {
-	usageStart := fskeys.UsageRouteAllPrefix()
-	usageEnd := prefixScanEnd(usageStart)
-	if len(end) > 0 && bytes.Compare(end, usageStart) <= 0 {
-		return false
-	}
-	if len(start) > 0 && bytes.Compare(start, usageEnd) >= 0 {
-		return false
-	}
-	return true
-}
-
-func filesystemChunkScanOverlap(start []byte, end []byte) ([]byte, []byte, bool) {
-	chunkStart := fskeys.ChunkAllPrefix()
-	chunkEnd := prefixScanEnd(chunkStart)
-	if len(end) > 0 && bytes.Compare(end, chunkStart) <= 0 {
-		return nil, nil, false
-	}
-	if len(start) > 0 && bytes.Compare(start, chunkEnd) >= 0 {
-		return nil, nil, false
-	}
-	overlapStart := chunkStart
-	if len(start) > 0 && bytes.Compare(start, chunkStart) > 0 {
-		overlapStart = start
-	}
-	overlapEnd := chunkEnd
-	if len(end) > 0 && bytes.Compare(end, chunkEnd) < 0 {
-		overlapEnd = end
-	}
-	if bytes.Compare(overlapStart, overlapEnd) >= 0 {
-		return nil, nil, false
-	}
-	return overlapStart, overlapEnd, true
 }
 
 func (s *ShardStore) scanKeyRoutesAtWithReadFence(ctx context.Context, routes []distribution.Route, opts scanOptions) ([][]byte, error) {
@@ -3278,12 +2966,13 @@ func (s *ShardStore) routeHasVersionsAtOrBeforeRemote(
 	}
 	rpcCtx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
 	defer cancel()
-	resp, err := cli.RawLatestCommitTS(rpcCtx, &pb.RawLatestCommitTSRequest{
+	req := &pb.RawLatestCommitTSRequest{
 		KeyBatch:           pb.EncodeRawLatestCommitTSKeyBatch(keys),
 		ReadRouteVersion:   readRouteVersion,
 		GroupId:            route.GroupID,
 		VersionVisibleAtTs: ts,
-	})
+	}
+	resp, err := callRawRead(rpcCtx, req, cli.RawLatestCommitTS)
 	if err != nil {
 		return nil, false, errors.WithStack(err)
 	}
@@ -3960,11 +3649,6 @@ func (s *ShardStore) scanRouteAtForwardProxyPage(
 	}, nil
 }
 
-type physicalLimitedStore interface {
-	ScanAtPhysicalLimit(ctx context.Context, start []byte, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*store.KVPair, bool, error)
-	ReverseScanAtPhysicalLimit(ctx context.Context, start []byte, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*store.KVPair, bool, error)
-}
-
 func (s *ShardStore) scanRouteAtDirectionPhysicalLimit(
 	ctx context.Context,
 	route distribution.Route,
@@ -4059,7 +3743,7 @@ func scanLocalPhysicalLimit(
 	ts uint64,
 	reverse bool,
 ) ([]*store.KVPair, bool, error) {
-	scanner, ok := st.(physicalLimitedStore)
+	scanner, ok := store.AsPhysicalLimitScanner(st)
 	if !ok {
 		if reverse {
 			kvs, err := st.ReverseScanAt(ctx, start, end, visibleLimit, ts)
@@ -4073,7 +3757,7 @@ func scanLocalPhysicalLimit(
 
 func scanPhysicalLimitLocal(
 	ctx context.Context,
-	scanner physicalLimitedStore,
+	scanner store.PhysicalLimitScanner,
 	start []byte,
 	end []byte,
 	visibleLimit int,
@@ -5300,11 +4984,12 @@ func (s *ShardStore) proxyLatestCommitTS(ctx context.Context, g *ShardGroup, key
 	ctx, cancel := context.WithTimeout(ctx, proxyForwardTimeout)
 	defer cancel()
 	cli := pb.NewRawKVClient(conn)
-	resp, err := cli.RawLatestCommitTS(ctx, &pb.RawLatestCommitTSRequest{
+	req := &pb.RawLatestCommitTSRequest{
 		Key:              key,
 		GroupId:          groupID,
 		ReadRouteVersion: readRouteVersion,
-	})
+	}
+	resp, err := callRawRead(ctx, req, cli.RawLatestCommitTS)
 	if err != nil {
 		return 0, false, errors.WithStack(err)
 	}
@@ -5349,7 +5034,7 @@ func (s *ShardStore) resolveTxnLockForKey(ctx context.Context, g *ShardGroup, ke
 	}
 	switch status {
 	case txnStatusCommitted:
-		return applyTxnResolution(ctx, g, pb.Phase_COMMIT, lock.StartTS, commitTS, lock.PrimaryKey, [][]byte{key})
+		return applyTxnResolution(ctx, g, pb.Phase_COMMIT, lock.decisionSlot(), commitTS, [][]byte{key})
 	case txnStatusRolledBack:
 		abortTS := abortTSFrom(lock.StartTS, commitTS)
 		if abortTS <= lock.StartTS {
@@ -5358,7 +5043,7 @@ func (s *ShardStore) resolveTxnLockForKey(ctx context.Context, g *ShardGroup, ke
 			// Prevents violating the FSM invariant resolveTS > startTS (fsm.go:258).
 			return NewTxnLockedErrorWithDetail(key, "timestamp overflow")
 		}
-		return applyTxnResolution(ctx, g, pb.Phase_ABORT, lock.StartTS, abortTS, lock.PrimaryKey, [][]byte{key})
+		return applyTxnResolution(ctx, g, pb.Phase_ABORT, lock.decisionSlot(), abortTS, [][]byte{key})
 	case txnStatusPending:
 		return NewTxnLockedError(key)
 	default:
@@ -5373,6 +5058,7 @@ type scanItem struct {
 }
 
 type lockTxnKey struct {
+	owner   txnOwner
 	startTS uint64
 	primary string
 }
@@ -5383,12 +5069,11 @@ type lockTxnStatus struct {
 }
 
 type lockResolutionBatch struct {
-	phase      pb.Phase
-	startTS    uint64
-	resolveTS  uint64
-	primaryKey []byte
-	keys       [][]byte
-	seen       map[string]struct{}
+	phase     pb.Phase
+	slot      txnDecisionSlot
+	resolveTS uint64
+	keys      [][]byte
+	seen      map[string]struct{}
 }
 
 type scanLockPlan struct {
@@ -5489,7 +5174,7 @@ func (s *ShardStore) planLockedUserKey(ctx context.Context, plan *scanLockPlan, 
 		return errors.Wrapf(ErrTxnInvalidMeta, "missing txn primary key for key %s", string(userKey))
 	}
 
-	txnKey := lockTxnKey{startTS: lock.StartTS, primary: string(lock.PrimaryKey)}
+	txnKey := lock.cacheKey()
 	state, err := s.cachedLockTxnStatus(ctx, plan, lock, txnKey)
 	if err != nil {
 		return err
@@ -5537,12 +5222,11 @@ func appendScanLockResolutionBatch(plan *scanLockPlan, txnKey lockTxnKey, phase 
 	batch, exists := plan.resolutionBatches[txnKey]
 	if !exists {
 		batch = &lockResolutionBatch{
-			phase:      phase,
-			startTS:    lock.StartTS,
-			resolveTS:  resolveTS,
-			primaryKey: lock.PrimaryKey,
-			keys:       make([][]byte, 0, 1),
-			seen:       map[string]struct{}{},
+			phase:     phase,
+			slot:      lock.decisionSlot(),
+			resolveTS: resolveTS,
+			keys:      make([][]byte, 0, 1),
+			seen:      map[string]struct{}{},
 		}
 		plan.resolutionBatches[txnKey] = batch
 		plan.batchOrder = append(plan.batchOrder, txnKey)
@@ -5720,7 +5404,7 @@ func prefixScanEnd(prefix []byte) []byte {
 func applyScanLockResolutions(ctx context.Context, g *ShardGroup, plan *scanLockPlan) error {
 	for _, txnKey := range plan.batchOrder {
 		batch := plan.resolutionBatches[txnKey]
-		if err := applyTxnResolution(ctx, g, batch.phase, batch.startTS, batch.resolveTS, batch.primaryKey, batch.keys); err != nil {
+		if err := applyTxnResolution(ctx, g, batch.phase, batch.slot, batch.resolveTS, batch.keys); err != nil {
 			return err
 		}
 	}
@@ -5794,56 +5478,45 @@ const (
 )
 
 func (s *ShardStore) primaryTxnStatus(ctx context.Context, secondaryLock txnLock) (txnStatus, uint64, error) {
-	primaryKey, startTS := secondaryLock.PrimaryKey, secondaryLock.StartTS
-	status, commitTS, done, err := s.primaryTxnRecordedStatus(ctx, primaryKey, startTS)
+	slot := secondaryLock.decisionSlot()
+	status, commitTS, done, err := s.primaryTxnRecordedStatus(ctx, slot)
 	if err != nil || done {
 		return status, commitTS, err
 	}
 
-	lock, locked, err := s.primaryTxnLock(ctx, primaryKey, startTS)
+	lock, locked, err := s.primaryTxnLock(ctx, slot)
 	if err != nil {
 		return txnStatusPending, 0, err
 	}
 	if !locked {
-		// Secondaries are prepared before the primary. Its absent lock is not
+		if slot.owner != (txnOwner{}) {
+			return txnStatusPending, 0, nil
+		}
+		// Legacy secondaries are prepared before the primary. Its absent lock is not
 		// an abort decision while this secondary's lease is still live.
 		if !txnLockExpired(secondaryLock) {
 			return txnStatusPending, 0, nil
 		}
-		return s.expiredPrimaryTxnStatus(ctx, primaryKey, startTS)
+		return s.expiredPrimaryTxnStatus(ctx, slot)
 	}
 	if !txnLockExpired(lock) {
 		return txnStatusPending, 0, nil
 	}
-	return s.expiredPrimaryTxnStatus(ctx, primaryKey, startTS)
+	return s.expiredPrimaryTxnStatus(ctx, slot)
 }
 
-func (s *ShardStore) primaryTxnRecordedStatus(ctx context.Context, primaryKey []byte, startTS uint64) (txnStatus, uint64, bool, error) {
-	commitTS, committed, err := s.txnCommitTS(ctx, primaryKey, startTS)
-	if err != nil {
-		return txnStatusPending, 0, false, err
-	}
-	if committed {
-		return txnStatusCommitted, commitTS, true, nil
-	}
-
-	rolledBack, err := s.hasTxnRollback(ctx, primaryKey, startTS)
-	if err != nil {
-		return txnStatusPending, 0, false, err
-	}
-	if rolledBack {
-		return txnStatusRolledBack, 0, true, nil
-	}
-	return txnStatusPending, 0, false, nil
+func (s *ShardStore) primaryTxnRecordedStatus(ctx context.Context, slot txnDecisionSlot) (txnStatus, uint64, bool, error) {
+	status, commitTS, err := slot.recordedStatus(ctx, ^uint64(0), s.GetAt)
+	return status, commitTS, status != txnStatusPending, err
 }
 
-func (s *ShardStore) primaryTxnLock(ctx context.Context, primaryKey []byte, startTS uint64) (txnLock, bool, error) {
-	lock, ok, err := s.loadTxnLock(ctx, primaryKey)
-	if err != nil {
+func (s *ShardStore) primaryTxnLock(ctx context.Context, slot txnDecisionSlot) (txnLock, bool, error) {
+	lock, ok, err := s.loadTxnLock(ctx, slot.primary)
+	if err != nil || !ok || lock.StartTS != slot.start {
 		return txnLock{}, false, err
 	}
-	if !ok || lock.StartTS != startTS {
-		return txnLock{}, false, nil
+	if lock.Owner != slot.owner || (slot.owner != (txnOwner{}) && (!lock.IsPrimaryKey || !slot.matches(lock))) {
+		return txnLock{}, false, errors.WithStack(ErrTxnInvalidMeta)
 	}
 	return lock, true, nil
 }
@@ -5852,52 +5525,20 @@ func txnLockExpired(lock txnLock) bool {
 	return lock.TTLExpireAt != 0 && hlcWallNow() > lock.TTLExpireAt
 }
 
-func (s *ShardStore) expiredPrimaryTxnStatus(ctx context.Context, primaryKey []byte, startTS uint64) (txnStatus, uint64, error) {
-	aborted, err := s.tryAbortExpiredPrimary(ctx, primaryKey, startTS)
+func (s *ShardStore) expiredPrimaryTxnStatus(ctx context.Context, slot txnDecisionSlot) (txnStatus, uint64, error) {
+	aborted, err := s.tryAbortExpiredPrimary(ctx, slot)
 	if err != nil {
-		return s.statusAfterAbortFailure(ctx, primaryKey, startTS)
+		// The primary may have committed or rolled back before our ABORT.
+		// Keep reads pending when its decision cannot be confirmed.
+		if status, ts, done, readErr := s.primaryTxnRecordedStatus(ctx, slot); readErr == nil && done {
+			return status, ts, nil
+		}
+		return txnStatusPending, 0, nil
 	}
 	if aborted {
 		return txnStatusRolledBack, 0, nil
 	}
 	return txnStatusPending, 0, nil
-}
-
-func (s *ShardStore) statusAfterAbortFailure(ctx context.Context, primaryKey []byte, startTS uint64) (txnStatus, uint64, error) {
-	if commitTS, committed, err := s.txnCommitTS(ctx, primaryKey, startTS); err == nil && committed {
-		return txnStatusCommitted, commitTS, nil
-	}
-	if rolledBack, err := s.hasTxnRollback(ctx, primaryKey, startTS); err == nil && rolledBack {
-		return txnStatusRolledBack, 0, nil
-	}
-	// Keep reads conservative when timeout cleanup cannot be confirmed.
-	return txnStatusPending, 0, nil
-}
-
-func (s *ShardStore) txnCommitTS(ctx context.Context, primaryKey []byte, startTS uint64) (uint64, bool, error) {
-	b, err := s.GetAt(ctx, txnCommitKey(primaryKey, startTS), ^uint64(0))
-	if err != nil {
-		if errors.Is(err, store.ErrKeyNotFound) {
-			return 0, false, nil
-		}
-		return 0, false, err
-	}
-	cts, derr := decodeTxnCommitRecord(b)
-	if derr != nil {
-		return 0, false, errors.WithStack(derr)
-	}
-	return cts, true, nil
-}
-
-func (s *ShardStore) hasTxnRollback(ctx context.Context, primaryKey []byte, startTS uint64) (bool, error) {
-	_, err := s.GetAt(ctx, txnRollbackKey(primaryKey, startTS), ^uint64(0))
-	if err != nil {
-		if errors.Is(err, store.ErrKeyNotFound) {
-			return false, nil
-		}
-		return false, err
-	}
-	return true, nil
 }
 
 func (s *ShardStore) loadTxnLock(ctx context.Context, primaryKey []byte) (txnLock, bool, error) {
@@ -5915,7 +5556,8 @@ func (s *ShardStore) loadTxnLock(ctx context.Context, primaryKey []byte) (txnLoc
 	return lock, true, nil
 }
 
-func (s *ShardStore) tryAbortExpiredPrimary(ctx context.Context, primaryKey []byte, startTS uint64) (bool, error) {
+func (s *ShardStore) tryAbortExpiredPrimary(ctx context.Context, slot txnDecisionSlot) (bool, error) {
+	primaryKey, startTS := slot.primary, slot.start
 	pg, ok, err := s.groupForTxnPrimary(primaryKey)
 	if err != nil {
 		return false, err
@@ -5933,13 +5575,14 @@ func (s *ShardStore) tryAbortExpiredPrimary(ctx context.Context, primaryKey []by
 		// Prevents violating the FSM invariant resolveTS > startTS (fsm.go:258).
 		return false, nil
 	}
-	if err := applyTxnResolution(ctx, pg, pb.Phase_ABORT, startTS, abortTS, primaryKey, [][]byte{primaryKey}); err != nil {
+	if err := applyTxnResolution(ctx, pg, pb.Phase_ABORT, slot, abortTS, [][]byte{primaryKey}); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-func applyTxnResolution(ctx context.Context, g *ShardGroup, phase pb.Phase, startTS, commitTS uint64, primaryKey []byte, keys [][]byte) error {
+func applyTxnResolution(ctx context.Context, g *ShardGroup, phase pb.Phase, slot txnDecisionSlot, commitTS uint64, keys [][]byte) error {
+	primaryKey, startTS := slot.primary, slot.start
 	if g == nil || g.Txn == nil {
 		return errors.WithStack(store.ErrNotSupported)
 	}
@@ -5948,7 +5591,7 @@ func applyTxnResolution(ctx context.Context, g *ShardGroup, phase pb.Phase, star
 		return err
 	}
 	if found {
-		if g.twoGroupTerminalResolver == nil {
+		if slot.owner != (txnOwner{}) || g.twoGroupTerminalResolver == nil {
 			return errors.WithStack(ErrTwoGroupAdmission)
 		}
 		return g.twoGroupTerminalResolver(ctx, manifest, phase)
@@ -5956,15 +5599,15 @@ func applyTxnResolution(ctx context.Context, g *ShardGroup, phase pb.Phase, star
 	meta := &pb.Mutation{
 		Op:    pb.Op_PUT,
 		Key:   []byte(txnMetaPrefix),
-		Value: EncodeTxnMeta(TxnMeta{PrimaryKey: primaryKey, CommitTS: commitTS}),
+		Value: EncodeTxnMeta(TxnMeta{PrimaryKey: primaryKey, CommitTS: commitTS, Owner: slot.owner}),
 	}
 	muts := make([]*pb.Mutation, 0, len(keys)+1)
 	muts = append(muts, meta)
 	for _, k := range keys {
 		muts = append(muts, &pb.Mutation{Op: pb.Op_PUT, Key: k})
 	}
-	_, err = g.Txn.Commit(ctx, []*pb.Request{{IsTxn: true, Phase: phase, Ts: startTS, Mutations: muts}})
-	return errors.WithStack(err)
+	_, err = submitTxnPhase(ctx, g.Txn, &pb.Request{IsTxn: true, Phase: phase, Ts: startTS, Mutations: muts})
+	return err
 }
 
 func cleanupTSWithNow(startTS, now uint64) uint64 {
@@ -6104,47 +5747,12 @@ func routeWriteTimestampFloorError(route distribution.Route, key []byte, commitT
 }
 
 func (s *ShardStore) routesForPrefixWrite(prefix []byte) []distribution.Route {
-	if routes, ok := s.routesForRedisWideColumnPrefixWrite(prefix); ok {
+	q := projectPrefixWrite(prefix)
+	if q.Exact {
+		routes, _ := s.singlePointReadRouteWithVersion(q.Start)
 		return routes
 	}
-	if routes, ok := s.routesForRedisInternalPrefixWrite(prefix); ok {
-		return routes
-	}
-	if routes, ok := s.routesForRedisListPrefixWrite(prefix); ok {
-		return routes
-	}
-	if routes, ok := s.routesForDynamoPrefixWrite(prefix); ok {
-		return routes
-	}
-	if routes, ok := s.routesForS3PrefixWrite(prefix); ok {
-		return routes
-	}
-	return s.engine.GetIntersectingRoutes(prefix, prefixScanEnd(prefix))
-}
-
-func (s *ShardStore) routesForS3PrefixWrite(prefix []byte) ([]distribution.Route, bool) {
-	routeStart, ok := s3keys.BucketScopedRoutePrefix(prefix)
-	if !ok {
-		return nil, false
-	}
-	return s.engine.GetIntersectingRoutes(routeStart, prefixScanEnd(routeStart)), true
-}
-
-func (s *ShardStore) routesForDynamoPrefixWrite(prefix []byte) ([]distribution.Route, bool) {
-	for _, family := range dynamoTablePrefixWriteFamilies {
-		if bytes.HasPrefix(family, prefix) {
-			return s.engine.GetIntersectingRoutes(nil, nil), true
-		}
-		if !bytes.HasPrefix(prefix, family) {
-			continue
-		}
-		route := dynamoRouteKey(prefix)
-		if route == nil {
-			return s.engine.GetIntersectingRoutes(nil, nil), true
-		}
-		return s.routesForLogicalPrefixWriteRange(route, nil, true), true
-	}
-	return nil, false
+	return s.engine.GetIntersectingRoutes(q.Start, q.End)
 }
 
 func routesForPrefixWriteForEngine(engine *distribution.Engine, prefix []byte) []distribution.Route {
@@ -6152,64 +5760,6 @@ func routesForPrefixWriteForEngine(engine *distribution.Engine, prefix []byte) [
 		return nil
 	}
 	return (&ShardStore{engine: engine}).routesForPrefixWrite(prefix)
-}
-
-func (s *ShardStore) routesForRedisWideColumnPrefixWrite(prefix []byte) ([]distribution.Route, bool) {
-	routeStart, routeEnd, exact, ok := redisWideColumnScanRouteRange(prefix, prefixScanEnd(prefix))
-	if !ok {
-		return nil, false
-	}
-	return s.routesForLogicalPrefixWriteRange(routeStart, routeEnd, exact), true
-}
-
-func (s *ShardStore) routesForRedisInternalPrefixWrite(prefix []byte) ([]distribution.Route, bool) {
-	if !bytes.HasPrefix(prefix, redisInternalRoutePrefixBytes) && !bytes.HasPrefix(redisInternalRoutePrefixBytes, prefix) {
-		return nil, false
-	}
-	if !bytes.HasPrefix(prefix, redisInternalRoutePrefixBytes) {
-		return s.engine.GetIntersectingRoutes(nil, nil), true
-	}
-	rest := prefix[len(redisInternalRoutePrefix):]
-	sep := bytes.IndexByte(rest, '|')
-	if sep < 0 || sep+1 >= len(rest) {
-		return s.engine.GetIntersectingRoutes(nil, nil), true
-	}
-	routeStart := rest[sep+1:]
-	return s.engine.GetIntersectingRoutes(routeStart, prefixScanEnd(routeStart)), true
-}
-
-func (s *ShardStore) routesForRedisListPrefixWrite(prefix []byte) ([]distribution.Route, bool) {
-	if routeStart, exact, ok := listAuxiliaryScanRouteRange(prefix, prefixScanEnd(prefix)); ok {
-		return s.routesForLogicalPrefixWriteRange(routeStart, nil, exact), true
-	}
-	for _, family := range [][]byte{[]byte(store.ListMetaPrefix), []byte(store.ListItemPrefix)} {
-		if bytes.HasPrefix(family, prefix) {
-			return s.engine.GetIntersectingRoutes(nil, nil), true
-		}
-		if !bytes.HasPrefix(prefix, family) {
-			continue
-		}
-		if bytes.Equal(family, []byte(store.ListItemPrefix)) {
-			return s.engine.GetIntersectingRoutes(nil, nil), true
-		}
-		routeStart := prefix[len(family):]
-		if len(routeStart) == 0 {
-			return s.engine.GetIntersectingRoutes(nil, nil), true
-		}
-		return s.engine.GetIntersectingRoutes(routeStart, prefixScanEnd(routeStart)), true
-	}
-	return nil, false
-}
-
-func (s *ShardStore) routesForLogicalPrefixWriteRange(routeStart []byte, routeEnd []byte, exact bool) []distribution.Route {
-	if exact {
-		route, ok := s.engine.GetRoute(routeStart)
-		if !ok {
-			return nil
-		}
-		return []distribution.Route{route}
-	}
-	return s.engine.GetIntersectingRoutes(routeStart, routeEnd)
 }
 
 func (s *ShardStore) ensureMutationWriteTimestampFloors(mutations []*store.KVPairMutation, commitTS uint64) error {
@@ -7051,17 +6601,6 @@ func (s *ShardStore) routeAndGroupForKeyWithVersion(key []byte) (distribution.Ro
 	}
 	g, ok := s.groups[route.GroupID]
 	return route, g, version, ok
-}
-
-func (s *ShardStore) s3BucketAuxiliaryOwnerRouteForKey(key []byte) (distribution.Route, bool) {
-	if s == nil || s.engine == nil {
-		return distribution.Route{}, false
-	}
-	start, end, ok := s3BucketAuxiliaryRouteRange(key)
-	if !ok {
-		return distribution.Route{}, false
-	}
-	return s3BucketAuxiliaryOwnerRouteFromRange(start, end, s.engine.GetIntersectingRoutes(start, end))
 }
 
 func (s *ShardStore) proxyRawGet(ctx context.Context, g *ShardGroup, req *pb.RawGetRequest) (store.VersionedValue, error) {

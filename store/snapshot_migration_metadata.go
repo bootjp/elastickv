@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"io"
 
 	"github.com/cockroachdb/errors"
@@ -11,12 +12,12 @@ func stageSnapshotServingMetadata(batch *pebble.Batch, meta streamingMVCCRestore
 	if err := stageSnapshotOwnership(batch, meta.migrationOwnership); err != nil {
 		return err
 	}
-	if err := pebbleLegacyKeys.stageSnapshotPartitions(batch, meta.migrationPartitions); err != nil {
+	if err := pebbleMemComparableKeys.stageSnapshotPartitions(batch, meta.migrationPartitions); err != nil {
 		return err
 	}
 	// Readiness has one raw row per job; publish it in the same batch.
 	for _, state := range meta.migrationReadiness {
-		if err := batch.Set(migrationReadyKey(state.JobID), encodeTargetStagedReadinessState(state), nil); err != nil {
+		if err := batch.Set(pebbleMemComparableKeys.meta(migrationReadyKey(state.JobID)), encodeTargetStagedReadinessState(state), nil); err != nil {
 			return errors.WithStack(err)
 		}
 	}
@@ -66,5 +67,40 @@ func stageSnapshotOwnership(batch *pebble.Batch, states []MigrationOwnershipStat
 	if err != nil {
 		return err
 	}
-	return errors.WithStack(batch.Set(migrationOwnershipMetaKeyBytes, encoded, nil))
+	return errors.WithStack(batch.Set(pebbleMemComparableKeys.meta(migrationOwnershipMetaKeyBytes), encoded, nil))
+}
+
+// A native snapshot may retain valid migration metadata. External restore
+// uses the same decoders and separately requires the decoded state to be empty.
+func snapshotMigrationMetadataSize(key, value []byte) (int, error) {
+	switch {
+	case IsMigrationOwnershipPartitionMetadataKey(key):
+		state, err := decodeMigrationOwnershipPartitions(value)
+		return len(state.Partitions) + len(state.Receipts), err
+	case bytes.Equal(key, migrationOwnershipMetaKeyBytes):
+		states, err := decodeMigrationOwnership(value)
+		return len(states), err
+	case bytes.Equal(key, migrationRetiredMetaKeyBytes):
+		states, ok := decodeMigrationRetiredJobs(value)
+		return snapshotMigrationCollectionSize(len(states), ok)
+	case bytes.Equal(key, migrationAckMetaKeyBytes):
+		states, ok := decodeMigrationImportAcks(value)
+		return snapshotMigrationCollectionSize(len(states), ok)
+	case bytes.Equal(key, migrationHLCFloorMetaKeyBytes):
+		states, ok := decodeMigrationHLCFloors(value)
+		return snapshotMigrationCollectionSize(len(states), ok)
+	case bytes.Equal(key, migrationPromoteMetaKeyBytes):
+		states, ok := decodeMigrationPromotionStates(value)
+		return snapshotMigrationCollectionSize(len(states), ok)
+	default:
+		_, ok := decodeTargetStagedReadinessState(value)
+		return snapshotMigrationCollectionSize(1, ok)
+	}
+}
+
+func snapshotMigrationCollectionSize(size int, valid bool) (int, error) {
+	if !valid {
+		return 0, errors.New("corrupt snapshot migration metadata")
+	}
+	return size, nil
 }

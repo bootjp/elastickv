@@ -240,6 +240,11 @@ type tsoBatchAfterAllocator interface {
 	NextBatchAfter(ctx context.Context, n int, min uint64) (uint64, error)
 }
 
+func bindBatchAfter(tso TSOAllocator) tsoBatchAfterAllocator {
+	after, _ := tso.(tsoBatchAfterAllocator)
+	return after
+}
+
 type hlcLeaseRecoverer interface {
 	RecoverHLCLease(context.Context) error
 }
@@ -648,20 +653,42 @@ func nextTimestampFromAllocator(ctx context.Context, alloc TimestampAllocator, l
 	return ts, nil
 }
 
-func nextTimestampAfterFromAllocator(ctx context.Context, alloc TimestampAllocator, min uint64, label string) (uint64, error) {
-	if after, ok := alloc.(TimestampAfterAllocator); ok {
-		ts, err := after.NextAfter(ctx, min)
-		if err != nil {
-			return 0, errors.Wrap(err, label)
-		}
-		return ts, nil
+// TimestampAfterSource binds lower-bound allocation to one source.
+// Its zero value reports ErrTSOAllocatorRequired.
+type TimestampAfterSource struct {
+	source TimestampAllocator
+	after  TimestampAfterAllocator
+}
+
+// BindTimestampAfter selects the source's lower-bound method if available.
+func BindTimestampAfter(alloc TimestampAllocator) TimestampAfterSource {
+	after, _ := alloc.(TimestampAfterAllocator)
+	return TimestampAfterSource{source: alloc, after: after}
+}
+
+// NextAfter delegates to NextAfter or requires Next to clear min in one call.
+func (s TimestampAfterSource) NextAfter(ctx context.Context, min uint64) (uint64, error) {
+	if s.after != nil {
+		ts, err := s.after.NextAfter(ctx, min)
+		return ts, errors.WithStack(err)
 	}
-	ts, err := nextTimestampFromAllocator(ctx, alloc, label)
+	if s.source == nil {
+		return 0, ErrTSOAllocatorRequired
+	}
+	ts, err := s.source.Next(ctx)
 	if err != nil {
-		return 0, err
+		return 0, errors.WithStack(err)
 	}
 	if ts <= min {
-		return 0, errors.Wrap(ErrTxnCommitTSRequired, label)
+		return 0, ErrTxnCommitTSRequired
+	}
+	return ts, nil
+}
+
+func nextTimestampAfterFromAllocator(ctx context.Context, alloc TimestampAllocator, min uint64, label string) (uint64, error) {
+	ts, err := BindTimestampAfter(alloc).NextAfter(ctx, min)
+	if err != nil {
+		return 0, errors.Wrap(err, label)
 	}
 	return ts, nil
 }
@@ -907,6 +934,8 @@ type windowSnapshot struct {
 // TSOAllocator. The hot path is lock-free: callers claim a slot with atomic Add
 // on the currently published window.
 type BatchAllocator struct {
+	validation timestampValidationPorts
+	after      tsoBatchAfterAllocator
 	tso        TSOAllocator
 	batchSize  int
 	win        atomic.Pointer[windowSnapshot]
@@ -924,7 +953,12 @@ func NewBatchAllocator(tso TSOAllocator, batchSize int) (*BatchAllocator, error)
 	if batchSize <= 0 || batchSize > maxHLCBatchSize {
 		return nil, errors.WithStack(ErrInvalidTSOBatchSize)
 	}
-	return &BatchAllocator{tso: tso, batchSize: batchSize}, nil
+	return &BatchAllocator{
+		tso:        tso,
+		batchSize:  batchSize,
+		validation: bindTimestampValidation(tso),
+		after:      bindBatchAfter(tso),
+	}, nil
 }
 
 func (b *BatchAllocator) Invalidate() {
@@ -961,29 +995,29 @@ func (b *BatchAllocator) NextAfter(ctx context.Context, min uint64) (uint64, err
 }
 
 func (b *BatchAllocator) ValidateDurableTimestamp(ctx context.Context, timestamp uint64) error {
-	validator, ok := b.tso.(DurableTimestampValidator)
-	if !ok {
+	validator := b.validation.validator
+	if validator == nil {
 		return errors.WithStack(ErrTSOProtocolUnsupported)
 	}
 	return errors.WithStack(validator.ValidateDurableTimestamp(ctx, timestamp))
 }
 
 func (b *BatchAllocator) PhaseDActive() bool {
-	state, ok := b.tso.(TSOPhaseDState)
-	return ok && state.PhaseDActive()
+	state := b.validation.phase
+	return state != nil && state.PhaseDActive()
 }
 
 func (b *BatchAllocator) PhaseDRequired() bool {
-	state, ok := b.tso.(TSOPhaseDState)
-	return ok && state.PhaseDRequired()
+	state := b.validation.phase
+	return state != nil && state.PhaseDRequired()
 }
 
 func (b *BatchAllocator) PhaseDFloor() uint64 {
 	if b == nil {
 		return 0
 	}
-	source, ok := b.tso.(TSOPhaseDFloorSource)
-	if !ok {
+	source := b.validation.floor
+	if source == nil {
 		return 0
 	}
 	return source.PhaseDFloor()
@@ -1101,7 +1135,7 @@ func (b *BatchAllocator) nextRefillBatch(ctx context.Context, min uint64) (uint6
 }
 
 func (b *BatchAllocator) requestRefillBatch(ctx context.Context, min uint64) (uint64, error) {
-	if after, ok := b.tso.(tsoBatchAfterAllocator); ok && min > 0 {
+	if after := b.after; after != nil && min > 0 {
 		base, err := after.NextBatchAfter(ctx, b.batchSize, min)
 		return base, errors.Wrap(err, "tso next batch after observed ts")
 	}

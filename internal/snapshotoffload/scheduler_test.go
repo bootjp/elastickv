@@ -505,7 +505,7 @@ func TestSchedulerReportsRemoteObjectLossAsAFailure(t *testing.T) {
 	root := t.TempDir()
 	dataDir := seedSchedulerGroup(t, root, "remoteloss")
 	obs := &recordingObserver{}
-	store := &objectLosingStore{ObjectStore: newTestLocalStore(t, filepath.Join(root, "objects"))}
+	store := &objectLosingStore{PublishStore: newTestLocalStore(t, filepath.Join(root, "objects"))}
 
 	s := newTestScheduler(t, store, []OffloadGroup{{
 		GroupID:      7,
@@ -521,24 +521,9 @@ func TestSchedulerReportsRemoteObjectLossAsAFailure(t *testing.T) {
 	require.NotContains(t, skipped, "no_persisted_snapshot")
 }
 
-// objectLosingStore makes every object read report not-found, standing
-// in for an object deleted between the head and the get.
+// objectLosingStore reports a missing object on upload.
 type objectLosingStore struct {
-	ObjectStore
-}
-
-func (s *objectLosingStore) AcquireObjectClaim(ctx context.Context, key string) (ObjectClaim, error) {
-	claimStore, err := objectClaimStore(s.ObjectStore)
-	if err != nil {
-		return nil, err
-	}
-	return claimStore.AcquireObjectClaim(ctx, key)
-}
-
-func (s *objectLosingStore) RefreshObject(
-	ctx context.Context, key string, body io.Reader, opts PutOptions,
-) (ObjectInfo, error) {
-	return refreshWrappedObject(ctx, s.ObjectStore, key, body, opts)
+	PublishStore
 }
 
 func (s *objectLosingStore) PutObject(

@@ -83,6 +83,8 @@ const (
 	s3TxnRetryMaxAttempts    = 8
 
 	s3ManifestCleanupWorkers = 16
+	// Bucket-wide sweeps can take much longer than object cleanup.
+	s3BucketCleanupWorkers = 2
 
 	s3PathSplitParts   = 2
 	s3RangeSplitParts  = 2
@@ -113,6 +115,7 @@ type S3Server struct {
 	httpServer           *http.Server
 	httpConns            *httpConnTracker
 	cleanupSem           chan struct{}
+	bucketCleanupSem     chan struct{}
 	putAdmission         *s3PutAdmission
 	putAdmissionObserver S3PutAdmissionObserver
 	blobOffloadEnabled   bool
@@ -402,6 +405,7 @@ func NewS3Server(listen net.Listener, s3Addr string, st store.MVCCStore, coordin
 		coordinator:        kv.WithKeyVizLabel(coordinate, keyviz.LabelS3),
 		leaderS3:           cloneLeaderAddrMap(leaderS3),
 		cleanupSem:         make(chan struct{}, s3ManifestCleanupWorkers),
+		bucketCleanupSem:   make(chan struct{}, s3BucketCleanupWorkers),
 		putAdmission:       newS3PutAdmissionFromEnv(),
 		blobOffloadEnabled: S3BlobOffloadEnabledFromEnv(),
 		adminBlobUsers:     newInflightGate(),
@@ -872,15 +876,8 @@ func (s *S3Server) deleteBucket(w http.ResponseWriter, r *http.Request, bucket s
 			}
 		}
 
-		// Phase 1: Del BucketMetaKey in a txn (OCC-protected
-		// against concurrent createBucket racing this delete) and re-put
-		// the generation key to fence concurrent part uploads.
-		// Phase 2 (DEL_PREFIX safety net) runs outside the txn
-		// because the production coordinator rejects DEL_PREFIX
-		// inside transactions and rejects mixed Del+DelPrefix
-		// groups (kv/sharded_coordinator.go: dispatchDelPrefixBroadcast).
-		// See AdminDeleteBucket's doc comment for the full
-		// rationale.
+		// Atomically delete the bucket metadata, fence concurrent part
+		// uploads and record the generation to clean up.
 		if err := s.dispatchBucketDeleteTxn(r.Context(), readTimestamp, bucket, meta.Generation); err != nil {
 			return err
 		}
@@ -891,13 +888,26 @@ func (s *S3Server) deleteBucket(w http.ResponseWriter, r *http.Request, bucket s
 		writeS3MutationError(w, err, bucket, "")
 		return
 	}
-	// Phase 2: DEL_PREFIX safety net. See AdminDeleteBucket /
-	// runBucketDeleteSafetyNet for the contract.
-	if err := s.runBucketDeleteSafetyNet(r.Context(), bucket, deletedGeneration); err != nil {
-		slog.WarnContext(r.Context(), "s3 bucket cleanup deferred to recovery",
-			"bucket", bucket, "generation", deletedGeneration, "err", err)
-	}
+	s.finishBucketDelete(r.Context(), bucket, deletedGeneration)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *S3Server) finishBucketDelete(requestCtx context.Context, bucket string, deletedGeneration uint64) {
+	sweep := func(ctx context.Context) {
+		if err := s.runBucketDeleteSafetyNet(ctx, bucket, deletedGeneration); err != nil {
+			slog.WarnContext(ctx, "s3 bucket cleanup marker retained",
+				"bucket", bucket, "generation", deletedGeneration, "err", err)
+		}
+	}
+	if s.bucketRecoveryActive() {
+		// Recovery owns the durable marker if both slots are busy or the
+		// background sweep is interrupted.
+		s.startCleanup(s.bucketCleanupSem, sweep)
+	} else {
+		// Standalone servers can serve HTTP without calling StartBlobGC.
+		// Preserve their inline attempt even when no worker is available.
+		sweep(requestCtx)
+	}
 }
 
 func (s *S3Server) getBucketAcl(w http.ResponseWriter, r *http.Request, bucket string) {
@@ -1041,7 +1051,7 @@ func (s *S3Server) putObject(w http.ResponseWriter, r *http.Request, bucket stri
 		writeS3ResponseOrInternalError(w, err)
 		return
 	}
-	defer state.readPin.Release()
+	defer state.request.Close()
 
 	streamBody, bodyErr := prepareStreamingPutBody(w, r, s3MaxObjectSizeBytes, in.payloadSHA, in.tooLargeMessage)
 	if bodyErr != nil {
@@ -1436,7 +1446,7 @@ func (s *S3Server) uploadPart(w http.ResponseWriter, r *http.Request, bucket str
 		r.Context(), r, streamBody, state, bucket, objectKey, uploadID, admissionProtocol, offload,
 	)
 	if uploadErr != nil || uploadBodyErr != nil {
-		s.writeS3UploadPartError(w, uploadBodyErr, uploadErr, bucket, objectKey)
+		s.writeS3ChunkUploadError(w, uploadBodyErr, uploadErr, bucket, objectKey)
 		return
 	}
 
@@ -1619,7 +1629,7 @@ func (s *S3Server) listParts(w http.ResponseWriter, r *http.Request, bucket stri
 }
 
 func (s *S3Server) cleanupUploadPartsAsync(bucket string, generation uint64, objectKey string, uploadID string) {
-	s.startCleanup(func(ctx context.Context) {
+	s.startCleanup(s.cleanupSem, func(ctx context.Context) {
 		s.cleanupUploadParts(ctx, bucket, generation, objectKey, uploadID)
 	})
 }
@@ -1644,7 +1654,7 @@ func (s *S3Server) cleanupPartBlobsAsync(
 	chunkRefVersion uint64,
 	offloaded bool,
 ) {
-	s.startCleanup(func(ctx context.Context) {
+	s.startCleanup(s.cleanupSem, func(ctx context.Context) {
 		pending := make([]*kv.Elem[kv.OP], 0, s3MetaBatchOps)
 		flush := func() bool {
 			if len(pending) == 0 {
@@ -1683,7 +1693,7 @@ func (s *S3Server) cleanupPartBlobsAsync(
 }
 
 func (s *S3Server) cleanupUploadDataAsync(bucket string, generation uint64, objectKey string, uploadID string) {
-	s.startCleanup(func(ctx context.Context) {
+	s.startCleanup(s.cleanupSem, func(ctx context.Context) {
 		// Delete part descriptors.
 		s.cleanupUploadParts(ctx, bucket, generation, objectKey, uploadID)
 		// Delete legacy blob chunks and offloaded chunk references. Content-
@@ -1896,7 +1906,7 @@ func (s *S3Server) cleanupManifestBlobsAsync(bucket string, generation uint64, o
 	if manifest == nil {
 		return
 	}
-	s.startCleanup(func(ctx context.Context) {
+	s.startCleanup(s.cleanupSem, func(ctx context.Context) {
 		s.cleanupManifestBlobs(ctx, bucket, generation, objectKey, manifest)
 	})
 }

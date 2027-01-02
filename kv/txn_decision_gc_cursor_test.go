@@ -7,8 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/memcomparable"
@@ -52,12 +52,10 @@ func TestTxnDecisionGCSweepResumesAcrossMVCCFormats(t *testing.T) {
 			applyTxnDecisionSweep(t, fsm, 3, cmd)
 			require.NoError(t, v1.Close())
 
-			migration, err := store.PrepareMemComparableMigration(ctx, dir, store.MemComparableMigrationCut{
-				AppliedIndex: 3, RaftDigest: strings.Repeat("1", 64),
-			})
-			require.NoError(t, err)
+			second := filepath.Join(dir, "second.db")
+			require.NoError(t, os.CopyFS(second, os.DirFS(legacyPath)))
 			v1 = openTxnDecisionSweepStore(t, legacyPath)
-			v2 := openTxnDecisionSweepStore(t, migration.Path)
+			v2 := openTxnDecisionSweepStore(t, second)
 			fsmV1 := newKVFSMWithHLC(v1, nil, WithRouteHistory(nil, 1))
 			fsmV2 := newKVFSMWithHLC(v2, nil, WithRouteHistory(nil, 1))
 			require.NoError(t, fsmV1.reloadMigrationConfiguration(ctx))
@@ -191,7 +189,7 @@ func seedTxnDecisionSweepPages(t *testing.T, st txnDecisionSweepTestStore) []sto
 
 func openTxnDecisionSweepStore(t *testing.T, path string) txnDecisionSweepTestStore {
 	t.Helper()
-	st, err := store.OpenRecoveredRaftPebbleStore(path)
+	st, err := store.NewPebbleStore(path)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, st.Close()) })
 	sweeper, ok := st.(txnDecisionSweepTestStore)

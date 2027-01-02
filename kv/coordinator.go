@@ -406,6 +406,34 @@ func LeaseReadForKeyThrough(c Coordinator, ctx context.Context, key []byte) (uin
 	return idx, errors.WithStack(err)
 }
 
+type leaseFenceContextKey struct{}
+
+func leaseReadObservedByCaller(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(leaseFenceContextKey{}) == true
+}
+
+// LeaseReadFenceForKeys checks each key owner once when the coordinator
+// exposes routing. The caller records the actual reads separately. Keep
+// all checks on one deadline, without fanning out a goroutine per key.
+func LeaseReadFenceForKeys(ctx context.Context, c Coordinator, keys [][]byte) error {
+	if c == nil || ctx == nil || len(keys) == 0 {
+		return errors.WithStack(ErrInvalidRequest)
+	}
+	ctx = context.WithValue(ctx, leaseFenceContextKey{}, true)
+	if len(keys) > 1 {
+		keys = LeaseReadGroupKeys(c, keys)
+	}
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return errors.WithStack(err)
+		}
+		if _, err := LeaseReadForKeyThrough(c, ctx, key); err != nil {
+			return err
+		}
+	}
+	return errors.WithStack(ctx.Err())
+}
+
 // AllGroupsLeaseReadableCoordinator is the optional capability implemented
 // by coordinators that own more than one Raft group and can establish the
 // lease freshness bound on EVERY group in a single call. Multi-shard read
@@ -500,9 +528,7 @@ type RaftMembershipCoordinator interface {
 // when the coordinator supports it, falling back to the key-resolved path.
 func LeaseReadForGroupThrough(c Coordinator, ctx context.Context, groupID uint64, key []byte) (uint64, error) {
 	if groupID != 0 {
-		if lr, ok := c.(interface {
-			LeaseReadForGroup(context.Context, uint64) (uint64, error)
-		}); ok {
+		if lr, ok := c.(groupLeaseReader); ok {
 			idx, err := lr.LeaseReadForGroup(ctx, groupID)
 			return idx, errors.WithStack(err)
 		}
@@ -613,6 +639,9 @@ func (c *Coordinate) Dispatch(ctx context.Context, reqs *OperationGroup[OP]) (*C
 func validateLegacyCoordinatorRequest(reqs *OperationGroup[OP]) error {
 	if err := validateOperationGroupForDispatch(reqs); err != nil {
 		return err
+	}
+	if reqs.DynamoItemReceipt {
+		return ErrDynamoReceiptInactive
 	}
 	// Single-group production servers use ShardedCoordinator for version CAS.
 	if reqs.Elems[0].Op == CompareAndSwap {
@@ -1275,7 +1304,9 @@ func engineLeaseAckValid(state raftengine.State, ack, now monoclock.Instant, lea
 }
 
 func (c *Coordinate) LeaseReadForKey(ctx context.Context, key []byte) (uint64, error) {
-	c.observeRead(ctx, key)
+	if !leaseReadObservedByCaller(ctx) {
+		c.observeRead(ctx, key)
+	}
 	return c.LeaseRead(ctx)
 }
 
@@ -1786,7 +1817,7 @@ func newOnePhaseTxnRequest(startTS uint64, meta TxnMeta, mutationCount int, read
 	muts[0] = &pb.Mutation{
 		Op:    pb.Op_PUT,
 		Key:   []byte(txnMetaPrefix),
-		Value: EncodeTxnMeta(meta),
+		Value: encodeOnePhaseTxnMeta(meta),
 	}
 	return &pb.Request{
 		IsTxn:                true,

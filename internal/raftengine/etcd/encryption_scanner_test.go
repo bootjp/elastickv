@@ -62,7 +62,6 @@ func TestEncryptionScannerFixedCAS(t *testing.T) {
 		relevant, err := scanner.HasEncryptionRelevantEntryInRange(uint64(i), uint64(i+1))
 		require.NoError(t, err)
 		require.Equal(t, i >= 5, relevant, "payload %x", payloads[i])
-		require.Equal(t, i >= 5, isMVCCStartupEncryptionControl([]byte(payloads[i])))
 	}
 }
 
@@ -346,3 +345,21 @@ func TestEncryptionScanner_EndInclusiveMaxUint64Refused(t *testing.T) {
 // errors.Newf-wrapped error before the loop can advance) and
 // by the compacted-range test which exercises the same
 // fail-closed contract via a real ErrCompacted path.
+
+func TestEncryptionScannerDynamoReceipts(t *testing.T) {
+	t.Parallel()
+	marker := raftengine.DynamoReceiptActivationFrame + "\x00\x00\x00\x00\x00\x00\x00\x01" + string(make([]byte, 32))
+	for _, tc := range []struct {
+		payload  string
+		relevant bool
+	}{
+		{marker, false}, {raftengine.DynamoItemFrame + "body", false}, {marker[:len(marker)-1], true},
+		{raftengine.DynamoItemFrame, true}, {"\x06DDI\x02body", true}, {"\x06DDA\x02", true},
+	} {
+		entry := newEntry(1, 0)
+		entry.Data = encodeProposalEnvelope(1, []byte(tc.payload))
+		relevant, err := scannerWithEntries(t, entry).HasEncryptionRelevantEntryInRange(0, 1)
+		require.NoError(t, err)
+		require.Equal(t, tc.relevant, relevant, "payload %x", tc.payload)
+	}
+}

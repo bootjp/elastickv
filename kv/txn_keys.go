@@ -3,6 +3,7 @@ package kv
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
 
 	"github.com/bootjp/elastickv/store"
 )
@@ -22,7 +23,7 @@ const (
 	txnMetaPrefix     = TxnKeyPrefix + "meta|"
 	// Old binaries already reserve txnMetaPrefix; a new top-level prefix
 	// would reinterpret valid user keys while replaying an old WAL.
-	txnAttemptPrefix = txnMetaPrefix + "attempt|"
+	txnAttemptPrefix = store.TxnAttemptReceiptPrefix
 	// txnBackupPrefix namespaces the backup control records that ride in the
 	// transaction keyspace. Only the exact keys built from it are reserved --
 	// see isTxnInternalKey. Reserving the prefix itself would swallow an
@@ -46,7 +47,6 @@ var (
 
 const txnStartTSSuffixLen = 8
 const txnSuccessMarkerVersion = byte(1)
-const maxIntValue = int(^uint(0) >> 1)
 
 func txnLockKey(userKey []byte) []byte {
 	k := make([]byte, 0, len(txnLockPrefixBytes)+len(userKey))
@@ -124,7 +124,7 @@ func txnRouteKey(key []byte) ([]byte, bool) {
 	case bytes.HasPrefix(key, txnIntentPrefixBytes):
 		return key[len(txnIntentPrefixBytes):], true
 	case bytes.HasPrefix(key, txnMetaPrefixBytes):
-		return key[len(txnMetaPrefixBytes):], true
+		return txnMetadataRouteKey(key), true
 	case bytes.HasPrefix(key, txnCommitPrefixBytes):
 		rest := key[len(txnCommitPrefixBytes):]
 		if len(rest) < txnStartTSSuffixLen {
@@ -142,6 +142,13 @@ func txnRouteKey(key []byte) ([]byte, bool) {
 	default:
 		return nil, false
 	}
+}
+
+func txnMetadataRouteKey(key []byte) []byte {
+	if primary := store.DynamoItemReceiptPrimary(key); primary != nil {
+		return primary
+	}
+	return key[len(txnMetaPrefixBytes):]
 }
 
 // ExtractTxnUserKey returns the logical user key embedded in a transaction-
@@ -201,7 +208,7 @@ func txnSuccessLockedKey(key []byte) ([]byte, bool) {
 }
 
 func uvarintToInt(v uint64) (int, bool) {
-	if v > uint64(maxIntValue) {
+	if v > math.MaxInt {
 		return 0, false
 	}
 	return int(v), true

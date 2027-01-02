@@ -111,7 +111,7 @@ func validCASHeader(header *pb.Mutation) bool {
 
 func decodeCASRequestMeta(header, mut *pb.Mutation) (*pb.Mutation, TxnMeta, bool) {
 	meta, err := DecodeTxnMeta(header.Value)
-	return mut, meta, err == nil && bytes.Equal(meta.PrimaryKey, mut.Key) &&
+	return mut, meta, err == nil && meta.Owner == (txnOwner{}) && bytes.Equal(meta.PrimaryKey, mut.Key) &&
 		meta.PrevCommitTS == 0 && meta.PrepareCommitTS == 0 && meta.LockTTLms == 0
 }
 

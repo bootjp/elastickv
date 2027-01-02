@@ -36,22 +36,21 @@ func (s *S3Server) exitAdminBlobUse() {
 	}
 }
 
-// startCleanup runs one background cleanup (stale manifest blobs, upload
-// parts, part blobs or upload data) on its own goroutine, under the
-// cleanup semaphore and with s3ManifestCleanupTimeout. The cleanup is
+// startCleanup runs one background cleanup on its own goroutine, under
+// the supplied semaphore and with s3ManifestCleanupTimeout. The cleanup is
 // counted so Stop can join it before the blob cluster and the stores close,
 // and its context derives from the server's cleanup context so Stop can
 // cancel it once the bound has passed. A cleanup is skipped when the
 // semaphore is saturated, as before, and once Stop has begun.
-func (s *S3Server) startCleanup(run func(ctx context.Context)) {
+func (s *S3Server) startCleanup(slots chan struct{}, run func(ctx context.Context)) {
 	select {
-	case s.cleanupSem <- struct{}{}:
+	case slots <- struct{}{}:
 	default:
 		// Semaphore saturated; skip to avoid unbounded goroutine accumulation.
 		return
 	}
 	if !s.cleanupWorkers.enter() {
-		<-s.cleanupSem
+		<-slots
 		slog.Warn("s3 server: background cleanup skipped, the server is stopping")
 		return
 	}
@@ -60,7 +59,7 @@ func (s *S3Server) startCleanup(run func(ctx context.Context)) {
 		parent = context.Background()
 	}
 	go func() {
-		defer func() { <-s.cleanupSem }()
+		defer func() { <-slots }()
 		defer s.cleanupWorkers.exit()
 		ctx, cancel := context.WithTimeout(parent, s3ManifestCleanupTimeout)
 		defer cancel()

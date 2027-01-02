@@ -47,11 +47,15 @@ func v4JobBudgetKey(job, bracket uint64) []byte {
 }
 
 func readV4JobCapacity(ctx context.Context, st RaftControlMetadataStore, job, bracket uint64) (v4JobCapacity, error) {
-	var c v4JobCapacity
 	raw, err := readV4Metadata(ctx, st, v4JobBudgetKey(job, bracket))
 	if err != nil {
-		return c, err
+		return v4JobCapacity{}, err
 	}
+	return decodeV4JobCapacity(raw, bracket)
+}
+
+func decodeV4JobCapacity(raw []byte, bracket uint64) (v4JobCapacity, error) {
+	var c v4JobCapacity
 	if len(raw) != v4JobBudgetSize {
 		return c, errV4StoredCapacity
 	}
@@ -100,8 +104,8 @@ func ReplayV4LegacyJobCapacity(ctx context.Context, st RaftControlMetadataStore,
 }
 
 func stageV4JobCapacity(ctx context.Context, st RaftControlMetadataStore, job uint64, plan [32]byte, brackets []V4BracketCapacity, terminal V4ControlCapacity, current bool) error {
-	sc, ok := v4IndexedScope(ctx, st).(*raftEntryScope)
-	if !ok || job == 0 || plan == [32]byte{} || !validV4JobAllowances(brackets, terminal) {
+	sc := v4IndexedScope(ctx, st).pebble
+	if sc == nil || job == 0 || plan == [32]byte{} || !validV4JobAllowances(brackets, terminal) {
 		return ErrInvalidExportBudget
 	}
 	allowances := encodeV4JobAllowances(plan, brackets, terminal)
@@ -224,11 +228,17 @@ func readV4IsolatedBudget(ctx context.Context, st RaftControlMetadataStore) (v4C
 	if err != nil {
 		return b, false, err
 	}
-	_, err = b.loadLedger(raw, false)
-	if err != nil || b.certified {
-		return b, false, errV4StoredCapacity
+	if err := b.loadIsolatedLedger(raw); err != nil {
+		return b, false, err
 	}
 	return b, true, nil
+}
+
+func (b *v4ControlBudget) loadIsolatedLedger(raw []byte) error {
+	if _, err := b.loadLedger(raw, false); err != nil || b.certified {
+		return errV4StoredCapacity
+	}
+	return nil
 }
 
 func initializeV4IsolatedBudget(ctx context.Context, sc *raftEntryScope, b *v4ControlBudget) error {

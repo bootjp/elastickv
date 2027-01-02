@@ -58,7 +58,7 @@ func sendDelayTestMessage(t *testing.T, srv *SQSServer, body, group string) stri
 	t.Helper()
 	out, err := srv.sendMessageCore(context.Background(), fifoDelayTestQueue, sqsSendMessageInput{MessageBody: body, MessageGroupId: group, MessageDeduplicationId: body})
 	require.NoError(t, err)
-	return out["MessageId"]
+	return out.MessageID
 }
 
 func beginDelayTestUpdate(t *testing.T, srv *SQSServer, delay int64) {
@@ -245,7 +245,7 @@ func TestSQSFIFODelayFencesStaleSend(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	type result struct {
-		out map[string]string
+		out *sqsSendMessageResult
 		err error
 	}
 	done := make(chan result, 1)
@@ -264,12 +264,12 @@ func TestSQSFIFODelayFencesStaleSend(t *testing.T) {
 	unblock.Do(func() { close(gate.release) })
 	got := <-done
 	require.NoError(t, got.err)
-	second := loadDelayTestRecord(t, srv, fifoDelayTestQueue, got.out["MessageId"], "g")
+	second := loadDelayTestRecord(t, srv, fifoDelayTestQueue, got.out.MessageID, "g")
 	require.Equal(t, second.SendTimestampMillis, second.VisibleAtMillis, "retry must rederive delay under a fresh snapshot")
 	messages, err := srv.scanAndDeliverOnce(ctx, fifoDelayTestQueue, sqsReceiveOptions{Max: 10, VisibilityTimeout: 60})
 	require.NoError(t, err)
 	require.Len(t, messages, 1)
-	require.Equal(t, first, messages[0]["MessageId"])
+	require.Equal(t, first, messages[0].MessageID)
 }
 
 func TestSQSFIFODelayPageByteBudget(t *testing.T) {
@@ -328,7 +328,7 @@ func TestSQSFIFODelayPageAllowsOneAcceptedRecordOvershoot(t *testing.T) {
 		require.Less(t, len(wire), sqsMaxRequestBodyBytes)
 		out, err := srv.sendMessageCore(context.Background(), fifoDelayTestQueue, in)
 		require.NoError(t, err, "an accepted record must not later stall reindex forever")
-		ids[i] = out["MessageId"]
+		ids[i] = out.MessageID
 	}
 	beginDelayTestUpdate(t, srv, 900)
 	meta, _, err := srv.loadQueueMetaAt(context.Background(), fifoDelayTestQueue, srv.nextTxnReadTS(context.Background()))
@@ -384,5 +384,5 @@ func TestSQSFIFODelayPurgeCancelsJob(t *testing.T) {
 	messages, err := srv.scanAndDeliverOnce(context.Background(), fifoDelayTestQueue, sqsReceiveOptions{Max: 10, VisibilityTimeout: 60})
 	require.NoError(t, err)
 	require.Len(t, messages, 1)
-	require.Equal(t, id, messages[0]["MessageId"])
+	require.Equal(t, id, messages[0].MessageID)
 }

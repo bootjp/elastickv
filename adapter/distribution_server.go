@@ -1121,9 +1121,15 @@ func (s *DistributionServer) StartSplitMigration(ctx context.Context, req *pb.St
 	}, nil
 }
 
+// PreJoinReceiptCapabilities reports only static format support before an
+// ordinary learner joins. It does not consult the gated migration runtime.
+func (s *DistributionServer) PreJoinReceiptCapabilities() []string {
+	return []string{TxnAttemptCapabilityV1}
+}
+
 func (s *DistributionServer) GetSplitMigrationCapability(ctx context.Context, _ *pb.GetSplitMigrationCapabilityRequest) (*pb.GetSplitMigrationCapabilityResponse, error) {
 	if !s.splitMigrationCapabilityReady(ctx) {
-		return &pb.GetSplitMigrationCapabilityResponse{Capabilities: []string{TxnAttemptCapabilityV1}}, nil
+		return &pb.GetSplitMigrationCapabilityResponse{Capabilities: s.PreJoinReceiptCapabilities()}, nil
 	}
 	return &pb.GetSplitMigrationCapabilityResponse{
 		MigrationCapable: true,

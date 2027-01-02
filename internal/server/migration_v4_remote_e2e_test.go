@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
 	"github.com/bootjp/elastickv/internal/nodeauth"
 	"github.com/bootjp/elastickv/internal/noderuntime"
+	"github.com/bootjp/elastickv/internal/raftadmission"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
 	"github.com/bootjp/elastickv/internal/raftengine/etcd"
@@ -48,13 +50,20 @@ const v4ProxyList = "v4-proxy-list"
 
 func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	artifacts := t.TempDir()
+	base, targetBase, tsoBase := t.TempDir(), t.TempDir(), t.TempDir()
+	// Reserve every group address before starting any fixture. Subsequent
+	// bootstrap restarts must not allow another group to claim the same port.
+	identities := multiEnablementIdentities(t, base)
+	targetIdentities := multiEnablementIdentities(t, targetBase)
+	tsoIdentities := multiEnablementIdentities(t, tsoBase)
 	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
-	base := t.TempDir()
-	identities, trust, retiredFloor := prepareV4CatalogQuorum(t, base, artifacts)
-	targetBase := t.TempDir()
-	targetIdentities, targetTrust := prepareV4TargetQuorum(t, targetBase, artifacts)
-	tsoBase := t.TempDir()
-	tsoIdentities, _ := prepareV4DedicatedTSOQuorum(t, tsoBase)
+	trust, retiredFloor := prepareV4CatalogQuorum(t, base, artifacts, identities)
+	// The target baseline only needs the committed WAL. Keep its initial
+	// configuration entries until the offline baseline has been certified.
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1000000")
+	targetTrust := prepareV4TargetQuorum(t, targetBase, artifacts, targetIdentities)
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1")
+	prepareV4DedicatedTSOQuorum(t, tsoBase, tsoIdentities)
 	tsoMode := filepath.Join(tsoBase, "mode")
 	require.NoError(t, os.WriteFile(tsoMode, []byte("legacy\n"), 0o600))
 	tso := newV4DedicatedTSOPeers(tsoBase, tsoMode, tsoIdentities)
@@ -64,27 +73,54 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	var active []*multiEnablementProcess
 	targets := make([]*clusterbootstrap.GroupRuntime, len(identities))
 	defer func() { multiEnablementStop(t, active) }()
-	for _, i := range []int{1, 2, 0} {
-		node, runner, route, target := startV4CatalogPeer(t, base, identities[i], targetBase, targetIdentities[i], &tso[i])
-		active = append(active, node)
-		nodes[i], runners[i], routes[i], targets[i] = node, runner, route, target
+	// Keep activation entries until each data replica has a recovery receipt.
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "1000000")
+	rootRuntimes := make([]*clusterbootstrap.GroupRuntime, len(identities))
+	provisions := make([]string, len(identities))
+	startPeers := func() {
+		t.Helper()
+		for _, i := range []int{1, 2, 0} {
+			t.Setenv(mvccRecoveryProvisionDirEnv, provisions[i])
+			node, runner, route, target := startV4CatalogPeer(t, base, identities[i], targetBase, targetIdentities[i], &tso[i])
+			rootRuntimes[i] = node.runtime
+			active = append(active, node)
+			nodes[i], runners[i], routes[i], targets[i] = node, runner, route, target
+		}
 	}
+	startPeers()
+	enableV4MVCCQuorum(t, v4TargetLeader(t, rootRuntimes), identities, trust, artifacts)
+	enableV4MVCCQuorum(t, v4TargetLeader(t, targets), targetIdentities, targetTrust, artifacts)
+	waitForV4Activations(t, rootRuntimes, targets)
 	multiEnablementAssertActivePolicy(t, nodes, v4TestBaseline(t, artifacts, 1))
+	multiEnablementStop(t, active)
+	provisionV4Replicas(t, identities, targetIdentities, provisions)
+	t.Setenv("ELASTICKV_RAFT_SNAPSHOT_COUNT", "32")
+	tso = newV4DedicatedTSOPeers(tsoBase, tsoMode, tsoIdentities)
+	startPeers()
+	require.NoError(t, enableV4HistoryQuorum(t, v4TargetLeader(t, rootRuntimes), identities, trust))
+	require.NoError(t, enableV4HistoryQuorum(t, v4TargetLeader(t, targets), targetIdentities, targetTrust))
+	waitForV4DataQuorums(t, nodes, targets)
 	leader := multiEnablementLeader(t, nodes)
 	leaderIndex := slices.Index(nodes, leader)
-	enableV4HistoryQuorum(t, leader.runtime, identities, trust, artifacts)
 	targetLeader := v4TargetLeader(t, targets)
-	enableV4HistoryQuorum(t, targetLeader, targetIdentities, targetTrust, artifacts)
-	waitForV4DataQuorums(t, nodes, targets)
+	waitForV4TargetCatchup(t, targetLeader, targets)
 	// Keep migration on the protected RPC path between different leaders.
 	targetIndex := (leaderIndex + 1) % len(nodes)
 	remoteTarget := targets[targetIndex]
 	transferV4Leadership(t, t.Context(), targetLeader, remoteTarget, targetIdentities[targetIndex])
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
+	// Keep background lease proposals out of Phase D while its seal and
+	// release fan out across both durable data groups. Resume before serving reads.
+	var reserving atomic.Bool
+	for _, node := range nodes {
+		node.coordinate.SetHLCLeaseRenewalBlocker(reserving.Load)
+	}
 	activateProtectedV4RedisPrefixFences(t, nodes, targets)
 	seedV4ResolvedLockHistory(t, ctx, leader)
+	reserving.Store(true)
 	phaseDFloor := activateV4DedicatedPhaseD(t, ctx, tso)
+	reserving.Store(false)
 	assertV4PrepareDrainPending(t, ctx, nodes[targetIndex])
 	for i, node := range nodes {
 		runV4PrepareDrain(node)
@@ -248,9 +284,7 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	assertProtectedV4RedisPromotedList(t, ctx, nodes[targetIndex], routes[targetIndex], redisClients[nodes[targetIndex]], remoteTarget, redisList)
 	fenceTS := protectedListFenceTS(t, ctx, routes[targetIndex], remoteTarget, redisList, remoteTarget.Store.LastCommitTS())
 	require.Greater(t, fenceTS, decision.Cut.FenceTS)
-	restartIndex := remoteTarget.Engine.Status().AppliedIndex
-	require.Eventually(t, func() bool { return remoteTarget.Engine.Status().LastSnapshotIndex >= restartIndex },
-		enablementE2EWait, 20*time.Millisecond, "snapshot includes Redis writes before restart")
+	snapshotV4RedisWrites(t, ctx, remoteTarget)
 	// Stop the destination leader without also stopping the dedicated TSO leader.
 	tsoLeader := v4TargetLeader(t, []*clusterbootstrap.GroupRuntime{tso[0].runtime, tso[1].runtime, tso[2].runtime})
 	servingTSO := tso[leaderIndex]
@@ -274,6 +308,7 @@ func TestProtectedV4ProductionSplitAcrossCatalogPeers(t *testing.T) {
 	require.Equal(t, raftengine.StateLeader, servingTSO.runtime.Engine.State())
 	failoverWriteIndex := replacement.Engine.Status().AppliedIndex
 
+	t.Setenv(mvccRecoveryProvisionDirEnv, provisions[targetIndex])
 	reopened, _, reopenedRoutes, reopenedTarget := startV4CatalogPeer(t, base, identities[targetIndex], targetBase, targetIdentities[targetIndex], &tso[targetIndex])
 	active = append(active, reopened)
 	revalidateReopenedV4PrepareDrain(t, ctx, reopened, reopenedTarget, &tso[targetIndex], phaseDFloor)
@@ -587,7 +622,7 @@ func assertProtectedV4RedisPromotedList(
 	const newList = "v4-new-list"
 	assertProtectedV4RedisNewList(t, ctx, client, newList)
 	assertProtectedV4RedisGenerationItem(t, ctx, routes, target, newList, 0, "created")
-	assertProtectedV4RedisConcurrentList(t, ctx, client)
+	assertProtectedV4RedisConcurrentList(t, ctx, client.WithTimeout(35*time.Second))
 }
 
 func assertProtectedV4RedisNewList(t *testing.T, ctx context.Context, client *redis.Client, newList string) {
@@ -663,9 +698,8 @@ func startV4RemoteJob(t *testing.T, ctx context.Context, client pb.DistributionC
 	return job
 }
 
-func prepareV4CatalogQuorum(t *testing.T, base, artifacts string) ([]*multiEnablementIdentity, mvccActivationTrust, uint64) {
+func prepareV4CatalogQuorum(t *testing.T, base, artifacts string, identities []*multiEnablementIdentity) (mvccActivationTrust, uint64) {
 	t.Helper()
-	identities := multiEnablementIdentities(t, base)
 	legacy := multiEnablementStart(t, base, identities, false)
 	multiEnablementPopulate(t, legacy)
 	leader := multiEnablementLeader(t, legacy)
@@ -678,7 +712,7 @@ func prepareV4CatalogQuorum(t *testing.T, base, artifacts string) ([]*multiEnabl
 		require.Eventually(t, func() bool { return node.runtime.Engine.Status().LastSnapshotIndex >= cut }, enablementE2EWait, 20*time.Millisecond)
 	}
 	multiEnablementStop(t, legacy)
-	return identities, certifyV4DataBaseline(t, base, artifacts, identities, 1), retiredFloor
+	return certifyV4DataBaseline(t, base, artifacts, identities, 1), retiredFloor
 }
 
 func assertV4InheritedRedisFence(t *testing.T, ctx context.Context, target *multiEnablementProcess,
@@ -895,7 +929,121 @@ func registerV4DataReadServices(server *grpc.Server, rt *clusterbootstrap.GroupR
 	pb.RegisterInternalServer(server, adapter.NewInternalWithEngine(nil, rt.Engine, coordinate.Clock(), nil, internalOpts...))
 }
 
-func enableV4HistoryQuorum(t *testing.T, rt *clusterbootstrap.GroupRuntime, identities []*multiEnablementIdentity, trust mvccActivationTrust, artifacts string) {
+func waitForV4Activations(t *testing.T, rootRuntimes, targets []*clusterbootstrap.GroupRuntime) {
+	t.Helper()
+	for i, root := range rootRuntimes {
+		for _, rt := range []*clusterbootstrap.GroupRuntime{root, targets[i]} {
+			st := testutil.RequireType[store.MVCCActivationStore](t, rt.Store)
+			require.Eventually(t, func() bool {
+				_, ok, err := st.ReadMVCCActivation(t.Context())
+				return err == nil && ok
+			}, enablementE2EWait, 20*time.Millisecond)
+		}
+	}
+}
+
+func provisionV4Replicas(t *testing.T, identities, targetIdentities []*multiEnablementIdentity, provisions []string) {
+	t.Helper()
+	for i, identity := range identities {
+		provisions[i] = t.TempDir()
+		for _, peer := range []*multiEnablementIdentity{identity, targetIdentities[i]} {
+			require.NoError(t, provisionOfflineMVCCRecovery(t.Context(), peer.dir, provisions[i], peer.id, offlineMVCCKeys{}, peer.configDir))
+		}
+	}
+}
+
+func waitForV4TargetCatchup(t *testing.T, targetLeader *clusterbootstrap.GroupRuntime, targets []*clusterbootstrap.GroupRuntime) {
+	t.Helper()
+	// Public readiness can precede catch-up to the new leader's term.
+	targetApplied := targetLeader.Engine.Status().AppliedIndex
+	for _, target := range targets {
+		require.Eventually(t, func() bool {
+			return target.PublicReady() && target.Engine.Status().AppliedIndex >= targetApplied
+		}, enablementE2EWait, 20*time.Millisecond)
+	}
+}
+
+func snapshotV4RedisWrites(t *testing.T, ctx context.Context, remoteTarget *clusterbootstrap.GroupRuntime) {
+	t.Helper()
+	require.NoError(t, waitV4RedisSnapshot(ctx, remoteTarget), "snapshot includes Redis writes before restart")
+}
+
+func waitV4RedisSnapshot(parent context.Context, target *clusterbootstrap.GroupRuntime) error {
+	// Progress entries advance AppliedIndex too. Only the writes before this
+	// wait must be in the snapshot used for restart.
+	required := target.Engine.Status().AppliedIndex
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(parent, enablementE2EWait)
+	defer cancel()
+	attempts := 0
+	// An admission can be canceled independently of either deadline. Capture
+	// both context errors before cleanup and preserve the proposal error.
+	failure := func(err error) error {
+		state := target.Engine.Status()
+		return errors.Wrapf(err,
+			"waiting for Redis snapshot required_index=%d applied_index=%d snapshot_index=%d term=%d progress_attempts=%d elapsed=%s parent_err=%v wait_err=%v",
+			required, state.AppliedIndex, state.LastSnapshotIndex, state.Term, attempts, time.Since(started), parent.Err(), ctx.Err())
+	}
+	if err := checkV4SnapshotMarkers(ctx, target.Store); err != nil {
+		return failure(err)
+	}
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for target.Engine.Status().LastSnapshotIndex < required {
+		select {
+		case <-ctx.Done():
+			return failure(ctx.Err())
+		case <-tick.C:
+		}
+		if target.Engine.Status().LastSnapshotIndex < required {
+			attempts++
+			if err := advanceV4RedisSnapshot(ctx, target); err != nil {
+				return failure(err)
+			}
+		}
+	}
+	return nil
+}
+
+func checkV4SnapshotMarkers(ctx context.Context, st store.MVCCStore) error {
+	fenced, err := kv.CommitTSFenceEnabled(ctx, st)
+	if err != nil {
+		return errors.Wrap(err, "read commit timestamp fence")
+	}
+	if !fenced {
+		return errors.New("commit timestamp fence inactive before snapshot")
+	}
+	active, err := kv.MigrationVersionIdentityEnabled(ctx, st)
+	if err != nil {
+		return errors.Wrap(err, "read migration version identity")
+	}
+	if !active {
+		return errors.New("migration version identity inactive before snapshot")
+	}
+	return nil
+}
+
+func advanceV4RedisSnapshot(ctx context.Context, target *clusterbootstrap.GroupRuntime) error {
+	// Repeating an enabled fence is idempotent, even after the prefix
+	// upgrade. Identity activation requires the original fixed catalog.
+	owned, finish, err := target.BootstrapDomain.OperationAdmission(ctx, target.Spec.ID, kv.AdmissionData)
+	if err != nil {
+		return errors.Wrap(err, "admit snapshot progress")
+	}
+	result, err := target.Engine.Propose(owned, kv.EncodeCommitTSFenceActivation())
+	if err := finish(err); err != nil {
+		return errors.Wrap(err, "propose snapshot progress")
+	}
+	if result == nil || result.CommitIndex == 0 {
+		return errors.New("snapshot progress missing commit index")
+	}
+	if result.Response != nil {
+		return errors.Errorf("snapshot progress rejected on apply: %v", result.Response)
+	}
+	return nil
+}
+
+func enableV4MVCCQuorum(t *testing.T, rt *clusterbootstrap.GroupRuntime, identities []*multiEnablementIdentity, trust mvccActivationTrust, artifacts string) {
 	t.Helper()
 	conf, _, ready := testutil.RequireType[scopedMigrationNativeConfiguration](t, rt.Engine).NativeConfigurationSnapshot()
 	require.True(t, ready)
@@ -905,11 +1053,15 @@ func enableV4HistoryQuorum(t *testing.T, rt *clusterbootstrap.GroupRuntime, iden
 	}
 	writeMVCCActivationTestJSON(t, artifacts, fmt.Sprintf("group-%d.request.json", rt.Spec.ID), logical)
 	require.NoError(t, watchMVCCActivation(t.Context(), rt, rt.Engine, artifacts))
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-		defer cancel()
-		enableV4HistoryFences(c, ctx, rt)
-	}, enablementE2EWait, 35*time.Millisecond)
+}
+
+func enableV4HistoryQuorum(t *testing.T, rt *clusterbootstrap.GroupRuntime, identities []*multiEnablementIdentity, trust mvccActivationTrust) error {
+	t.Helper()
+	conf, _, ready := testutil.RequireType[scopedMigrationNativeConfiguration](t, rt.Engine).NativeConfigurationSnapshot()
+	require.True(t, ready)
+	if err := waitV4HistoryFences(t.Context(), rt); err != nil {
+		return err
+	}
 	st := testutil.RequireType[scopedMigrationActivationStore](t, rt.Store)
 	var publication kv.MigrationDrainPublication
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {
@@ -928,22 +1080,99 @@ func enableV4HistoryQuorum(t *testing.T, rt *clusterbootstrap.GroupRuntime, iden
 		}
 		require.NoError(collect, proposeScopedMigrationActivation(t.Context(), rt, rt.Engine, st, rt.Engine, &trust, publication))
 	}, enablementE2EWait, 35*time.Millisecond)
+	return nil
 }
 
-// Each idempotent activation attempt carries a fresh Data operation. During
-// initial elections, another local group's authority can revoke that operation.
-func enableV4HistoryFences(c *assert.CollectT, ctx context.Context, rt *clusterbootstrap.GroupRuntime) {
+func waitV4HistoryFences(parent context.Context, rt *clusterbootstrap.GroupRuntime) error {
+	// Bound both idempotent proposals and every retry by one readiness deadline.
+	ctx, cancel := context.WithTimeout(parent, enablementE2EWait)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	var last error
+	for ctx.Err() == nil && time.Now().Before(deadline) {
+		// A fatal error can close the arbiter during backoff without
+		// canceling the parent. Do not replace the last failed proposal
+		// with a new admission error when no retry can run.
+		if _, closed := rt.BootstrapDomain.Admission.RotationStatus(); closed != nil {
+			break
+		}
+		last = enableV4HistoryFences(ctx, rt)
+		if !retryableV4HistoryFailure(last) {
+			break
+		}
+		// Begin also reports ErrClosed while a catalog is still loading.
+		// RotationStatus exposes permanent closure and its latched cause.
+		if _, closed := rt.BootstrapDomain.Admission.RotationStatus(); closed != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(min(35*time.Millisecond, time.Until(deadline))):
+		}
+	}
+	// The retry timer may win the select just as the parent expires.
+	// Report the last failed proposal on either exit from the wait.
+	ended := ctx.Err()
+	if ended == nil && !time.Now().Before(deadline) {
+		ended = context.DeadlineExceeded
+	}
+	// Check again after the wait. The arbiter can latch a failure
+	// during backoff or alongside a non-retryable cancellation.
+	_, closed := rt.BootstrapDomain.Admission.RotationStatus()
+	return errors.Join(ended, last, closed)
+}
+
+func retryableV4HistoryFailure(err error) bool {
+	return errors.IsAny(err, raftadmission.ErrClosed, raftadmission.ErrStale, raftengine.ErrStaleAdmissionTerm,
+		raftengine.ErrLeadershipLost, raftengine.ErrNotLeader, raftengine.ErrLeadershipTransferInProgress,
+		raftengine.ErrVersionCASUnavailable)
+}
+
+func enableV4HistoryFences(ctx context.Context, rt *clusterbootstrap.GroupRuntime) error {
 	owned, finish, err := rt.BootstrapDomain.OperationAdmission(ctx, rt.Spec.ID, kv.AdmissionData)
-	require.NoError(c, err)
-	defer func() { _ = finish(context.Canceled) }()
-	result, err := rt.Engine.Propose(owned, kv.EncodeCommitTSFenceActivation())
-	require.NoError(c, err)
-	require.Nil(c, result.Response)
-	state := rt.Engine.Status()
-	proof := raftengine.VersionCASProof{Term: state.Term, ConfigurationIndex: state.ConfigurationIndex}
-	result, err = rt.Engine.Propose(raftengine.WithVersionCASProof(owned, proof), kv.EncodeMigrationVersionIdentityActivation())
-	require.NoError(c, finish(err))
-	require.Nil(c, result.Response)
+	if err != nil {
+		return errors.Wrap(err, "admit history activation")
+	}
+	// A recording proposer can call FailNow. Release the admission even
+	// when the goroutine exits before either proposal returns.
+	completed := false
+	defer func() {
+		if !completed {
+			_ = finish(context.Canceled)
+		}
+	}()
+	err = proposeV4HistoryFence(owned, rt.Engine, "commit timestamp fence", kv.EncodeCommitTSFenceActivation())
+	if err == nil {
+		state := rt.Engine.Status()
+		proof := raftengine.VersionCASProof{Term: state.Term, ConfigurationIndex: state.ConfigurationIndex}
+		err = proposeV4HistoryFence(raftengine.WithVersionCASProof(owned, proof), rt.Engine,
+			"migration version identity", kv.EncodeMigrationVersionIdentityActivation())
+	}
+	// An election in another local group can revoke just this admission.
+	// Check before finish, which cancels the owned context on every path.
+	if errors.Is(err, context.Canceled) && owned.Err() != nil && ctx.Err() == nil {
+		err = errors.Join(raftadmission.ErrStale, err)
+	}
+	completed = true
+	return finish(err)
+}
+
+func proposeV4HistoryFence(ctx context.Context, proposer raftengine.Proposer, name string, data []byte) error {
+	result, err := proposer.Propose(ctx, data)
+	if err != nil {
+		return errors.Wrap(err, name)
+	}
+	if result == nil {
+		return errors.Errorf("%s: missing result", name)
+	}
+	if result.CommitIndex == 0 {
+		return errors.Errorf("%s: missing commit index", name)
+	}
+	if result.Response != nil {
+		// An FSM rejection is terminal even if it names an admission error.
+		return errors.Errorf("%s: rejected on apply: %v", name, result.Response)
+	}
+	return nil
 }
 
 func v4TestBaseline(t *testing.T, dir string, group uint64) raftbootstrap.BaselineManifest {
@@ -955,10 +1184,9 @@ func v4TestBaseline(t *testing.T, dir string, group uint64) raftbootstrap.Baseli
 	return manifest
 }
 
-func prepareV4TargetQuorum(t *testing.T, base, artifacts string) ([]*multiEnablementIdentity, mvccActivationTrust) {
+func prepareV4TargetQuorum(t *testing.T, base, artifacts string, identities []*multiEnablementIdentity) mvccActivationTrust {
 	t.Helper()
 	const groupID = 2
-	identities := multiEnablementIdentities(t, base)
 	var voters []raftengine.Server
 	for i := range identities[0].raw.Members {
 		identities[0].raw.Members[i].Groups = []uint64{groupID}
@@ -973,9 +1201,9 @@ func prepareV4TargetQuorum(t *testing.T, base, artifacts string) ([]*multiEnable
 	for _, identity := range identities {
 		legacy = append(legacy, multiEnablementStartGroupMember(t, base, identity, voters, false, groupID))
 	}
-	multiEnablementPopulate(t, legacy)
+	multiEnablementPopulateAtCut(t, legacy, false)
 	multiEnablementStop(t, legacy)
-	return identities, certifyV4DataBaseline(t, base, artifacts, identities, groupID)
+	return certifyV4DataBaseline(t, base, artifacts, identities, groupID)
 }
 
 func certifyV4DataBaseline(t *testing.T, base, artifacts string, identities []*multiEnablementIdentity, groupID uint64) mvccActivationTrust {

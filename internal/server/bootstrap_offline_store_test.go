@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/bootjp/elastickv/internal/clusterbootstrap"
+	"github.com/bootjp/elastickv/internal/memcomparable"
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine/etcd"
 	"github.com/bootjp/elastickv/kv"
@@ -162,15 +163,18 @@ func TestBootstrapOfflineDataProbeRejectsMissingDurableMetadataAndLocks(t *testi
 	for _, kind := range []string{"watermark", "applied", "pending"} {
 		t.Run(kind, func(t *testing.T) {
 			root, _, _ := offlineDataStoreFixture(t, true)
-			db, err := pebble.Open(filepath.Join(root, clusterbootstrap.BootstrapOfflineDataPath), &pebble.Options{ErrorIfNotExists: true})
+			path := filepath.Join(root, clusterbootstrap.BootstrapOfflineDataPath)
+			comparer, err := store.OfflineMVCCComparer(path)
+			require.NoError(t, err)
+			db, err := pebble.Open(path, &pebble.Options{Comparer: comparer, ErrorIfNotExists: true})
 			require.NoError(t, err)
 			switch kind {
 			case "watermark":
-				require.NoError(t, db.Delete([]byte("_meta_last_commit_ts"), pebble.Sync))
+				require.NoError(t, db.Delete(store.OfflineMVCCMetadataKey([]byte("_meta_last_commit_ts")), pebble.Sync))
 			case "applied":
-				require.NoError(t, db.Delete([]byte("_meta_applied_index"), pebble.Sync))
+				require.NoError(t, db.Delete(store.OfflineMVCCMetadataKey([]byte("_meta_applied_index")), pebble.Sync))
 			case "pending":
-				key := binary.BigEndian.AppendUint64([]byte("!txn|lock|k"), ^uint64(20))
+				key := binary.BigEndian.AppendUint64(memcomparable.AppendSegment([]byte{1}, []byte("!txn|lock|k")), ^uint64(20))
 				value := make([]byte, 9+len("pending"))
 				copy(value[9:], "pending")
 				require.NoError(t, db.Set(key, value, pebble.Sync))
@@ -346,17 +350,20 @@ func TestBootstrapOfflineDataPreparationRejectsPostStageEditsAfterRestart(t *tes
 			require.NoError(t, err)
 			c := etcd.BaselinePreparationContext{DataDir: root, BackupDir: backup, Manifest: manifest}
 			require.NoError(t, callbacks.StagePreparation(t.Context(), c))
-			db, err := pebble.Open(filepath.Join(root, clusterbootstrap.BootstrapOfflineDataPath), &pebble.Options{ErrorIfNotExists: true})
+			path := filepath.Join(root, clusterbootstrap.BootstrapOfflineDataPath)
+			comparer, err := store.OfflineMVCCComparer(path)
+			require.NoError(t, err)
+			db, err := pebble.Open(path, &pebble.Options{Comparer: comparer, ErrorIfNotExists: true})
 			require.NoError(t, err)
 			switch kind {
 			case "preparation":
 				key, _, err := kv.PreparedBootstrapActivationMetadata(prepared.Probe.Identity, prepared)
 				require.NoError(t, err)
-				require.NoError(t, db.Set(append([]byte(store.RaftControlMetadataPrefix), key...), []byte("untrusted"), pebble.Sync))
+				require.NoError(t, db.Set(store.OfflineMVCCMetadataKey(append([]byte(store.RaftControlMetadataPrefix), key...)), []byte("untrusted"), pebble.Sync))
 			case "old history":
-				require.NoError(t, db.Delete(binary.BigEndian.AppendUint64([]byte("k"), ^uint64(10)), pebble.Sync))
+				require.NoError(t, db.Delete(binary.BigEndian.AppendUint64(memcomparable.AppendSegment([]byte{1}, []byte("k")), ^uint64(10)), pebble.Sync))
 			case "extra metadata":
-				require.NoError(t, db.Set([]byte(store.RaftControlMetadataPrefix+"J/unapproved"), []byte("extra"), pebble.Sync))
+				require.NoError(t, db.Set(store.OfflineMVCCMetadataKey([]byte(store.RaftControlMetadataPrefix+"J/unapproved")), []byte("extra"), pebble.Sync))
 			}
 			require.NoError(t, db.Close())
 			before := offlineDataFiles(t, root)

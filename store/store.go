@@ -3,8 +3,11 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"io"
 
+	"github.com/bootjp/elastickv/internal/memcomparable"
 	"github.com/cockroachdb/errors"
 )
 
@@ -13,6 +16,68 @@ import (
 // NOTE: this must match kv.TxnKeyPrefix ("!txn|"). The two cannot share a
 // single definition due to the store→kv import cycle.
 var txnInternalKeyPrefix = []byte("!txn|")
+
+// Attempt receipts are committed metadata. V5 retains the physical item
+// primary so protected exports can verify receipt ownership.
+const (
+	TxnAttemptReceiptPrefix      = "!txn|meta|attempt|"
+	DynamoItemReceiptPrefix      = "!txn|meta|ddb-item|"
+	dynamoItemReceiptKeyEnvelope = 51 // receipt namespace prefix plus a SHA-256 digest
+)
+
+// DynamoItemReceiptKey binds a V5 receipt to its physical item primary.
+func DynamoItemReceiptKey(primary []byte) []byte {
+	digest := sha256.Sum256(primary)
+	key := append([]byte(DynamoItemReceiptPrefix), primary...)
+	return append(key, digest[:]...)
+}
+
+// DynamoItemReceiptPrimary returns a digest-verified primary for receipt routing.
+func DynamoItemReceiptPrimary(key []byte) []byte {
+	body, ok := bytes.CutPrefix(key, []byte(DynamoItemReceiptPrefix))
+	if !ok || len(body) <= sha256.Size {
+		return nil
+	}
+	primary := body[:len(body)-sha256.Size]
+	if !bytes.HasPrefix(primary, []byte("!ddb|item|")) {
+		return nil
+	}
+	digest := sha256.Sum256(primary)
+	if !bytes.Equal(digest[:], body[len(primary):]) {
+		return nil
+	}
+	return primary
+}
+
+// ValidDynamoItemKeySuffix checks the physical hash and range key encoding.
+// An ordered item has a complete hash segment and an optional range segment.
+// Legacy items have two canonical URL-base64 segments and retain the separator
+// even if there is no range key.
+func ValidDynamoItemKeySuffix(tail []byte) bool {
+	if bytes.IndexByte(tail, 0) >= 0 {
+		var scratch [128]byte
+		_, rest, ok := memcomparable.ConsumeSegment(scratch[:0], tail)
+		if !ok || len(rest) == 0 {
+			return ok
+		}
+		_, rest, ok = memcomparable.ConsumeSegment(scratch[:0], rest)
+		return ok && len(rest) == 0
+	}
+	hash, rangeKey, ok := bytes.Cut(tail, []byte("|"))
+	return ok && validDynamoLegacyKeySegment(hash) && validDynamoLegacyKeySegment(rangeKey)
+}
+
+func validDynamoLegacyKeySegment(segment []byte) bool {
+	if bytes.ContainsAny(segment, "\r\n") {
+		return false
+	}
+	_, err := base64.RawURLEncoding.Strict().DecodeString(string(segment))
+	return err == nil
+}
+
+func isTxnAttemptReceipt(key []byte) bool {
+	return bytes.HasPrefix(key, []byte(TxnAttemptReceiptPrefix)) || bytes.HasPrefix(key, []byte(DynamoItemReceiptPrefix))
+}
 
 // txnLockKeyPrefix must match kv's txn lock namespace. Migration exports skip
 // these in-flight lock records so a target range never imports a stale lock.
@@ -339,6 +404,21 @@ type VersionPresenceReader interface {
 // contain keys only so callers can reuse range merging without loading values.
 type ReverseKeyRowScanner interface {
 	ReverseScanKeyRowsAt(ctx context.Context, start, end []byte, limit int, ts uint64) ([]*KVPair, error)
+}
+
+// PhysicalLimitScanner supports scans in both directions with separate
+// budgets for visible rows and physical work. The boolean is true if
+// the physical limit was reached or a remote scan cannot enforce it.
+type PhysicalLimitScanner interface {
+	ScanAtPhysicalLimit(ctx context.Context, start []byte, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*KVPair, bool, error)
+	ReverseScanAtPhysicalLimit(ctx context.Context, start []byte, end []byte, visibleLimit, physicalLimit int, ts uint64) ([]*KVPair, bool, error)
+}
+
+// AsPhysicalLimitScanner checks both directions on the supplied store.
+// The caller decides how to handle stores without that capability.
+func AsPhysicalLimitScanner(st MVCCStore) (PhysicalLimitScanner, bool) {
+	scanner, ok := st.(PhysicalLimitScanner)
+	return scanner, ok
 }
 
 // VersionedValueReader reads a live record and its commit timestamp together.

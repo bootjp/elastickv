@@ -383,7 +383,7 @@ func (t *leaseRefreshingTxn) stampLeaderIssuedTxnForVerifiedLocalCommit(ctx cont
 	if r == nil {
 		return 0, nil
 	}
-	meta, err := DecodeTxnMeta(metaMutation.Value)
+	meta, err := DecodeTxnMetaForLeaderStamp(r)
 	if err != nil {
 		return 0, errors.WithStack(err)
 	}
@@ -1117,7 +1117,7 @@ func (c *ShardedCoordinator) dispatchAdmitted(ctx context.Context, reqs *Operati
 		ctx = context.Background()
 	}
 
-	if err := validateOperationGroupForDispatch(reqs); err != nil {
+	if err := validateShardedDispatch(ctx, reqs); err != nil {
 		return nil, err
 	}
 
@@ -1870,7 +1870,10 @@ func (c *ShardedCoordinator) dispatchTxn(ctx context.Context, req *OperationGrou
 		return nil, errors.WithStack(ErrTxnPrimaryKeyRequired)
 	}
 	singleShard := len(gids) == 1 && c.allReadKeysInShard(req.ReadKeys, gids[0])
-	if err := c.validateCallerSuppliedTxnStart(ctx, req.StartTS, singleShard, callerSuppliedStartTS); err != nil {
+	if !matchesTimedParticipant(ctx, req, singleShard, gids) {
+		return nil, errors.WithStack(ErrReadSnapshotScope)
+	}
+	if err := c.validateTxnStart(ctx, req, singleShard, callerSuppliedStartTS); err != nil {
 		return nil, err
 	}
 	commitTS, err := c.settleTxnCommitTimestamp(ctx, singleShard, req.StartTS, req.CommitTS, req.Elems, grouped, bypassKeysByGroup)
@@ -1883,7 +1886,7 @@ func (c *ShardedCoordinator) dispatchTxn(ctx context.Context, req *OperationGrou
 		gid := gids[0]
 		return c.dispatchSingleShardTxn(ctx, gid, singleShardTxn{
 			startTS: req.StartTS, mutations: grouped[gid], readKeys: req.ReadKeys,
-			meta:                 TxnMeta{PrimaryKey: primaryKey, CommitTS: commitTS, PrevCommitTS: req.PrevCommitTS, AttemptID: req.TxnAttemptID},
+			meta:                 TxnMeta{PrimaryKey: primaryKey, CommitTS: commitTS, PrevCommitTS: req.PrevCommitTS, AttemptID: req.TxnAttemptID, DynamoItemReceipt: req.DynamoItemReceipt},
 			observedRouteVersion: observedRouteVersion, bypassKeys: bypassKeysByGroup[gid],
 		})
 	}
@@ -1943,6 +1946,13 @@ func (c *ShardedCoordinator) settleTxnCommitTimestamp(
 		return 0, err
 	}
 	return settled, nil
+}
+
+func (c *ShardedCoordinator) validateTxnStart(ctx context.Context, req *OperationGroup[OP], singleShard, callerSupplied bool) error {
+	if req.DynamoItemReceipt && !singleShard {
+		return errors.WithStack(ErrDynamoReceiptInactive)
+	}
+	return c.validateCallerSuppliedTxnStart(ctx, req.StartTS, singleShard, callerSupplied)
 }
 
 func (c *ShardedCoordinator) validateCallerSuppliedTxnStart(ctx context.Context, startTS uint64, singleShard, callerSupplied bool) error {
@@ -2012,6 +2022,7 @@ func (c *ShardedCoordinator) validateCrossShardReadTimestamp(
 // multiShardTxn holds the routing and timestamp decisions for one 2PC attempt.
 // All phases use the same participants and write-fence bypass keys.
 type multiShardTxn struct {
+	owner                           txnOwner
 	startTS, commitTS, prevCommitTS uint64
 	primaryKey                      []byte
 	grouped                         map[uint64][]*pb.Mutation
@@ -2064,7 +2075,7 @@ func (c *ShardedCoordinator) dispatchMultiShardTxn(ctx context.Context, plan *mu
 	prepared, unresolved, err := c.prewriteTxn(ctx, plan, groupedReadKeys)
 	if err != nil {
 		retainIdentity = unresolved
-		return nil, err
+		return nil, plan.unresolvedError(err, unresolved)
 	}
 
 	primaryGid, maxIndex, err := c.commitPrimaryTxn(ctx, plan)
@@ -2075,7 +2086,7 @@ func (c *ShardedCoordinator) dispatchMultiShardTxn(ctx context.Context, plan *mu
 			// caller has since cancelled.
 			cleaned := c.cleanupPreparedTxn(ctx, plan, prepared)
 			retainIdentity = !cleaned
-			return nil, errors.WithStack(err)
+			return nil, plan.unresolvedError(err, !cleaned)
 		}
 		// A lost primary COMMIT response may conceal a durable commit
 		// decision. Aborting prepared secondaries here can then turn one
@@ -2108,7 +2119,7 @@ func primaryCommitDefinitelyRejected(err error) bool {
 	if errors.Is(err, ErrTransactionOutcomeUnknown) {
 		return false
 	}
-	return isRawApplyVerdict(err) ||
+	return isRawApplyVerdict(err) || IsOwnerPrepareNotSubmitted(err) ||
 		errors.Is(err, ErrComposed1Violation) ||
 		errors.Is(err, raftengine.ErrNotLeader) ||
 		errors.Is(err, raftengine.ErrLeadershipTransferInProgress)
@@ -2254,13 +2265,16 @@ func (c *ShardedCoordinator) cleanupPreparedTxn(ctx context.Context, plan *multi
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), verifyLeaderTimeout)
 	defer cancel()
 	abortTS := c.abortTimestamp(cleanupCtx, plan.startTS, plan.commitTS)
+	if plan.owner != (txnOwner{}) {
+		return c.abortOwnedTxn(cleanupCtx, plan, prepared, abortTS)
+	}
 	return c.abortPreparedTxn(cleanupCtx, plan.startTS, plan.primaryKey, prepared, abortTS)
 }
 
 // prewriteTxn reports whether an error may leave a PREPARE or lock unresolved.
 // That identity must remain reserved even after the request returns.
 func (c *ShardedCoordinator) prewriteTxn(ctx context.Context, plan *multiShardTxn, groupedReadKeys map[uint64][][]byte) ([]preparedGroup, bool, error) {
-	prepareMetas, err := c.prepareEvidenceMetas(ctx, plan.primaryKey, plan.commitTS, plan.gids)
+	requests, err := c.prepareRequests(ctx, plan, groupedReadKeys)
 	if err != nil {
 		return nil, false, err
 	}
@@ -2272,16 +2286,7 @@ func (c *ShardedCoordinator) prewriteTxn(ctx context.Context, plan *multiShardTx
 			cleaned := c.cleanupPreparedTxn(ctx, plan, prepared)
 			return nil, !cleaned, err
 		}
-		req := &pb.Request{
-			IsTxn:                true,
-			Phase:                pb.Phase_PREPARE,
-			Ts:                   plan.startTS,
-			Mutations:            append([]*pb.Mutation{prepareMetas[gid]}, plan.grouped[gid]...),
-			ReadKeys:             groupedReadKeys[gid],
-			ObservedRouteVersion: plan.observedRouteVersion,
-			WriteFenceBypassKeys: plan.bypassKeysByGroup[gid],
-		}
-		response, err := g.Txn.Commit(ctx, []*pb.Request{req})
+		response, err := submitTxnPhase(ctx, g.Txn, requests[gid])
 		if err == nil && response == nil {
 			err = ErrTransactionOutcomeUnknown
 		}
@@ -2307,7 +2312,7 @@ func (c *ShardedCoordinator) prewriteTxn(ctx context.Context, plan *multiShardTx
 }
 
 func (c *ShardedCoordinator) commitPrimaryTxn(ctx context.Context, plan *multiShardTxn) (uint64, uint64, error) {
-	primaryGid, ok := primaryGroupIDForKey(plan.primaryKey, plan.grouped, plan.gids)
+	primaryGid, ok := plan.primaryGroup()
 	if !ok {
 		return 0, 0, errors.WithStack(ErrInvalidRequest)
 	}
@@ -2317,7 +2322,7 @@ func (c *ShardedCoordinator) commitPrimaryTxn(ctx context.Context, plan *multiSh
 		return 0, 0, err
 	}
 
-	meta := txnMetaMutation(plan.primaryKey, plan.commitTS)
+	meta := plan.terminalMeta(plan.commitTS)
 	keys := keyMutations(plan.grouped[primaryGid])
 	req := &pb.Request{
 		IsTxn:                true,
@@ -2328,7 +2333,7 @@ func (c *ShardedCoordinator) commitPrimaryTxn(ctx context.Context, plan *multiSh
 		WriteFenceBypassKeys: plan.bypassKeysByGroup[primaryGid],
 	}
 
-	r, err := g.Txn.Commit(ctx, []*pb.Request{req})
+	r, err := submitTxnPhase(ctx, g.Txn, req)
 	if err != nil {
 		return primaryGid, 0, errors.WithStack(err)
 	}
@@ -2352,7 +2357,7 @@ func primaryGroupIDForKey(primaryKey []byte, grouped map[uint64][]*pb.Mutation, 
 func (c *ShardedCoordinator) commitSecondaryTxns(ctx context.Context, plan *multiShardTxn, primaryGid, maxIndex uint64) (uint64, error) {
 	// A route shift after the durable primary decision must surface as a
 	// secondary failure. Retrying the whole transaction could replay a commit.
-	meta := txnMetaMutation(plan.primaryKey, plan.commitTS)
+	meta := plan.terminalMeta(plan.commitTS)
 
 	for _, gid := range plan.gids {
 		if gid == primaryGid {
@@ -2425,11 +2430,11 @@ func commitSecondaryWithRetry(ctx context.Context, g *ShardGroup, req *pb.Reques
 	}
 	var lastErr error
 	for attempt := range txnSecondaryCommitRetryAttempts {
-		resp, err := g.Txn.Commit(ctx, []*pb.Request{req})
+		resp, err := submitTxnPhase(ctx, g.Txn, req)
 		if err == nil {
 			return resp, nil
 		}
-		if preserveOutcomes && errors.Is(err, ErrTransactionOutcomeUnknown) {
+		if (preserveOutcomes || HasTxnOwnerMeta(req)) && errors.Is(err, ErrTransactionOutcomeUnknown) {
 			return nil, errors.WithStack(err)
 		}
 		lastErr = err
@@ -2478,12 +2483,12 @@ func (c *ShardedCoordinator) abortPreparedGroup(ctx context.Context, startTS uin
 		Ts:        startTS,
 		Mutations: append([]*pb.Mutation{meta}, pg.keys...),
 	}
-	response, err := g.Txn.Commit(ctx, []*pb.Request{req})
+	response, err := submitTxnPhase(ctx, g.Txn, req)
 	if err == nil && response == nil {
 		err = ErrTransactionOutcomeUnknown
 	}
 	if errors.Is(err, ErrTxnAlreadyCommitted) {
-		return true
+		return !ownerMetaHeader(meta)
 	}
 	if err != nil {
 		if logger := c.logger(); logger.Enabled(context.Background(), slog.LevelWarn) {
@@ -2905,7 +2910,9 @@ func (c *ShardedCoordinator) LeaseReadForKey(ctx context.Context, key []byte) (u
 	if !ok {
 		return 0, errors.WithStack(ErrLeaderNotFound)
 	}
-	c.observeRead(ctx, routeID, key)
+	if !leaseReadObservedByCaller(ctx) {
+		c.observeRead(ctx, routeID, key)
+	}
 	return groupLeaseRead(ctx, g, c.leaseObserver)
 }
 
@@ -3204,7 +3211,7 @@ func (c *ShardedCoordinator) engineGroupIDForKey(key []byte) uint64 {
 }
 
 func (c *ShardedCoordinator) resolveGroupAndRouteForKey(key []byte) (uint64, uint64, bool) {
-	if route, ok := c.s3BucketAuxiliaryOwnerRouteForKey(key); ok {
+	if route, ok := resolveIntervalOwner(c.engine, key); ok {
 		return route.GroupID, route.RouteID, true
 	}
 	gid, ok := c.router.ResolveGroup(key)
@@ -3216,17 +3223,6 @@ func (c *ShardedCoordinator) resolveGroupAndRouteForKey(key []byte) (uint64, uin
 		routeID = route.RouteID
 	}
 	return gid, routeID, true
-}
-
-func (c *ShardedCoordinator) s3BucketAuxiliaryOwnerRouteForKey(key []byte) (distribution.Route, bool) {
-	if c == nil || c.engine == nil {
-		return distribution.Route{}, false
-	}
-	start, end, ok := s3BucketAuxiliaryRouteRange(key)
-	if !ok {
-		return distribution.Route{}, false
-	}
-	return s3BucketAuxiliaryOwnerRouteFromRange(start, end, c.engine.GetIntersectingRoutes(start, end))
 }
 
 // EngineGroupIDForKey reports the Raft group ID that owns key, or 0 when
@@ -3320,7 +3316,7 @@ func (c *ShardedCoordinator) stagedVisibilityReadKeyAlias(gid uint64, key []byte
 	if _, _, ok := distribution.MigrationStagedDataKeyParts(key); ok {
 		return nil, false
 	}
-	if route, ok := c.s3BucketAuxiliaryOwnerRouteForKey(key); ok {
+	if route, ok := resolveIntervalOwner(c.engine, key); ok {
 		return stagedVisibilityReadKeyAliasForRoute(gid, key, route)
 	}
 	route, ok := c.engine.GetRoute(routeKey(key))
@@ -3472,7 +3468,7 @@ func (c *ShardedCoordinator) stagedVisibilityRouteForReadKey(gid uint64, key []b
 	if _, _, ok := distribution.MigrationStagedDataKeyParts(key); ok {
 		return distribution.Route{}, false
 	}
-	if route, ok := c.s3BucketAuxiliaryOwnerRouteForKey(key); ok {
+	if route, ok := resolveIntervalOwner(c.engine, key); ok {
 		return route, route.GroupID == gid && routeHasStagedVisibility(route)
 	}
 	route, ok := c.engine.GetRoute(routeKey(key))
@@ -3490,6 +3486,16 @@ func maxStagedVisibilityLatestCommitTS(liveTS uint64, liveExists bool, stagedTS 
 }
 
 var _ Coordinator = (*ShardedCoordinator)(nil)
+
+func validateShardedDispatch(ctx context.Context, reqs *OperationGroup[OP]) error {
+	if err := validateOperationGroupForDispatch(reqs); err != nil {
+		return err
+	}
+	if reqs.DynamoItemReceipt && reqs.CommitTS == 0 && ctx.Value(leaderIssuedCommitTSContextKey{}) != true {
+		return ErrInvalidRequest
+	}
+	return nil
+}
 
 func validateOperationGroupForDispatch(reqs *OperationGroup[OP]) error {
 	if err := validateOperationGroup(reqs); err != nil {
@@ -3527,6 +3533,9 @@ func validateOperationGroup(reqs *OperationGroup[OP]) error {
 }
 
 func validOperationAttempt(reqs *OperationGroup[OP]) bool {
+	if reqs.DynamoItemReceipt {
+		return validItemAttemptOperation(reqs)
+	}
 	return len(reqs.TxnAttemptID) == 0 || (reqs.IsTxn && len(reqs.TxnAttemptID) == txnAttemptIDSize)
 }
 

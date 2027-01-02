@@ -28,7 +28,7 @@ func writeRedisFile(t *testing.T, root, rel string, data []byte) {
 }
 
 // encodeRedisTree runs the Redis encoder over inRoot and returns the
-// resulting EKVPBBL1 bytes.
+// resulting EKVPBBL2 bytes.
 func encodeRedisTree(t *testing.T, inRoot string) []byte {
 	t.Helper()
 	b := newSnapshotBuilder(redisEncTS)
@@ -44,9 +44,10 @@ func encodeRedisTree(t *testing.T, inRoot string) []byte {
 
 func snapshotUserValueForKey(t *testing.T, b *snapshotBuilder, userKey []byte) []byte {
 	t.Helper()
-	for _, entry := range b.entries {
-		if len(entry.key) == len(userKey)+snapshotTSSize && bytes.HasPrefix(entry.key, userKey) {
-			return entry.val[snapshotValueHeaderSize:]
+	for _, raw := range b.entries {
+		entry := decodeBuilderEntry(t, raw)
+		if entry.CommitTS == b.commitTS && bytes.Equal(entry.UserKey, userKey) {
+			return entry.UserValue
 		}
 	}
 	t.Fatalf("missing encoded entry for user key %q", userKey)

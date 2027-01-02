@@ -60,14 +60,16 @@ type bootstrapE2EMultiGroupEndpoint struct {
 }
 
 type bootstrapE2EMultiGroupListeners struct {
-	grpc   map[uint64]net.Listener
-	redis  net.Listener
-	dynamo net.Listener
+	storageOnly bool
+	grpc        map[uint64]net.Listener
+	redis       net.Listener
+	dynamo      net.Listener
 }
 
 type bootstrapE2ENode struct {
-	id       string
-	runtimes []*clusterbootstrap.GroupRuntime
+	readTracker *kv.ActiveTimestampTracker
+	id          string
+	runtimes    []*clusterbootstrap.GroupRuntime
 
 	shardStore     *kv.ShardStore
 	coordinate     *kv.ShardedCoordinator
@@ -119,6 +121,7 @@ func (n *bootstrapE2ENode) close() error {
 	if n.eg != nil {
 		waitErr = n.eg.Wait()
 	}
+	n.readTracker.Close()
 
 	if n.shardStore != nil {
 		_ = n.shardStore.Close()
@@ -613,6 +616,7 @@ func startBootstrapE2ENode(
 		runCtx,
 		eg,
 		cancel,
+		ep.id,
 		runtimes,
 		shardStore,
 		coordinate,
@@ -668,8 +672,9 @@ func startBootstrapE2EMultiGroupNode(
 		return nil, err
 	}
 	clock := kv.NewHLC()
+	tracker := kv.NewActiveTimestampTracker()
 	runtimes, shardGroups, err := buildShardGroups(ep.id, baseDir, cfg.Groups, cfg.Multi, bootstrap,
-		bootstrapCfg, factory, nil, clock, kv.NewActiveTimestampTracker(), nil, nil, "",
+		bootstrapCfg, factory, nil, clock, tracker, nil, nil, "",
 		encryptionwiring.WriteWiring{}, cfg.Engine)
 	if err != nil {
 		return nil, err
@@ -702,6 +707,7 @@ func startBootstrapE2EMultiGroupNode(
 		runCtx,
 		eg,
 		cancel,
+		ep.id,
 		runtimes,
 		shardStore,
 		coordinate,
@@ -719,6 +725,7 @@ func startBootstrapE2EMultiGroupNode(
 	}
 
 	return &bootstrapE2ENode{
+		readTracker:    tracker,
 		id:             ep.id,
 		runtimes:       runtimes,
 		shardStore:     shardStore,
@@ -784,6 +791,7 @@ func startRuntimeServersWithBoundListeners(
 	ctx context.Context,
 	eg *errgroup.Group,
 	cancel context.CancelFunc,
+	raftID string,
 	runtimes []*clusterbootstrap.GroupRuntime,
 	shardStore *kv.ShardStore,
 	coordinate kv.Coordinator,
@@ -801,7 +809,7 @@ func startRuntimeServersWithBoundListeners(
 	if err := startBoundRedisServer(ctx, eg, listeners.redis, shardStore, coordinate, leaderRedis, redisAddr, relay); err != nil {
 		return waitErrgroupAfterStartupFailure(cancel, eg, err)
 	}
-	if err := startBoundGRPCServer(ctx, eg, rt, shardStore, coordinate, distServer, relay, nil, listeners.grpc); err != nil {
+	if err := startBoundGRPCServer(ctx, eg, raftID, rt, shardStore, coordinate, distServer, relay, nil, listeners.grpc); err != nil {
 		return waitErrgroupAfterStartupFailure(cancel, eg, err)
 	}
 	if err := startBoundDynamoDBServer(ctx, eg, listeners.dynamo, shardStore, coordinate); err != nil {
@@ -814,6 +822,7 @@ func startRuntimeServersWithBoundMultiGroupListeners(
 	ctx context.Context,
 	eg *errgroup.Group,
 	cancel context.CancelFunc,
+	raftID string,
 	runtimes []*clusterbootstrap.GroupRuntime,
 	shardStore *kv.ShardStore,
 	coordinate kv.Coordinator,
@@ -826,14 +835,19 @@ func startRuntimeServersWithBoundMultiGroupListeners(
 		return waitErrgroupAfterStartupFailure(cancel, eg, fmt.Errorf("expected at least one runtime"))
 	}
 	relay := adapter.NewRedisPubSubRelay()
-	redisAddr := leaderRedis[runtimes[0].Spec.Address]
-	if err := startBoundRedisServer(ctx, eg, listeners.redis, shardStore, coordinate, leaderRedis, redisAddr, relay); err != nil {
-		return waitErrgroupAfterStartupFailure(cancel, eg, err)
-	}
-	for _, rt := range runtimes {
-		if err := startBoundGRPCServer(ctx, eg, rt, shardStore, coordinate, distServer, relay, nil, listeners.grpc[rt.Spec.ID], migration...); err != nil {
+	if !listeners.storageOnly {
+		redisAddr := leaderRedis[runtimes[0].Spec.Address]
+		if err := startBoundRedisServer(ctx, eg, listeners.redis, shardStore, coordinate, leaderRedis, redisAddr, relay); err != nil {
 			return waitErrgroupAfterStartupFailure(cancel, eg, err)
 		}
+	}
+	for _, rt := range runtimes {
+		if err := startBoundGRPCServer(ctx, eg, raftID, rt, shardStore, coordinate, distServer, relay, nil, listeners.grpc[rt.Spec.ID], migration...); err != nil {
+			return waitErrgroupAfterStartupFailure(cancel, eg, err)
+		}
+	}
+	if listeners.storageOnly {
+		return nil
 	}
 	if err := startBoundDynamoDBServer(ctx, eg, listeners.dynamo, shardStore, coordinate); err != nil {
 		return waitErrgroupAfterStartupFailure(cancel, eg, err)
@@ -841,9 +855,20 @@ func startRuntimeServersWithBoundMultiGroupListeners(
 	return nil
 }
 
+func bootstrapBoundGRPCOptions(rt *clusterbootstrap.GroupRuntime, raftID string, migration []bootstrapE2EMigrationConfig) []grpc.ServerOption {
+	var auth nodeauth.AdminGRPCInterceptors
+	if len(migration) != 0 {
+		auth = migration[0].auth
+	} else if groupFeatures(rt.Engine) == (raftengine.RequiredFeatures{}) {
+		return nil
+	}
+	return raftGRPCServerOptions(withRuntimeReceiptCapabilities(auth, rt, raftID))
+}
+
 func startBoundGRPCServer(
 	ctx context.Context,
 	eg *errgroup.Group,
+	raftID string,
 	rt *clusterbootstrap.GroupRuntime,
 	shardStore *kv.ShardStore,
 	coordinate kv.Coordinator,
@@ -860,13 +885,11 @@ func startBoundGRPCServer(
 		return fmt.Errorf("grpc listener is required")
 	}
 
-	serverOpts := []grpc.ServerOption{}
 	var trx kv.Transactional = kv.NewTransactionWithProposer(rt.Engine)
 	if len(migration) != 0 {
-		serverOpts = raftGRPCServerOptions(migration[0].auth)
 		trx = forwardTransactionForGroup(rt, migration[0].groups, nil)
 	}
-	gs := grpc.NewServer(serverOpts...)
+	gs := grpc.NewServer(bootstrapBoundGRPCOptions(rt, raftID, migration)...)
 	grpcSvc := adapter.NewGRPCServer(shardStore, coordinate)
 	pb.RegisterRawKVServer(gs, grpcSvc)
 	pb.RegisterTransactionalKVServer(gs, grpcSvc)
@@ -877,7 +900,7 @@ func startBoundGRPCServer(
 	}
 	if len(migration) != 0 {
 		groups := migration[0].groups
-		internalOpts = append(internalOpts, adapter.WithInternalRouteEngine(migration[0].routes))
+		internalOpts = append(internalOpts, adapter.WithInternalRouteEngine(migration[0].routes), adapter.WithMVCCHistoryPeers(migration[0].auth.MigrationToken))
 		internalOpts = append(internalOpts, internalServerOptions(coordinate, nil, rt.Engine, groups[rt.Spec.ID], rt.Spec.ID)...)
 		internalOpts = append(internalOpts, internalReadWatermarkOptions(migration[0].readWatermarkAdvance, rt, groups)...)
 		internalOpts = append(internalOpts, adapter.WithInternalMigrationOwnershipReady(func() bool {

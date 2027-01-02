@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"context"
+	"path/filepath"
 
 	"github.com/bootjp/elastickv/internal/raftbootstrap"
 	"github.com/bootjp/elastickv/internal/raftengine"
@@ -119,6 +120,21 @@ func ProvisionProtectedMVCCRecovery(ctx context.Context, dir, provisionDir strin
 	id := baseline.identity
 	if id.PreparationDigest == [32]byte{} || id.NodeID == 0 {
 		return errors.New("protected MVCC recovery requires a verified baseline archive")
+	}
+	recovery, err := OpenMVCCRecovery(dir, provisionDir, id.Identity.Group, id.NodeID, owner)
+	if err != nil {
+		return err
+	}
+	if recovery != nil {
+		if err := recovery.VerifyProtectedBaseline(baseline); err != nil {
+			return err
+		}
+		cut := recovery.journal.certificate.receipt.Boundary.Commit
+		if _, err := recovery.VerifyProvisionedCut(ctx, encryption, id.Identity.Group, activation, cut, id.Identity.Cluster); err != nil {
+			return err
+		}
+		// A previous attempt may have renamed the receipt before syncing its directory.
+		return syncDir(filepath.Dir(recovery.journal.introduction.path))
 	}
 	return provisionMVCCRecovery(ctx, dir, provisionDir, owner, id.Identity.Group, id.NodeID, id.Identity.Cluster, activation, encryption, &id)
 }

@@ -27,7 +27,7 @@ func TestReclaimInternalRecordPreservesNewVersionAndPrefixNeighbor(t *testing.T)
 	key := []byte("!redis|txn-wide-list|example")
 	// This distinct user key sorts between the TS 20 and TS 10
 	// encodings of key. A Pebble range delete would also remove it.
-	neighbor := encodeKey(key, 15)
+	neighbor := pebbleMemComparableKeys.point(key, 15)
 	require.NoError(t, st.PutAt(ctx, key, nil, 10, 0))
 	require.NoError(t, st.PutAt(ctx, neighbor, []byte("keep"), 15, 0))
 	require.NoError(t, st.DeleteAt(ctx, key, 20))
@@ -160,7 +160,13 @@ func compactInternalRecordTrial(t *testing.T, st *pebbleStore) {
 	require.NoError(t, st.db.Compact(t.Context(), []byte{0}, []byte{0xff}, false))
 }
 
-func measureInternalRecordTrial(t *testing.T, dir string) internalRecordDiskBytes {
+// A single measurement can report to the test or to one polling attempt.
+type diskTrialReporter interface {
+	require.TestingT
+	Helper()
+}
+
+func measureInternalRecordTrial(t diskTrialReporter, dir string) internalRecordDiskBytes {
 	t.Helper()
 	var result internalRecordDiskBytes
 	require.NoError(t, filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {

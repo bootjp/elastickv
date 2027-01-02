@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"hash/crc32"
 	"io"
 	"log/slog"
 	"os"
@@ -120,6 +121,9 @@ func (s *peerStream) disabledErr() error {
 type GRPCTransport struct {
 	pb.UnimplementedEtcdRaftServer
 
+	// Immutable once startup opens ingress. Zero is the legacy wire.
+	protocol groupProtocol
+
 	mu                      sync.RWMutex
 	closed                  bool
 	lifecycleCtx            context.Context
@@ -148,6 +152,7 @@ type GRPCTransport struct {
 	snapshotRouteCapability snapshotRouteCapability
 	startupIngressBlocked   bool
 	redisFenceGCObserver    func(*pb.EtcdRaftRedisFenceGCProbe) bool
+	quorumWriteIngress      *quorumWriteIngress
 	snapshotChunkSize       int
 	spoolDir                string
 	fsmSnapDir              string
@@ -499,11 +504,7 @@ func (t *GRPCTransport) dispatchSnapshot(ctx context.Context, msg raftpb.Message
 		openFn := t.openFSMPayload
 		t.mu.RUnlock()
 		if openFn != nil {
-			tok, err := decodeSnapshotToken(msg.Snapshot.Data)
-			if err != nil {
-				return errors.WithStack(err)
-			}
-			return t.streamFSMSnapshot(ctx, msg, tok.Index, openFn)
+			return t.streamFSMSnapshot(ctx, msg, openFn)
 		}
 	}
 
@@ -539,7 +540,12 @@ func (t *GRPCTransport) releaseSnapshotSend() {
 
 // streamFSMSnapshot streams the .fsm payload file directly to the peer using
 // chunked gRPC without loading the full content into memory.
-func (t *GRPCTransport) streamFSMSnapshot(ctx context.Context, msg raftpb.Message, index uint64, openFn func(uint64) (io.ReadCloser, error)) error {
+func (t *GRPCTransport) streamFSMSnapshot(ctx context.Context, msg raftpb.Message, openFn func(uint64) (io.ReadCloser, error)) error {
+	token, err := snapshotTokenFor(msg.Snapshot)
+	if err != nil {
+		return err
+	}
+	index := token.Index
 	rc, err := openFn(index)
 	if err != nil {
 		return err
@@ -550,7 +556,7 @@ func (t *GRPCTransport) streamFSMSnapshot(ctx context.Context, msg raftpb.Messag
 		}
 	}()
 
-	header, err := snapshotMessageHeader(msg)
+	header, err := t.snapshotMessageHeader(msg)
 	if err != nil {
 		return err
 	}
@@ -565,7 +571,7 @@ func (t *GRPCTransport) streamFSMSnapshot(ctx context.Context, msg raftpb.Messag
 	// Count payload bytes so a sender-side total can be correlated against the
 	// receiver-side total when a follower fails to restore. A mismatch points
 	// at transport truncation; a match points at a format/parsing issue.
-	counter := &countingReadCloser{inner: rc}
+	counter := &snapshotSendReader{inner: rc, expected: token.CRC32C}
 	if err := sendSnapshotReaderChunks(stream, header, limitSnapshotReader(ctx, counter), t.chunkSize()); err != nil &&
 		!errors.Is(err, io.EOF) {
 		return err
@@ -582,19 +588,27 @@ func (t *GRPCTransport) streamFSMSnapshot(ctx context.Context, msg raftpb.Messag
 	return nil
 }
 
-type countingReadCloser struct {
-	inner io.ReadCloser
-	n     int64
+// sendSnapshotReaderChunks waits for EOF before marking a chunk final.
+// Check the bytes actually sent against the selected token at that point.
+// Otherwise a receiver could seal damage in an unused local body with a
+// new checksum. On mismatch withhold the last read even if it filled p.
+type snapshotSendReader struct {
+	inner         io.Reader
+	n             int64
+	crc, expected uint32
 }
 
-func (c *countingReadCloser) Read(p []byte) (int, error) {
+func (c *snapshotSendReader) Read(p []byte) (int, error) {
 	n, err := c.inner.Read(p)
 	c.n += int64(n)
-	return n, err //nolint:wrapcheck // preserve io.EOF sentinel identity for callers
-}
-
-func (c *countingReadCloser) Close() error {
-	return c.inner.Close() //nolint:wrapcheck // caller expects the underlying close error verbatim
+	c.crc = crc32.Update(c.crc, crc32cTable, p[:n])
+	if errors.Is(err, io.ErrUnexpectedEOF) || (errors.Is(err, io.EOF) && c.crc != c.expected) {
+		return 0, errors.WithStack(ErrFSMSnapshotFileCRC)
+	}
+	if errors.Is(err, io.EOF) {
+		return n, io.EOF
+	}
+	return n, errors.WithStack(err)
 }
 
 // applyBridgeMode implements the Phase 1 bridge: when MemoryStorage holds a
@@ -616,7 +630,7 @@ func (t *GRPCTransport) applyBridgeMode(ctx context.Context, msg raftpb.Message)
 		return msg, nil
 	}
 
-	tok, err := decodeSnapshotToken(msg.Snapshot.Data)
+	tok, err := snapshotTokenFor(msg.Snapshot)
 	if err != nil {
 		return msg, errors.WithStack(err)
 	}
@@ -635,6 +649,9 @@ func (t *GRPCTransport) applyBridgeMode(ctx context.Context, msg raftpb.Message)
 		return msg, errors.WithStack(err)
 	}
 
+	if crc32.Checksum(payload, crc32cTable) != tok.CRC32C {
+		return msg, errors.WithStack(ErrFSMSnapshotFileCRC)
+	}
 	snapCopy := *msg.Snapshot
 	snapCopy.Data = payload
 	msg.Snapshot = &snapCopy
@@ -645,7 +662,7 @@ func (t *GRPCTransport) dispatchRegular(ctx context.Context, msg raftpb.Message)
 	ctx, cancel := transportContext(ctx, defaultDispatchTimeout)
 	defer cancel()
 
-	raw, err := proto.Marshal(&msg)
+	raw, err := marshalRaftMessage(t.protocol, &msg)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -697,7 +714,7 @@ func (t *GRPCTransport) dispatchElectionReply(ctx context.Context, msg raftpb.Me
 		return err
 	}
 	peer.Address = address
-	raw, err := proto.Marshal(&msg)
+	raw, err := marshalRaftMessage(t.protocol, &msg)
 	if err != nil {
 		return errors.WithStack(err)
 	}
@@ -1098,7 +1115,7 @@ func (t *GRPCTransport) checkSnapshotIngress(withRoutes bool) error {
 func (t *GRPCTransport) preflightSnapshotStream(stream pb.EtcdRaft_SendSnapshotServer) (raftpb.Message,
 	*pb.EtcdRaftSnapshotChunk, error,
 ) {
-	metadata, firstPayloadChunk, err := receiveSnapshotMetadata(stream)
+	metadata, firstPayloadChunk, err := t.receiveSnapshotMetadata(stream)
 	if err != nil {
 		return raftpb.Message{}, nil, err
 	}
@@ -1220,7 +1237,7 @@ func (t *GRPCTransport) checkStartupIngress() error {
 
 func (t *GRPCTransport) handleRaftRequest(ctx context.Context, req *pb.EtcdRaftMessage) error {
 	var msg raftpb.Message
-	if err := proto.Unmarshal(req.Message, &msg); err != nil {
+	if err := t.decodeRaftMessage(req.Message, &msg); err != nil {
 		return errors.WithStack(err)
 	}
 	if isSnapshotMsg(msg) && t.snapshotRoutesRequired() {
@@ -1238,7 +1255,7 @@ func (t *GRPCTransport) sendSnapshot(ctx context.Context, msg raftpb.Message) er
 		return err
 	}
 
-	header, payload, err := splitSnapshotMessage(msg)
+	header, payload, err := t.splitSnapshotMessage(msg)
 	if err != nil {
 		return err
 	}
@@ -1346,11 +1363,8 @@ func (t *GRPCTransport) chunkSize() int {
 	return defaultSnapshotChunkSize
 }
 
-func splitSnapshotMessage(msg raftpb.Message) ([]byte, []byte, error) {
-	if msg.Snapshot == nil {
-		return nil, nil, errors.WithStack(errSnapshotMessageNil)
-	}
-	header, err := snapshotMessageHeader(msg)
+func (t *GRPCTransport) splitSnapshotMessage(msg raftpb.Message) ([]byte, []byte, error) {
+	header, err := t.snapshotMessageHeader(msg)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1365,16 +1379,12 @@ func snapshotMetadataOnly(snapshot *raftpb.Snapshot) *raftpb.Snapshot {
 	return metadata
 }
 
-func snapshotMessageHeader(msg raftpb.Message) ([]byte, error) {
+func (t *GRPCTransport) snapshotMessageHeader(msg raftpb.Message) ([]byte, error) {
 	if msg.Snapshot == nil {
 		return nil, errors.WithStack(errSnapshotMessageNil)
 	}
 	msg.Snapshot = snapshotMetadataOnly(msg.Snapshot)
-	header, err := proto.Marshal(&msg)
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	return header, nil
+	return marshalRaftMessage(t.protocol, &msg)
 }
 
 // sendSnapshotChunk returns io.EOF unchanged when the receiver has already
@@ -1657,7 +1667,7 @@ func copySnapshotPayload(stream pb.EtcdRaft_SendSnapshotServer, chunk *pb.EtcdRa
 
 // receiveSnapshotMetadata leaves payload bytes in the header for the body
 // reader. No FSM file is touched before validation and admission.
-func receiveSnapshotMetadata(stream pb.EtcdRaft_SendSnapshotServer) (raftpb.Message, *pb.EtcdRaftSnapshotChunk, error) {
+func (t *GRPCTransport) receiveSnapshotMetadata(stream pb.EtcdRaft_SendSnapshotServer) (raftpb.Message, *pb.EtcdRaftSnapshotChunk, error) {
 	for {
 		chunk, err := recvSnapshotChunk(stream)
 		if err != nil {
@@ -1670,7 +1680,7 @@ func receiveSnapshotMetadata(stream pb.EtcdRaft_SendSnapshotServer) (raftpb.Mess
 			continue
 		}
 		var metadata raftpb.Message
-		if err := proto.Unmarshal(chunk.Metadata, &metadata); err != nil {
+		if err := t.decodeRaftMessage(chunk.Metadata, &metadata); err != nil {
 			return raftpb.Message{}, nil, errors.WithStack(err)
 		}
 		return metadata, &pb.EtcdRaftSnapshotChunk{Chunk: chunk.Chunk, Final: chunk.Final}, nil

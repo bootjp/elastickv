@@ -10,9 +10,13 @@ import (
 )
 
 func namespacePreallocationUnlinked(info os.FileInfo) error {
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || stat.Nlink != 1 {
+	if !nativeFileHasSingleLink(info) {
 		return errors.Wrap(ErrOfflineBaseline, "runtime WAL preallocation must have exactly one link")
 	}
 	return nil
+}
+
+func nativeFileHasSingleLink(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Nlink == 1
 }

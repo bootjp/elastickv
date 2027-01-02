@@ -9,6 +9,7 @@ import (
 
 	"github.com/bootjp/elastickv/distribution"
 	"github.com/bootjp/elastickv/internal/raftengine"
+	"github.com/bootjp/elastickv/internal/raftengine/raftenginetest"
 	pb "github.com/bootjp/elastickv/proto"
 	"github.com/bootjp/elastickv/store"
 	"github.com/stretchr/testify/require"
@@ -393,7 +394,7 @@ func TestTwoGroupResolverRoutesThroughTerminalDecision(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, ss.resolveTxnLockForKey(t.Context(), groups[2], []byte("secondary-key"),
 		txnLock{StartTS: 10, PrimaryKey: []byte("home-key")}))
-	status, commitTS, done, err := ss.primaryTxnRecordedStatus(t.Context(), []byte("home-key"), 10)
+	status, commitTS, done, err := ss.primaryTxnRecordedStatus(t.Context(), txnDecisionSlot{primary: []byte("home-key"), start: 10})
 	require.NoError(t, err)
 	require.True(t, done)
 	require.Equal(t, txnStatusCommitted, status)
@@ -471,7 +472,7 @@ func TestTwoGroupExpiredPrimaryAbortWritesBothTerminalRecords(t *testing.T) {
 	routes.UpdateRoute([]byte("a"), []byte("m"), 1)
 	routes.UpdateRoute([]byte("m"), nil, 2)
 	ss := NewShardStore(routes, groups)
-	aborted, err := ss.tryAbortExpiredPrimary(t.Context(), []byte("home-key"), 10)
+	aborted, err := ss.tryAbortExpiredPrimary(t.Context(), txnDecisionSlot{primary: []byte("home-key"), start: 10})
 	require.NoError(t, err)
 	require.True(t, aborted)
 	id := twoGroupOperationID([]byte("home-key"), 10)
@@ -482,7 +483,7 @@ func TestTwoGroupExpiredPrimaryAbortWritesBothTerminalRecords(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, pb.Phase_ABORT, record.GetDecision())
 	}
-	status, _, done, err := ss.primaryTxnRecordedStatus(t.Context(), []byte("home-key"), 10)
+	status, _, done, err := ss.primaryTxnRecordedStatus(t.Context(), txnDecisionSlot{primary: []byte("home-key"), start: 10})
 	require.NoError(t, err)
 	require.True(t, done)
 	require.Equal(t, txnStatusRolledBack, status)
@@ -618,4 +619,70 @@ func TestTwoGroupRemoteLeaderRejectsBeforeHomeAndTransfer(t *testing.T) {
 	_, found, err = LookupTimestampBinding(t.Context(), secondaryMetadata, [16]byte{1})
 	require.NoError(t, err)
 	require.False(t, found)
+}
+
+func TestTwoGroupProposerChecksLeadershipBeforeFencing(t *testing.T) {
+	t.Parallel()
+	leader := func(term uint64, err error) *raftenginetest.StubEngine {
+		return &raftenginetest.StubEngine{
+			StaticLeaderView: raftenginetest.StaticLeaderView{StateValue: raftengine.StateLeader, VerifyErr: err},
+			StatusValue:      raftengine.Status{Term: term},
+		}
+	}
+	for _, tt := range []struct {
+		name   string
+		engine raftengine.Engine
+		want   error
+	}{
+		{"no engine", nil, raftengine.ErrNotLeader},
+		{"follower", twoGroupFollowerEngine{}, raftengine.ErrNotLeader},
+		{"unknown term", leader(0, context.Canceled), raftengine.ErrStaleAdmissionTerm},
+		{"verification failed", leader(3, context.Canceled), context.Canceled},
+		{"missing fenced proposer", leader(3, nil), raftengine.ErrStaleAdmissionTerm},
+		{"fenced proposer", &twoGroupNativeEngine{term: 3}, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &ShardedCoordinator{groups: map[uint64]*ShardGroup{1: {Engine: tt.engine, Txn: nilDecisionTransactional{}}}}
+			proposer, term, err := c.localTwoGroupProposer(t.Context(), 1)
+			require.ErrorIs(t, err, tt.want)
+			if tt.want == nil {
+				require.Same(t, tt.engine, proposer)
+				require.Equal(t, uint64(3), term)
+			}
+		})
+	}
+}
+
+type twoGroupBarrierEngine struct {
+	twoGroupNativeEngine
+	state     raftengine.State
+	afterRead func()
+}
+
+func (e *twoGroupBarrierEngine) State() raftengine.State { return e.state }
+func (e *twoGroupBarrierEngine) LinearizableRead(context.Context) (uint64, error) {
+	e.afterRead()
+	return e.index, nil
+}
+
+func TestTwoGroupMetadataRechecksLeaderAfterBarrier(t *testing.T) {
+	t.Parallel()
+	st := store.NewMVCCStore()
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	e := &twoGroupBarrierEngine{state: raftengine.StateLeader}
+	g := &ShardGroup{Engine: e, Txn: nilDecisionTransactional{}}
+	c := &ShardedCoordinator{groups: map[uint64]*ShardGroup{1: g}}
+	_, err := c.localTwoGroupMetadataAfterBarrier(t.Context(), 1)
+	require.ErrorIs(t, err, ErrTwoGroupAdmission)
+	g.Store = st
+	_, err = c.localTwoGroupMetadataAfterBarrier(t.Context(), 1)
+	require.ErrorIs(t, err, raftengine.ErrStaleAdmissionTerm)
+
+	e.term = 1
+	e.afterRead = func() { e.term++ }
+	_, err = c.localTwoGroupMetadataAfterBarrier(t.Context(), 1)
+	require.ErrorIs(t, err, raftengine.ErrStaleAdmissionTerm)
+	e.afterRead = func() { e.state = raftengine.StateFollower }
+	_, err = c.localTwoGroupMetadataAfterBarrier(t.Context(), 1)
+	require.ErrorIs(t, err, raftengine.ErrStaleAdmissionTerm)
 }

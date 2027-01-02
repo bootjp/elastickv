@@ -158,7 +158,7 @@ func TestProtectedTSOFactoryNeverAutoMigrates(t *testing.T) {
 	servers := []raftengine.Server{{ID: "wrong-node", Address: group.Address}}
 	_, _, err = clusterbootstrap.BuildProtectedDedicatedTSOGroup("wrong-node", group, base, false, true, false,
 		servers, servers, factory, kv.NewHLC(), protectedTSOTestObserver{}, spec, domain,
-		[]string{"/explicit/public/method"}, store.WithSSTIngestSnapshots(true))
+		[]string{"/explicit/public/method"})
 	require.Error(t, err)
 }
 

@@ -263,6 +263,11 @@ func newRedisFenceGCTestCluster(t *testing.T) []*redisFenceGCTestNode {
 
 func newRedisFenceGCTestClusterForGroup(t *testing.T, groupID uint64) []*redisFenceGCTestNode {
 	t.Helper()
+	return newFenceTestCluster(t, groupID, nil)
+}
+
+func newFenceTestCluster(t *testing.T, groupID uint64, setup func(string)) []*redisFenceGCTestNode {
+	t.Helper()
 	const replicas = 3
 	// These tests exercise explicit transfers and membership changes. Allow
 	// CI scheduler and fsync delays without losing the quorum between steps.
@@ -284,6 +289,9 @@ func newRedisFenceGCTestClusterForGroup(t *testing.T, groupID uint64) []*redisFe
 	nodes := make([]*redisFenceGCTestNode, 0, replicas)
 	for i, peer := range peers {
 		dir := t.TempDir()
+		if setup != nil {
+			setup(filepath.Join(dir, "raft"))
+		}
 		st, err := store.NewPebbleStore(filepath.Join(dir, "pebble"))
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, st.Close()) })

@@ -10,6 +10,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/etcd/client/pkg/v3/fileutil"
+	etcdstorage "go.etcd.io/etcd/server/v3/storage"
 )
 
 // walFileExt is the file extension etcd writes for every WAL segment.
@@ -83,18 +84,33 @@ func purgeOldWALFiles(walDir string, keep int) error {
 	return purgeRetainedWALFiles(walDir, keep, "")
 }
 
-func purgeWALAfterCheckpoint(persist any, walDir string, keep int) error {
-	native, ok := persist.(*nativeRaftStorage)
+func purgeWALAfterCheckpoint(persist etcdstorage.Storage, walDir string, keep int) error {
+	native, ok := nativeStorageFor(persist)
 	if !ok || native.mvccJournal == nil {
 		return purgeOldWALFiles(walDir, keep)
 	}
 	native.mu.Lock()
 	defer native.mu.Unlock()
 	journal := native.mvccJournal
-	if journal.pending || journal.current.Boundary.FirstSegment == "" {
+	first := journal.current.Boundary.FirstSegment
+	if journal.pending || first == "" {
 		return nil
 	}
-	return purgeRetainedWALFiles(walDir, keep, journal.current.Boundary.FirstSegment)
+	if w := native.scrub; w != nil {
+		if w.replacing || w.failure() != nil {
+			return nil
+		}
+		// A new scan may have started since Release. Protect both windows
+		// while reclaiming segments strictly older than either one.
+		if w.active != nil {
+			pinned := w.active.pin.receipt.Boundary.FirstSegment
+			if pinned == "" {
+				return nil
+			}
+			first = min(first, pinned)
+		}
+	}
+	return purgeRetainedWALFiles(walDir, keep, first)
 }
 
 func purgeRetainedWALFiles(walDir string, keep int, protectedFrom string) error {

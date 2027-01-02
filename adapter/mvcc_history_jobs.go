@@ -90,6 +90,12 @@ func (i *Internal) migrationCleanupHistoryCommand(ctx context.Context, req *pb.C
 	if err != nil {
 		return nil, store.MVCCHistoryHold{}, err
 	}
+	if active {
+		active, err = kv.CleanupRequiresHistoryPlan(ctx, i.store, i.migrationExportGroupID, req)
+		if err != nil {
+			return nil, store.MVCCHistoryHold{}, errors.WithStack(err)
+		}
+	}
 	if !active {
 		cmd, err := kv.MarshalMigrationCleanupCommand(req)
 		return cmd, store.MVCCHistoryHold{}, errors.WithStack(err)

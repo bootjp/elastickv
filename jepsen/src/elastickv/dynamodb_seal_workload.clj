@@ -56,6 +56,7 @@
             changes (filter #(let [{:keys [from to]} (:value %)]
                                (and from to (not= from to))) ops)]
         {:valid? (boolean (and (seq changes) (empty? failures)))
+         :event-count (count history)
          :verified-leader-changes (count changes)
          :failures (vec failures)}))))
 
