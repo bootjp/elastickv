@@ -90,15 +90,16 @@ func TestAPIRequiresRepeatableTailRegression(t *testing.T) {
 	require.NoError(t, err)
 	for _, test := range []struct {
 		name  string
-		pairs int
+		pairs []int
 		want  bool
 	}{
-		{name: "two noisy candidate rounds", pairs: 2},
-		{name: "four slower candidate rounds", pairs: 4, want: true},
+		{name: "two noisy candidate rounds", pairs: []int{0, 1}},
+		{name: "four hits concentrated in one build order", pairs: []int{0, 1, 2, 4}},
+		{name: "four hits across both build orders", pairs: []int{0, 1, 2, 3}, want: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			base, head := fixture(p, 10_000_000), fixture(p, 10_000_000)
-			for i := range min(test.pairs, p.rounds) {
+			for _, i := range test.pairs {
 				for j := range p.count {
 					s := &head[i][degraded][leader][putItem][j]
 					s.Wire, s.Scheduled = 41_000_000, 41_000_000
@@ -107,6 +108,15 @@ func TestAPIRequiresRepeatableTailRegression(t *testing.T) {
 			rows, err := p.compare(base, head)
 			require.NoError(t, err)
 			require.Equal(t, test.want, regressions(rows))
+			require.NoError(t, p.verifyRows(rows))
+			if test.name == "four hits concentrated in one build order" {
+				for i, r := range rows {
+					if r.Hits == 4 {
+						rows[i].Regression = true
+					}
+				}
+				require.ErrorContains(t, p.verifyRows(rows), "invalid comparison value")
+			}
 		})
 	}
 	require.Equal(t, 5, p.rounds)

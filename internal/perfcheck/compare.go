@@ -282,15 +282,36 @@ func (p profile) latencyRows(base, head []trial, phase, role, op string, schedul
 func (p profile) compareLatency(r *row, base, candidate []int64, floor float64) {
 	candidateMedian := median(candidate)
 	y := float64(candidateMedian) / float64(time.Millisecond)
-	exceeds := func(x, y int64) bool {
-		return percent*y > x*p.ratio && y-x > int64(floor*float64(time.Millisecond))
-	}
 	r.CandidateMS = &y
-	r.Hits = paired(base, candidate, exceeds)
-	r.Regression = r.Hits >= p.hits && (!p.medianRequired || exceeds(median(base), candidateMedian))
 	if p.name == API {
 		r.BaselineRoundsMS, r.CandidateRoundsMS = milliseconds(base), milliseconds(candidate)
+		r.Hits, r.Regression = p.apiLatencyOutcome(base, candidate, floor)
+		return
 	}
+	exceeds := func(x, y int64) bool {
+		return p.latencyExceeded(x, y, floor)
+	}
+	r.Hits = paired(base, candidate, exceeds)
+	r.Regression = r.Hits >= p.hits && (!p.medianRequired || exceeds(median(base), candidateMedian))
+}
+
+func (p profile) latencyExceeded(base, candidate int64, floor float64) bool {
+	return percent*candidate > base*p.ratio && candidate-base > int64(floor*float64(time.Millisecond))
+}
+
+func (p profile) apiLatencyOutcome(base, candidate []int64, floor float64) (int, bool) {
+	const minimumPerOrder = apiHits / 2
+	var baselineFirst, candidateFirst int
+	for i, old := range base {
+		if p.latencyExceeded(old, candidate[i], floor) {
+			if trialOrder(i)[0] == baseline {
+				baselineFirst++
+			} else {
+				candidateFirst++
+			}
+		}
+	}
+	return baselineFirst + candidateFirst, baselineFirst >= minimumPerOrder && candidateFirst >= minimumPerOrder
 }
 
 func milliseconds(timings []int64) []float64 {

@@ -500,7 +500,7 @@ func (p profile) verifyRows(rows []row) error {
 			return errors.New("duplicate or unexpected comparison row")
 		}
 		delete(expected, id)
-		if r.Hits < 0 || r.Hits > p.rounds || r.Regression != (r.Hits >= p.hits) {
+		if !p.validPairedHits(r) {
 			return errors.New("invalid paired hit count")
 		}
 		missingCandidate := r.Operation == put && r.Metric != rejectMetric &&
@@ -515,6 +515,10 @@ func (p profile) verifyRows(rows []row) error {
 	return nil
 }
 
+func (p profile) validPairedHits(r row) bool {
+	return r.Hits >= 0 && r.Hits <= p.rounds && (p.name == API || r.Regression == (r.Hits >= p.hits))
+}
+
 func (p profile) validComparisonValues(r row, missingCandidate bool) bool {
 	if !r.validValues(missingCandidate) {
 		return false
@@ -522,8 +526,29 @@ func (p profile) validComparisonValues(r row, missingCandidate bool) bool {
 	if p.name != API {
 		return true
 	}
-	return p.validLatencyRounds(r.BaselineRoundsMS, *r.BaselineMS) &&
-		p.validLatencyRounds(r.CandidateRoundsMS, *r.CandidateMS)
+	return p.validAPILatency(r)
+}
+
+func (p profile) validAPILatency(r row) bool {
+	if !p.validLatencyRounds(r.BaselineRoundsMS, *r.BaselineMS) ||
+		!p.validLatencyRounds(r.CandidateRoundsMS, *r.CandidateMS) {
+		return false
+	}
+	for _, point := range p.percentiles {
+		if strings.HasSuffix(r.Metric, fmt.Sprintf(" p%d", point.rank)) {
+			hits, regression := p.apiLatencyOutcome(nanoseconds(r.BaselineRoundsMS), nanoseconds(r.CandidateRoundsMS), point.floor)
+			return r.Hits == hits && r.Regression == regression
+		}
+	}
+	return false
+}
+
+func nanoseconds(ms []float64) []int64 {
+	ns := make([]int64, len(ms))
+	for i, value := range ms {
+		ns[i] = int64(math.Round(value * float64(time.Millisecond)))
+	}
+	return ns
 }
 
 func (p profile) validLatencyRounds(values []float64, aggregate float64) bool {
